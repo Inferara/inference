@@ -440,6 +440,26 @@ mod tests {
         assert!(pos("B") < pos("C"), "B must come before C");
     }
 
+    /// A conversion is a read of its operand: constants declared in reverse
+    /// and linked only through `as` still come out dependency-first.
+    #[test]
+    fn const_chain_through_conversions_yields_topological_order() {
+        let files = [(
+            vec![],
+            "const C: i64 = B as i64; const B: u64 = A as u64; const A: u32 = 7; pub fn main() {}",
+        )];
+        let ctx = try_type_check_multi_file(&files).expect("a chain of conversions should check");
+        let order = ctx.definition_order();
+        let pos = |name: &str| {
+            order
+                .iter()
+                .position(|&id| ctx.arena().def_name(id) == name)
+                .unwrap_or_else(|| panic!("const {name} missing from definition order"))
+        };
+        assert!(pos("A") < pos("B"), "A must come before B");
+        assert!(pos("B") < pos("C"), "B must come before C");
+    }
+
     /// A cross-file value cycle whose edges are discovered only through *item*
     /// imports must be rejected. An item import binds a bare name, so the
     /// reference carries no `::` path for the by-path index to match; resolving

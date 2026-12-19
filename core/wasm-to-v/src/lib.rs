@@ -181,10 +181,12 @@
 //! operators, which the model spells as unops — `BI_unop t (Unop_extend n)`,
 //! with `n` the source width in **bits**.
 //!
-//! No Inference program can reach any of this — the language has no floats, no
-//! vectors, and emits no conversion or sign-extension — so these arms are
-//! reachable only through foreign bytes, via the external linking path or
-//! [`wasm_parser::translate_bytes`]. `core/wasm-linker` refuses the same float
+//! An Inference `as` conversion reaches the three `BI_cvtop` arms: its codegen
+//! emits `i32.wrap_i64` and `i64.extend_i32_s/u`. Nothing else here is
+//! reachable from Inference source — the language has no floats and no
+//! vectors, and emits no sign-extension operator — so the rejections and the
+//! `Unop_extend` arms are reachable only through foreign bytes, via the
+//! external linking path or [`wasm_parser::translate_bytes`]. `core/wasm-linker` refuses the same float
 //! content in external modules, making this the second of two layers.
 //!
 //! ## Performance Characteristics

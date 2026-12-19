@@ -236,6 +236,36 @@ fn constant_arithmetic_overflow_message(
     )
 }
 
+/// The message of [`AnalysisDiagnostic::ConversionAlwaysTraps`].
+///
+/// A052's sentence for a conversion. The operand is named as the source spells
+/// it and as the constant it folds to, and that constant is stated to be a value
+/// of its own type, which is what separates this finding from one about an
+/// operand: the operand is fine, and it is the conversion that cannot hold it.
+/// The fold produces only values of their own type, so the claim holds by
+/// construction. As in A052, the wrapped value is quoted only in the remedy.
+fn conversion_always_traps_message(
+    expression: &str,
+    operand_source: &str,
+    value: i128,
+    from: NumberType,
+    to: NumberType,
+    wrapped: i128,
+) -> String {
+    let range = to.range();
+    let (min, max) = (range.start(), range.end());
+    let (from, to) = (from.as_str(), to.as_str());
+    format!(
+        "`{expression}` cannot convert its operand to `{to}` before the program runs; the \
+         operand `{operand_source}` folds to the constant `{value}`, which is a value of \
+         `{from}` but outside `{min}..={max}` — so this is not a conversion the program performs \
+         but a trap it takes on every run that reaches it, and no `assume`, envelope or \
+         specification can recover a value the type cannot hold: if the reinterpretation is \
+         what you meant, write `wrapping({expression})`, which computes `{wrapped}` and does \
+         not trap, and otherwise the operand or the target type has to change"
+    )
+}
+
 /// The message of [`AnalysisDiagnostic::ArithModeGovernsNothing`].
 ///
 /// Two wordings, because the two spellings fail differently: a `wrapping(...)`
@@ -246,7 +276,8 @@ fn constant_arithmetic_overflow_message(
 /// is visible from the site the rule fires on.
 fn arith_mode_governs_nothing_message(mode: ArithMode) -> String {
     let common = "nothing written inside it is a `+`, `-`, `*` or unary `-` at a type that can \
-                  overflow";
+                  overflow, or an `as` conversion to a type that cannot hold every value of its \
+                  operand";
     let reach = "the annotation governs the operators written between its own parentheses and \
                  nothing beyond them, so it does not reach into the body of a function called \
                  inside it, and a negative number such as `-2147483648` is a single literal \
@@ -292,8 +323,9 @@ fn arith_mode_changes_nothing_message(mode: ArithMode, enclosure: RedundantArith
                 ArithMode::Wrapping => "wrap",
             };
             format!(
-                "this `{spelling}(...)` changes nothing; `+`, `-`, `*` and unary `-` already \
-                 {verb} on overflow everywhere except inside a `{other}(...)`, and no \
+                "this `{spelling}(...)` changes nothing; `+`, `-`, `*`, unary `-` and a lossy \
+                 `as` already {verb} when their result does not fit, everywhere except inside a \
+                 `{other}(...)`, and no \
                  `{other}(...)` encloses this expression, so the annotation restates the default \
                  rather than restoring it: delete it, or, if you meant to restore {spelling} \
                  arithmetic inside a region you had opted out of, move it inside the \
@@ -1147,6 +1179,31 @@ pub enum AnalysisDiagnostic {
         location: Location,
     },
 
+    /// A checked conversion that can lose a value, whose operand folds to a
+    /// constant outside its target. Every field is what the fold established:
+    /// the conversion and its operand as written, the constant the operand
+    /// folded to, the two types, and the value the `wrapping(...)` spelling
+    /// would give.
+    #[error(
+        "{message}",
+        message = conversion_always_traps_message(
+            .expression, .operand_source, *.value, *.from, *.to, *.wrapped
+        )
+    )]
+    ConversionAlwaysTraps {
+        /// The conversion as the source spells it.
+        expression: String,
+        /// The operand as the source spells it.
+        operand_source: String,
+        /// The constant the operand folds to, a value of `from`.
+        value: i128,
+        from: NumberType,
+        to: NumberType,
+        /// The value of `to` the `wrapping(...)` spelling computes.
+        wrapped: i128,
+        location: Location,
+    },
+
     /// An arithmetic-mode annotation with no operator inside it to govern. The
     /// mode selects the whole message: a `wrapping(...)` that governs nothing is
     /// inert, a `checked(...)` that governs nothing reads as a guarantee nothing
@@ -1268,7 +1325,8 @@ impl AnalysisDiagnostic {
             | AnalysisDiagnostic::ArithModeChangesNothing { location, .. }
             | AnalysisDiagnostic::ParamWordsExceeded { location, .. }
             | AnalysisDiagnostic::ArrayIndexNotProvenInBounds { location, .. }
-            | AnalysisDiagnostic::AssertAlwaysFails { location } => location,
+            | AnalysisDiagnostic::AssertAlwaysFails { location }
+            | AnalysisDiagnostic::ConversionAlwaysTraps { location, .. } => location,
         }
     }
 
@@ -1334,6 +1392,7 @@ impl AnalysisDiagnostic {
             AnalysisDiagnostic::ArrayIndexNotProvenInBounds { .. } => "A056",
             AnalysisDiagnostic::AssertAlwaysFails { .. } => "A057",
             AnalysisDiagnostic::StaticDataExceedsMemory { .. } => "A058",
+            AnalysisDiagnostic::ConversionAlwaysTraps { .. } => "A059",
         }
     }
 }
@@ -3348,6 +3407,61 @@ mod tests {
         );
     }
 
+    /// `A059` names the operand twice — as written and as the constant it folds
+    /// to — and states that the constant is a value of its own type, which is
+    /// what makes the conversion, not the operand, the thing that fails. The
+    /// remedy quotes the value the wrapping spelling computes.
+    #[test]
+    fn display_conversion_always_traps() {
+        let err = AnalysisDiagnostic::ConversionAlwaysTraps {
+            expression: "LIMIT as u8".to_string(),
+            operand_source: "LIMIT".to_string(),
+            value: 300,
+            from: NumberType::U16,
+            to: NumberType::U8,
+            wrapped: 44,
+            location: test_location(),
+        };
+        assert_eq!(err.rule_id(), "A059");
+        assert_eq!(
+            err.to_string(),
+            "`LIMIT as u8` cannot convert its operand to `u8` before the program runs; the \
+             operand `LIMIT` folds to the constant `300`, which is a value of `u16` but outside \
+             `0..=255` — so this is not a conversion the program performs but a trap it takes \
+             on every run that reaches it, and no `assume`, envelope or specification can \
+             recover a value the type cannot hold: if the reinterpretation is what you meant, \
+             write `wrapping(LIMIT as u8)`, which computes `44` and does not trap, and \
+             otherwise the operand or the target type has to change"
+        );
+    }
+
+    /// A signed source and target: the range is the target's, negative bound
+    /// included, and the wrapped value is read at the target's signedness.
+    #[test]
+    fn display_conversion_always_traps_signed_target() {
+        let err = AnalysisDiagnostic::ConversionAlwaysTraps {
+            expression: "(A - B) as i8".to_string(),
+            operand_source: "(A - B)".to_string(),
+            value: -200,
+            from: NumberType::I32,
+            to: NumberType::I8,
+            wrapped: 56,
+            location: test_location(),
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains(
+                "the operand `(A - B)` folds to the constant `-200`, which is a value of `i32` \
+                 but outside `-128..=127`"
+            ),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("write `wrapping((A - B) as i8)`, which computes `56`"),
+            "got: {text}"
+        );
+    }
+
     /// The two `A053` wordings answer two different mistakes, so each is held to
     /// the sentence only it carries: a `wrapping(...)` with nothing to change is
     /// inert, and a `checked(...)` with nothing to check is a guarantee a later
@@ -3373,6 +3487,14 @@ mod tests {
         assert!(
             text.contains("`-2147483648` is a single literal carrying its own sign"),
             "A053 must name the glued-literal shape, got: {text}"
+        );
+        assert!(
+            text.contains(
+                "a `+`, `-`, `*` or unary `-` at a type that can overflow, or an `as` \
+                 conversion to a type that cannot hold every value of its operand"
+            ),
+            "A053 must name every operator an annotation governs, the lossy `as` \
+             included, got: {text}"
         );
 
         let checked = AnalysisDiagnostic::ArithModeGovernsNothing {
@@ -3417,7 +3539,8 @@ mod tests {
         );
         assert!(
             text.contains(&format!(
-                "already {verb} on overflow everywhere except inside a `{other}(...)`"
+                "and a lossy `as` already {verb} when their result does not fit, everywhere \
+                 except inside a `{other}(...)`"
             )),
             "the sentence about unannotated arithmetic must follow the language's default, \
              got: {text}"
@@ -3465,8 +3588,9 @@ mod tests {
         .to_string();
         assert!(
             inverted.contains(&format!(
-                "this `{}(...)` changes nothing; `+`, `-`, `*` and unary `-` already \
-                 {other_verb} on overflow everywhere except inside a `{redundant}(...)`",
+                "this `{}(...)` changes nothing; `+`, `-`, `*`, unary `-` and a lossy `as` \
+                 already {other_verb} when their result does not fit, everywhere except inside \
+                 a `{redundant}(...)`",
                 other_mode.spelling()
             )),
             "the sentence follows the mode the finding carries, got: {inverted}"

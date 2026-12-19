@@ -4,6 +4,7 @@ mod type_checker;
 mod arith_mode;
 mod array_tests;
 mod associated_functions;
+mod cast;
 mod coverage;
 mod duplicate_method;
 mod duplicate_parameter_name;

@@ -77,7 +77,7 @@ hljs.registerLanguage("x86asm",function(){"use strict";return function(s){return
         keyword:
           "fn pub return let mut const if else loop break struct impl enum " +
           "type forall exists assume unique spec external use module from " +
-          "assert self",
+          "assert self as",
         literal: "true false"
       },
       contains: [

@@ -10,6 +10,7 @@ Full syntax highlighting support for Inference language constructs:
 
 - **Keywords**: `fn`, `struct`, `enum`, `const`, `let`, `pub`, `mut`, `spec`, `external`, `use`, `from`
 - **Arithmetic modes**: `checked`, `wrapping`
+- **Conversion**: `as` (`x as u64`)
 - **Control Flow**: `if`, `else`, `loop`, `break`, `return`, `assert`
 - **Non-deterministic Constructs**: `forall`, `exists`, `assume`, `unique`, `@` (uzumaki)
 - **Primitive Types**: `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `bool`, and the unit type `()`; `unit` is highlighted as a reserved word

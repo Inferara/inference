@@ -748,6 +748,30 @@ mod analysis_rules_tests {
         );
     }
 
+    /// The rule reads `self` through a conversion: a method whose only use of
+    /// `self` is `self.x as u64` uses it.
+    #[test]
+    fn a010_self_used_only_as_a_conversion_operand_no_warning() {
+        let source = "fn main() -> i32 { return 0; } struct Foo { x: u32; \
+                      fn wide(self) -> u64 { return self.x as u64; } }";
+        let warnings = expect_warnings(source);
+        assert!(
+            !warnings
+                .iter()
+                .any(|e| matches!(e, AnalysisDiagnostic::MethodNeverAccessesSelf { .. })),
+            "a conversion of a field reads `self`: {warnings:?}"
+        );
+        let source = "fn main() -> i32 { return 0; } struct Foo { x: u32; \
+                      fn wide(self, y: u32) -> u64 { return y as u64; } }";
+        let warnings = expect_warnings(source);
+        assert!(
+            warnings
+                .iter()
+                .any(|e| matches!(e, AnalysisDiagnostic::MethodNeverAccessesSelf { .. })),
+            "a conversion of a parameter does not read `self`: {warnings:?}"
+        );
+    }
+
     // --- Combined tests ---
 
     #[test]

@@ -486,4 +486,107 @@ mod analysis_rules_tests {
             );
         }
     }
+
+    /// The folded operands, result type and exact result of every A052 finding.
+    fn a052_folds(
+        source: &str,
+    ) -> Vec<(
+        String,
+        inference_analysis::errors::FoldedOperands,
+        inference_type_checker::type_info::NumberType,
+        inference_analysis::errors::ExactValue,
+    )> {
+        match analyze(source) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors
+                .errors()
+                .iter()
+                .filter_map(|e| match e {
+                    AnalysisDiagnostic::ConstantArithmeticOverflow {
+                        expression,
+                        operands,
+                        number,
+                        exact,
+                        ..
+                    } => Some((expression.clone(), *operands, *number, *exact)),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn an_operation_over_a_wrapping_conversion_folds_the_wrapped_value() {
+        // `wrapping(A as u8)` is 44, not 300: the sum is measured at `u8` on the
+        // value the conversion produces, so 44 + 212 overflows and 44 + 211
+        // does not.
+        use inference_analysis::errors::{ExactValue, FoldedOperands};
+        use inference_type_checker::type_info::NumberType;
+        let overflowing = "pub fn f() -> u8 { const A: i32 = 300; const B: u8 = 212; \
+                           return wrapping(A as u8) + B; }";
+        assert_eq!(
+            a052_folds(overflowing),
+            vec![(
+                "wrapping(A as u8) + B".to_string(),
+                FoldedOperands::Binary(44, 212),
+                NumberType::U8,
+                ExactValue::Narrow(256)
+            )]
+        );
+        assert_eq!(rule_ids(overflowing), vec!["A052"]);
+        let fits = "pub fn f() -> u8 { const A: i32 = 300; const B: u8 = 211; \
+                    return wrapping(A as u8) + B; }";
+        assert_eq!(rule_ids(fits), Vec::<&str>::new());
+        let signed = "pub fn f() -> i8 { const A: u8 = 200; const B: i8 = 100; \
+                      return wrapping(A as i8) - B; }";
+        assert_eq!(
+            a052_folds(signed),
+            vec![(
+                "wrapping(A as i8) - B".to_string(),
+                FoldedOperands::Binary(-56, 100),
+                NumberType::I8,
+                ExactValue::Narrow(-156)
+            )]
+        );
+    }
+
+    #[test]
+    fn an_operation_over_a_conversion_that_fits_is_measured_at_the_target() {
+        use inference_analysis::errors::{ExactValue, FoldedOperands};
+        use inference_type_checker::type_info::NumberType;
+        // Narrowing that fits: the operand keeps its value, and the sum
+        // overflows at the narrower type.
+        let narrower = "pub fn f() -> u8 { const A: i32 = 200; const B: u8 = 100; \
+                        return A as u8 + B; }";
+        assert_eq!(
+            a052_folds(narrower),
+            vec![(
+                "A as u8 + B".to_string(),
+                FoldedOperands::Binary(200, 100),
+                NumberType::U8,
+                ExactValue::Narrow(300)
+            )]
+        );
+        // Lossless widening: the same constants that overflow at `i32` fit at
+        // `i64`, and a sum that leaves `i64` is still found there.
+        let wide_fits = "pub fn f() -> i64 { const A: i32 = 2147483647; \
+                         return A as i64 + A as i64; }";
+        assert_eq!(rule_ids(wide_fits), Vec::<&str>::new());
+        let narrow_overflows =
+            "pub fn f() -> i32 { const A: i32 = 2147483647; return A + A; }";
+        assert_eq!(rule_ids(narrow_overflows), vec!["A052"]);
+        let wide_overflows = "pub fn f() -> i64 { const A: u32 = 4294967295; \
+                              const B: i64 = 9223372036854775807; return A as i64 + B; }";
+        assert_eq!(
+            a052_folds(wide_overflows),
+            vec![(
+                "A as i64 + B".to_string(),
+                FoldedOperands::Binary(4_294_967_295, i128::from(i64::MAX)),
+                NumberType::I64,
+                ExactValue::Narrow(i128::from(i64::MAX) + 4_294_967_295)
+            )]
+        );
+        let negated = "pub fn f() -> i8 { const A: i64 = -128; return -(A as i8); }";
+        assert_eq!(rule_ids(negated), vec!["A052"]);
+    }
 }

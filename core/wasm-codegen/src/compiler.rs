@@ -72,7 +72,7 @@ use crate::choice::{ChoiceClass, ChoiceCursor, ChoicePlan, ChoiceRun, FrameContr
 use crate::errors::CodegenError;
 use crate::output::{AbiParam, AbiReturn, AbiType, ExportSignature};
 use crate::overflow_guard::{
-    self, GuardKind, GuardScratchDemand, GuardScratchPool, GuardedOp, ModeSource, guard_kind,
+    self, GuardKind, GuardScratchDemand, GuardScratchPool, ModeSource, guard_kind,
 };
 use crate::target::{EmitFeatures, MemoryImport, MemoryLayout};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -87,7 +87,7 @@ use inference_hassert::HSpecMap;
 use inference_type_checker::{
     EnumInfo, ExternIndex,
     module_consts::ConstValue,
-    type_info::{NumberType, TypeInfo, TypeInfoKind},
+    type_info::{CastKind, NumberType, TypeInfo, TypeInfoKind},
     typed_context::{DeclarationScope, TypedContext},
 };
 use wasm_encoder::{
@@ -882,10 +882,11 @@ impl Compiler {
     /// enclosing `checked(…)`/`wrapping(…)`, or [`Self::default_arith_mode`]
     /// outside every annotation.
     ///
-    /// Only `+`, `-`, `*` and unary `-` written in the source ask for it.
-    /// Division, remainder, the shifts and the bitwise operators are never
-    /// governed by an annotation, and neither is any of the frame, offset and
-    /// index arithmetic this compiler generates for itself.
+    /// Only `+`, `-`, `*`, unary `-` and an `as` conversion that can lose a
+    /// value, written in the source, ask for it. Division, remainder, the
+    /// shifts and the bitwise operators are never governed by an annotation,
+    /// and neither is any of the frame, offset and index arithmetic this
+    /// compiler generates for itself.
     fn effective_arith_mode(&self) -> ArithMode {
         self.arith_mode.last().copied().unwrap_or(self.default_arith_mode)
     }
@@ -2495,8 +2496,8 @@ impl Compiler {
         }
 
         // Reserve the overflow-guard scratch pool. Which width classes it holds
-        // is decided by scanning the body with the same classifier the two
-        // arithmetic lowering sites ask, so the pool holds slots for exactly the
+        // is decided by scanning the body with the same classifier every
+        // governed lowering site asks, so the pool holds slots for exactly the
         // guards that will be emitted -- a body whose arithmetic is all
         // effectively wrapping reserves nothing and stays byte-identical to an
         // unguarded build. `RegionEmit` cannot supply these: it hands out i32
@@ -3084,6 +3085,7 @@ impl Compiler {
             Expr::PrefixUnary { expr, .. }
             | Expr::Parenthesized { expr }
             | Expr::ArithMode { expr, .. }
+            | Expr::Cast { expr, .. }
             | Expr::MemberAccess { expr, .. }
             | Expr::TypeMemberAccess { expr, .. } => visit(*expr),
             Expr::FunctionCall { function, args, .. } => {
@@ -3216,7 +3218,7 @@ impl Compiler {
     /// The scan carries the arithmetic mode down the expression tree exactly as
     /// lowering does — an annotation replaces the mode for its own subtree and
     /// the innermost one wins — and asks [`overflow_guard::guard_kind`], the
-    /// function the two lowering sites themselves branch on, about every
+    /// function every governed lowering site itself branches on, about every
     /// governed operator it reaches. Restating the guard condition here instead
     /// would be the one way the reservation and the emission could come to
     /// different answers, and a disagreement in the direction of "no scratch"
@@ -3295,7 +3297,7 @@ impl Compiler {
             Some(written) => (written, ModeSource::AnAnnotation),
             None => (mode, source),
         };
-        if let Some(kind) = Self::node_guard_kind(arena, ctx, expr_id, mode) {
+        if let Some(kind) = Self::node_guard_kind(ctx, expr_id, mode) {
             visit(expr_id, kind, source);
         }
         Self::expr_children(arena, expr_id, &mut |child| {
@@ -3306,20 +3308,13 @@ impl Compiler {
     /// The guard this node's operator needs under `mode`, or `None` when the
     /// node is not a governed operator or needs no guard at its type.
     ///
-    /// The type is read off the node emission reads it off — a binary
-    /// operator's left operand, a negation's own node — so the classification is
-    /// made from the same fact in both places. A node with no recorded type
-    /// answers `None` and reserves nothing, which is safe because emission
-    /// resolves that same type with an `expect` that fires first.
-    fn node_guard_kind(
-        arena: &AstArena,
-        ctx: &TypedContext,
-        expr_id: ExprId,
-        mode: ArithMode,
-    ) -> Option<GuardKind> {
-        let (op, operand) = arena.guarded_operator(expr_id)?;
-        let type_info = ctx.get_node_typeinfo(NodeId::Expr(operand))?;
-        guard_kind(op, &type_info.kind, mode)
+    /// Every emission site asks this, and so does the pre-body scan, so the
+    /// classification — the typed context's, which the analysis rules read as
+    /// well — is made from the same fact in all of them. A node with no
+    /// recorded type answers `None` and reserves nothing, which is safe because
+    /// emission resolves that same type with an `expect` that fires first.
+    fn node_guard_kind(ctx: &TypedContext, expr_id: ExprId, mode: ArithMode) -> Option<GuardKind> {
+        guard_kind(ctx.governed_operator(expr_id)?, mode)
     }
 
     /// Reports what the parameter `param_name` — or a projection of it — reaches
@@ -3495,6 +3490,7 @@ impl Compiler {
             | Expr::ArithMode { .. }
             | Expr::Binary { .. }
             | Expr::PrefixUnary { .. }
+            | Expr::Cast { .. }
             | Expr::FunctionCall { .. }
             | Expr::TypeMemberAccess { .. }
             | Expr::StructLiteral { .. }
@@ -4947,6 +4943,9 @@ impl Compiler {
             Expr::BoolLiteral { value } => {
                 self.func()
                     .instruction(&Instruction::I32Const(i32::from(value)));
+            }
+            Expr::Cast { expr: operand, .. } => {
+                self.lower_cast_expression(arena, expr_id, operand, ctx);
             }
             Expr::StringLiteral { .. } => {
                 cov_mark::hit!(wasm_codegen_string_literal_rejected);
@@ -7290,9 +7289,7 @@ impl Compiler {
         // bitwise operators are never governed, so the classifier answers `None`
         // for them whatever the mode is, and so does every operator whose
         // effective mode is wrapping.
-        let guard = GuardedOp::from_binary(&op).and_then(|governed| {
-            guard_kind(governed, &left_type_info.kind, self.effective_arith_mode())
-        });
+        let guard = Self::node_guard_kind(ctx, expr_id, self.effective_arith_mode());
 
         let instruction = match op {
             OperatorKind::Add => {
@@ -7527,6 +7524,82 @@ impl Compiler {
         self.func().instruction(&Instruction::End);
     }
 
+    /// Lowers the conversion `operand as T` at `expr_id`.
+    ///
+    /// A value lives in its type's machine width, canonical there: a 64-bit
+    /// type in an i64, and every other type in an i32 holding its mathematical
+    /// value — a narrow signed type sign-extended, a narrow unsigned one
+    /// zero-extended. A conversion moves the operand between those
+    /// representations, and the instruction depends only on the two width
+    /// classes and the source's signedness:
+    ///
+    /// | source | target | instruction |
+    /// |---|---|---|
+    /// | 32 bits or fewer | 64 bits | `i64.extend_i32_s` if signed, else `i64.extend_i32_u` |
+    /// | 64 bits | 32 bits or fewer | `i32.wrap_i64` |
+    /// | same class | same class | none: the bits already are the result's |
+    ///
+    /// A narrow target is then re-narrowed when the value may not be canonical
+    /// for it, which is exactly a conversion that can lose a value compiled
+    /// under `wrapping(...)`: one that cannot lose a value produces a value the
+    /// target holds, and so does a checked one, whose operand was compared
+    /// against the target's bounds before any of this ran. The result is
+    /// Rust's `as` on the same pair — extend by the source's signedness, keep
+    /// the target's low bits, read them at the target's signedness — and it
+    /// uses only WebAssembly 1.0 instructions.
+    fn lower_cast_expression(
+        &mut self,
+        arena: &AstArena,
+        expr_id: ExprId,
+        operand: ExprId,
+        ctx: &TypedContext,
+    ) {
+        cov_mark::hit!(wasm_codegen_emit_cast_expression);
+        let kind = ctx
+            .cast_kind(expr_id)
+            .expect("a conversion reaching lowering type-checked, so its kind is recorded");
+        let number_at = |node: ExprId| match ctx.get_node_typeinfo(NodeId::Expr(node)) {
+            Some(TypeInfo {
+                kind: TypeInfoKind::Number(number),
+                ..
+            }) => number,
+            other => unreachable!(
+                "a conversion with a recorded kind is between two integer types, found {other:?}"
+            ),
+        };
+        let (from, to) = (number_at(operand), number_at(expr_id));
+        let (from_kind, to_kind) = (TypeInfoKind::Number(from), TypeInfoKind::Number(to));
+
+        self.lower_expression(arena, operand, ctx, None);
+        // The guard reads the operand at its own width and leaves it, so it
+        // runs before the conversion changes the width.
+        let guard = Self::node_guard_kind(ctx, expr_id, self.effective_arith_mode());
+        if let Some(row) = guard {
+            self.emit_overflow_guard(row);
+        }
+        match (Self::is_i64_type(&from_kind), Self::is_i64_type(&to_kind)) {
+            (false, true) => {
+                cov_mark::hit!(wasm_codegen_cast_extend);
+                self.func().instruction(&if from.is_signed() {
+                    Instruction::I64ExtendI32S
+                } else {
+                    Instruction::I64ExtendI32U
+                });
+            }
+            (true, false) => {
+                cov_mark::hit!(wasm_codegen_cast_wrap);
+                self.func().instruction(&Instruction::I32WrapI64);
+            }
+            (false, false) | (true, true) => {}
+        }
+        if kind == CastKind::Narrowing
+            && guard.is_none()
+            && memory::emit_sub_i32_narrowing(self.func(), &to_kind)
+        {
+            cov_mark::hit!(wasm_codegen_cast_renarrow);
+        }
+    }
+
     /// Lowers a prefix unary expression to WASM stack instructions.
     #[allow(clippy::needless_pass_by_value)]
     fn lower_prefix_unary_expression(
@@ -7553,8 +7626,7 @@ impl Compiler {
                 // like the governed binary operators do. `!` and `~` cannot
                 // leave their type and are never governed, and neither is
                 // negation at an unsigned type, which the type checker refuses.
-                let guard = GuardedOp::from_unary(&op)
-                    .and_then(|governed| guard_kind(governed, &kind, self.effective_arith_mode()));
+                let guard = Self::node_guard_kind(ctx, pue_expr_id, self.effective_arith_mode());
                 if is_i64 {
                     self.func().instruction(&Instruction::I64Const(0));
                 } else {
@@ -11120,6 +11192,13 @@ fn assigns(mut e: Nothing, p: Pair) -> i32 {{
                     expr: base,
                 },
             );
+            let cast = expr(
+                arena,
+                Expr::Cast {
+                    expr: base,
+                    ty: type_id,
+                },
+            );
 
             vec![
                 identifier_expr,
@@ -11140,6 +11219,7 @@ fn assigns(mut e: Nothing, p: Pair) -> i32 {{
                 uzumaki,
                 type_expr,
                 arith_mode,
+                cast,
             ]
         }
 
@@ -11159,6 +11239,7 @@ fn assigns(mut e: Nothing, p: Pair) -> i32 {{
                 | Expr::ArithMode { .. } => true,
                 Expr::Binary { .. }
                 | Expr::PrefixUnary { .. }
+                | Expr::Cast { .. }
                 | Expr::FunctionCall { .. }
                 | Expr::TypeMemberAccess { .. }
                 | Expr::StructLiteral { .. }
@@ -11317,6 +11398,7 @@ fn assigns(mut e: Nothing, p: Pair) -> i32 {{
                 Expr::PrefixUnary { .. } => Some("-p.a"),
                 Expr::FunctionCall { .. } => Some("helper(p)"),
                 Expr::ArithMode { .. } => Some("wrapping(p.a)"),
+                Expr::Cast { .. } => Some("p.a as i64"),
                 Expr::NumberLiteral { .. } => Some("5"),
                 // A type-qualified name, a compound literal, and the remaining
                 // literals are values rather than places: the parser accepts no

@@ -1973,6 +1973,16 @@ impl<'a> SpecFnTranslator<'a> {
                 self.error_no_encoding(self.arena[expr].location, "a string literal");
                 zero_sentinel()
             }
+            Expr::Cast { .. } => {
+                self.error(
+                    PCode::P002,
+                    self.arena[expr].location,
+                    "`as` conversions are not yet supported in specifications (#559); state the \
+                     property at the operand's own type until then"
+                        .to_string(),
+                );
+                zero_sentinel()
+            }
             // Transparent, deliberately. An annotation that has no business in
             // this body was already reported by the scan that owns `P017`, and
             // the obligation of a function that raised a diagnostic is thrown
@@ -3204,6 +3214,7 @@ impl<'a> SpecFnTranslator<'a> {
             Expr::PrefixUnary { expr, .. }
             | Expr::Parenthesized { expr }
             | Expr::ArithMode { expr, .. }
+            | Expr::Cast { expr, .. }
             | Expr::MemberAccess { expr, .. }
             | Expr::TypeMemberAccess { expr, .. } => self.scan_unique_expr(*expr, scope),
             Expr::FunctionCall { function, args, .. } => {
@@ -3918,6 +3929,11 @@ impl<'a> SpecFnTranslator<'a> {
     /// to. Under a wrapping default an unmarked operator carries no guard and
     /// never reaches here, so the unmarked opening belongs to a checked default
     /// alone.
+    ///
+    /// A conversion has a message of its own: it traps on a value its target
+    /// cannot hold rather than on overflow, and the remedy the arithmetic
+    /// message offers, `wrapping(...)`, is not one a conversion in a
+    /// specification body can take yet.
     fn trapping_arithmetic_in_reach_message(
         &self,
         expr_id: ExprId,
@@ -3927,12 +3943,12 @@ impl<'a> SpecFnTranslator<'a> {
         let article = quantifier_article(kind);
         let (op, type_node) = match &self.arena[expr_id].kind {
             Expr::Binary { op, left, .. } => (binary_operator_spelling(op), *left),
+            Expr::Cast { expr, .. } => {
+                return self.trapping_conversion_in_reach_message(expr_id, *expr, source);
+            }
             _ => ("-", expr_id),
         };
-        let ty = self
-            .ctx
-            .get_node_typeinfo(node_expr(type_node))
-            .map_or_else(|| "an integer type".to_string(), |info| info.to_string());
+        let ty = self.type_spelling(type_node);
         let rendered = render_expr(self.arena, expr_id);
         let opening = match source {
             ModeSource::AnAnnotation => "inside a `checked(...)` has no place in the body of",
@@ -3959,6 +3975,46 @@ impl<'a> SpecFnTranslator<'a> {
              a `forall`-bodied spec function, whose body no judgment reduces and where the same \
              expression is written unmarked"
         )
+    }
+
+    /// The [`PCode::P017`] message for a conversion that can lose a value,
+    /// written inline in a reachability body and compiled checked.
+    ///
+    /// It offers no `wrapping(...)`: the specification translator refuses every
+    /// conversion for now (`P002`), so the one remedy that stands is stating the
+    /// property at the operand's own type.
+    fn trapping_conversion_in_reach_message(
+        &self,
+        expr_id: ExprId,
+        operand: ExprId,
+        source: ModeSource,
+    ) -> String {
+        let kind = self.reach_kind();
+        let article = quantifier_article(kind);
+        let target = self.type_spelling(expr_id);
+        let from = self.type_spelling(operand);
+        let rendered = render_expr(self.arena, expr_id);
+        let opening = match source {
+            ModeSource::AnAnnotation => "inside a `checked(...)` has no place in the body of",
+            ModeSource::TheDefault => "has no place in the body of",
+        };
+        format!(
+            "an `as` conversion to `{target}`, `{rendered}`, {opening} {article} \
+             `{kind}`-quantified spec function: it traps when its `{from}` operand does not fit \
+             `{target}`, and this is the one specification body the downstream judgment reduces, \
+             so the conversion's trap is the claim's trap — at every entry whose operand does not \
+             fit, no choice reaches an exit state, the observation set is empty, and the theorem \
+             is false rather than restricted; conversions are not yet supported in specification \
+             bodies (#559), so state the property at the operand's own type, `{from}`, instead"
+        )
+    }
+
+    /// The type of `expr_id` as a reader writes it, or a description when the
+    /// node carries none.
+    fn type_spelling(&self, expr_id: ExprId) -> String {
+        self.ctx
+            .get_node_typeinfo(node_expr(expr_id))
+            .map_or_else(|| "an integer type".to_string(), |info| info.to_string())
     }
 
     /// Rejects every call in this reachability body that reaches arithmetic
@@ -4029,7 +4085,8 @@ impl<'a> SpecFnTranslator<'a> {
                 };
                 format!(
                     "this call from the body of {article} `{kind}`-quantified spec function \
-                     reaches arithmetic that traps on overflow, in `{name}` at {site}: the \
+                     reaches arithmetic that traps on overflow, or a conversion that traps on a \
+                     value its target cannot hold, in `{name}` at {site}: the \
                      judgment reduces the callee's activation too, so that trap is this body's \
                      trap, and an entry value that trips it leaves no successful choice vector \
                      at all — the observation set is empty and the theorem is false rather than \
@@ -4038,8 +4095,8 @@ impl<'a> SpecFnTranslator<'a> {
                      is dataflow this pass deliberately does not do and the first is enough to \
                      keep a false obligation out of the emitted `.v`, and a callee whose body \
                      code generation cannot see is counted as reaching one; claim `{name}`'s \
-                     realization from a `forall`-bodied spec function instead, which is where a \
-                     trap on overflow is exactly what `HA_app_ok` is for — marking `{name}`'s \
+                     realization from a `forall`-bodied spec function instead, which is where \
+                     such a trap is exactly what `HA_app_ok` is for — marking `{name}`'s \
                      own operators `wrapping(...)` also silences this, but it changes what \
                      `{name}` computes for every caller and in the shipped binary, so it is a \
                      decision about the program rather than about this specification"
@@ -4937,6 +4994,11 @@ fn render_expr(arena: &AstArena, expr_id: ExprId) -> String {
             render_expr(arena, *expr)
         ),
         Expr::Parenthesized { expr } => format!("({})", render_expr(arena, *expr)),
+        Expr::Cast { expr, ty } => format!(
+            "{} as {}",
+            render_expr(arena, *expr),
+            TypeInfo::from_type_id(arena, *ty)
+        ),
         Expr::ArithMode { mode, expr } => {
             format!("{}({})", mode.spelling(), render_expr(arena, *expr))
         }

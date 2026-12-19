@@ -58,7 +58,7 @@ use inference_ast::ids::{DefId, ExprId, NodeId};
 use inference_ast::nodes::{ArithMode, Def, Expr, Location, OperatorKind, UnaryOperatorKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::errors::{ConstEvalFailure, TypeCheckError, number_bits};
+use crate::errors::{ConstEvalFailure, TypeCheckError};
 use crate::type_info::{NumberType, TypeInfoKind};
 use crate::typed_context::TypedContext;
 
@@ -135,7 +135,7 @@ impl ConstValue {
     #[must_use = "returns the size without side effects"]
     pub fn byte_size(&self) -> u64 {
         match self {
-            ConstValue::Int { number, .. } => u64::from(number_bits(*number) / 8),
+            ConstValue::Int { number, .. } => u64::from(number.bits() / 8),
             ConstValue::Bool(_) => 1,
             ConstValue::Enum { .. } => 4,
             ConstValue::Array(elements) => elements
@@ -157,7 +157,7 @@ impl ConstValue {
     #[must_use = "returns the alignment without side effects"]
     pub fn alignment(&self) -> u32 {
         match self {
-            ConstValue::Int { number, .. } => number_bits(*number) / 8,
+            ConstValue::Int { number, .. } => number.bits() / 8,
             ConstValue::Bool(_) => 1,
             ConstValue::Enum { .. } => 4,
             ConstValue::Array(elements) => elements.first().map_or(1, ConstValue::alignment),
@@ -179,7 +179,7 @@ impl ConstValue {
     pub fn write_bytes(&self, out: &mut [u8]) {
         match self {
             ConstValue::Int { value, number } => {
-                let width = (number_bits(*number) / 8) as usize;
+                let width = (number.bits() / 8) as usize;
                 out[..width].copy_from_slice(&value.to_le_bytes()[..width]);
             }
             ConstValue::Bool(value) => out[0] = u8::from(*value),
@@ -508,6 +508,7 @@ impl Evaluator<'_> {
                 Ok(ConstValue::Enum { tag })
             }
             Expr::PrefixUnary { expr: operand, op } => self.unary(expr, *operand, op, frame),
+            Expr::Cast { expr: operand, .. } => self.cast(expr, *operand, frame),
             Expr::Binary { left, right, op } => self.binary(expr, *left, *right, op, frame),
             Expr::ArrayLiteral { elements } => {
                 let elements = elements.clone();
@@ -593,10 +594,44 @@ impl Evaluator<'_> {
                 self.governed(expr, "-", -value, number, frame)
             }
             (UnaryOperatorKind::BitNot, ConstValue::Int { value, number }) => Ok(ConstValue::Int {
-                value: wrap(!value, number),
+                value: number.wrap(!value),
                 number,
             }),
             _ => Err(Stop),
+        }
+    }
+
+    /// The value of the conversion `operand as T` at `expr`: the operand's value
+    /// when `T` holds it, and otherwise what a narrowing conversion does under
+    /// the frame's mode — its low bits under `wrapping`, a refusal under
+    /// `checked`, where the program would trap.
+    ///
+    /// A conversion the type checker refused has no recorded kind and stops
+    /// here: its diagnostic has already been reported.
+    fn cast(
+        &mut self,
+        expr: ExprId,
+        operand: ExprId,
+        frame: &Frame<'_>,
+    ) -> Result<ConstValue, Stop> {
+        if self.ctx.cast_kind(expr).is_none() {
+            return Err(Stop);
+        }
+        let ConstValue::Int { value, .. } = self.expr(operand, frame)? else {
+            return Err(Stop);
+        };
+        let to = self.number_of(expr)?;
+        if to.range().contains(&value) {
+            return Ok(ConstValue::Int { value, number: to });
+        }
+        match frame.mode {
+            ArithMode::Wrapping => Ok(ConstValue::Int {
+                value: to.wrap(value),
+                number: to,
+            }),
+            ArithMode::Checked => {
+                Err(self.fail(frame, ConstEvalFailure::CastOutOfRange { value, to }, expr))
+            }
         }
     }
 
@@ -619,7 +654,7 @@ impl Evaluator<'_> {
         }
         match frame.mode {
             ArithMode::Wrapping => Ok(ConstValue::Int {
-                value: wrap(exact, number),
+                value: number.wrap(exact),
                 number,
             }),
             ArithMode::Checked => Err(self.fail(
@@ -733,7 +768,7 @@ impl Evaluator<'_> {
                 } else {
                     ">>"
                 };
-                let bits = number_bits(number);
+                let bits = number.bits();
                 let Some(count) = u32::try_from(b).ok().filter(|count| *count < bits) else {
                     return Err(self.fail(
                         frame,
@@ -746,7 +781,7 @@ impl Evaluator<'_> {
                     ));
                 };
                 if matches!(op, OperatorKind::Shl) {
-                    Ok(int(wrap(a << count, number)))
+                    Ok(int(number.wrap(a << count)))
                 } else {
                     // An in-range signed value shifts arithmetically and an
                     // unsigned one, being non-negative, logically: both are
@@ -760,35 +795,9 @@ impl Evaluator<'_> {
     }
 }
 
-/// `value` reduced to `number`'s range by two's-complement wrapping, as the
-/// machine instruction leaves it.
-fn wrap(value: i128, number: NumberType) -> i128 {
-    let bits = number_bits(number);
-    let modulus = 1i128 << bits;
-    let reduced = value.rem_euclid(modulus);
-    if number.is_signed() && reduced >= modulus / 2 {
-        reduced - modulus
-    } else {
-        reduced
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wrap_reduces_into_every_width() {
-        assert_eq!(wrap(128, NumberType::I8), -128);
-        assert_eq!(wrap(-129, NumberType::I8), 127);
-        assert_eq!(wrap(256, NumberType::U8), 0);
-        assert_eq!(wrap(-1, NumberType::U32), i128::from(u32::MAX));
-        assert_eq!(
-            wrap(i128::from(i64::MAX) + 1, NumberType::I64),
-            i128::from(i64::MIN)
-        );
-        assert_eq!(wrap(-1, NumberType::U64), i128::from(u64::MAX));
-    }
 
     #[test]
     fn struct_layout_pads_each_field_to_its_alignment() {

@@ -1572,8 +1572,13 @@ fn a_reachability_body_reaching_a_guard_through_calls_is_refused() {
                 "{case} ({quantifier}): {rendered}"
             );
             assert!(
-                rendered.contains("reaches arithmetic that traps on overflow, in `inner`")
-                    || rendered.contains("reaches arithmetic that traps on overflow, in `step`"),
+                rendered.contains(
+                    "reaches arithmetic that traps on overflow, or a conversion that traps on a \
+                     value its target cannot hold, in `inner`"
+                ) || rendered.contains(
+                    "reaches arithmetic that traps on overflow, or a conversion that traps on a \
+                     value its target cannot hold, in `step`"
+                ),
                 "{case} ({quantifier}) must name the guarded function: {rendered}"
             );
         }
@@ -1606,7 +1611,10 @@ fn a_reachability_body_reaching_a_guard_through_a_method_is_refused() {
     let rendered = format!("{error:#}");
     assert!(rendered.contains("error[P018]"), "{rendered}");
     assert!(
-        rendered.contains("reaches arithmetic that traps on overflow, in `step`"),
+        rendered.contains(
+            "reaches arithmetic that traps on overflow, or a conversion that traps on a value \
+             its target cannot hold, in `step`"
+        ),
         "{rendered}"
     );
 }
@@ -1720,7 +1728,10 @@ fn each_hop_resolves_in_its_own_file() {
         "hop two must resolve to `lib`'s guarded `inner`: {rendered}"
     );
     assert!(
-        rendered.contains("reaches arithmetic that traps on overflow, in `inner`"),
+        rendered.contains(
+            "reaches arithmetic that traps on overflow, or a conversion that traps on a value \
+             its target cannot hold, in `inner`"
+        ),
         "{rendered}"
     );
 

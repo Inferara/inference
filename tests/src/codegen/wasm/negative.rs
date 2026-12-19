@@ -1193,3 +1193,35 @@ mod misplaced_self_parameter {
         );
     }
 }
+
+/// In proof mode a specification body is translated into an obligation, and
+/// the translator has no term for an `as` conversion yet, so a conversion there
+/// is refused with a located diagnostic — never a panic. The conversion
+/// compiles: the refusal is the translator's, not the backend's.
+mod cast_in_spec_body {
+    use crate::utils::{AnalysisMode, CodegenAttempt, codegen_attempt_with_mode};
+
+    #[test]
+    fn a_conversion_in_a_spec_body_is_refused_by_the_specification_translator() {
+        let source = "pub fn main() -> i32 { return 0; } spec S { fn f() forall { let n: i32 = @; \
+                      assert(n as i64 >= 0); } }";
+        let attempt = codegen_attempt_with_mode(
+            source,
+            AnalysisMode::Run,
+            inference_wasm_codegen::CompilationMode::Proof,
+        );
+        let message = match attempt {
+            CodegenAttempt::Ok(_) => panic!("the specification translator must refuse"),
+            CodegenAttempt::Panicked(payload) => panic!("must refuse, not crash: {payload}"),
+            CodegenAttempt::Rejected(message) => message,
+        };
+        let column = source.find("n as").expect("the conversion is in the source") + 1;
+        assert_eq!(
+            message,
+            format!(
+                "1:{column}: error[P002]: `as` conversions are not yet supported in \
+                 specifications (#559); state the property at the operand's own type until then"
+            )
+        );
+    }
+}

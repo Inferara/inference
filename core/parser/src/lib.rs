@@ -592,8 +592,8 @@ mod is_name_tests {
     #[test]
     fn keywords_and_multi_token_words_are_not_names() {
         for word in [
-            "unit", "checked", "wrapping", "fn", "let", "i32", "bool", "true", "my-mod", "a::b",
-            "a b", " arith", "1st", "",
+            "unit", "checked", "wrapping", "as", "fn", "let", "i32", "bool", "true", "my-mod",
+            "a::b", "a b", " arith", "1st", "",
         ] {
             assert!(!is_name(word), "{word:?} cannot be written as a name");
         }

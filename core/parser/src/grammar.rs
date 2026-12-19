@@ -2175,6 +2175,297 @@ mod tests {
         assert_eq!(left.kind, SyntaxKind::ParenthesizedExpression);
     }
 
+    // expressions: `as` conversions
+
+    /// The node-only shape of `node`: each node as its kind, with its child
+    /// nodes in parentheses; identifiers and number literals carry their text.
+    fn shape(node: &SyntaxNode, src: &str) -> String {
+        let children: Vec<String> = node.node_children().map(|n| shape(n, src)).collect();
+        match node.kind {
+            SyntaxKind::Identifier | SyntaxKind::NumberLiteral => {
+                format!("{:?}({})", node.kind, node.text(src))
+            }
+            _ if children.is_empty() => format!("{:?}", node.kind),
+            _ => format!("{:?}({})", node.kind, children.join(", ")),
+        }
+    }
+
+    /// The shape of the right-hand side of the single assignment in `src`,
+    /// which must parse cleanly.
+    fn rhs_shape(src: &str) -> String {
+        assert_clean(src);
+        let assign = first(src, SyntaxKind::AssignStatement);
+        shape(assign.nth_node(1).unwrap(), src)
+    }
+
+    #[test]
+    fn cast_binds_looser_than_prefix_unary() {
+        let src = "fn f() { x = -a as i64; }";
+        assert_eq!(
+            rhs_shape(src),
+            "CastExpression(PrefixUnaryExpression(UnaryMinus, Identifier(a)), TypeI64)"
+        );
+        let src = "fn f() { x = !a as u8; }";
+        assert_eq!(
+            rhs_shape(src),
+            "CastExpression(PrefixUnaryExpression(UnaryNot, Identifier(a)), TypeU8)"
+        );
+        let src = "fn f() { x = ~a as u8; }";
+        assert_eq!(
+            rhs_shape(src),
+            "CastExpression(PrefixUnaryExpression(UnaryBitnot, Identifier(a)), TypeU8)"
+        );
+    }
+
+    /// `as` binds tighter than every binary operator, so it takes only the
+    /// operand right before it, whichever operator precedes that operand.
+    #[test]
+    fn cast_binds_tighter_than_every_binary_operator() {
+        for op in [
+            "**", "*", "/", "%", "+", "-", "<<", ">>", "&", "^", "|", "<", "<=", ">", ">=", "==",
+            "!=", "&&", "||",
+        ] {
+            let src = format!("fn f() {{ x = a {op} b as u64; }}");
+            assert_eq!(
+                rhs_shape(&src),
+                "BinaryExpression(Identifier(a), CastExpression(Identifier(b), TypeU64))",
+                "for operator {op}"
+            );
+            let src = format!("fn f() {{ x = a as u64 {op} b; }}");
+            assert_eq!(
+                rhs_shape(&src),
+                "BinaryExpression(CastExpression(Identifier(a), TypeU64), Identifier(b))",
+                "for operator {op}"
+            );
+        }
+    }
+
+    #[test]
+    fn cast_operand_of_power_is_its_left_neighbour() {
+        let src = "fn f() { x = x as u8 ** 2; }";
+        assert_eq!(
+            rhs_shape(src),
+            "BinaryExpression(CastExpression(Identifier(x), TypeU8), NumberLiteral(2))"
+        );
+        let src = "fn f() { x = a ** b ** c as u8; }";
+        assert_eq!(
+            rhs_shape(src),
+            "BinaryExpression(Identifier(a), BinaryExpression(Identifier(b), \
+             CastExpression(Identifier(c), TypeU8)))"
+        );
+    }
+
+    #[test]
+    fn cast_is_left_associative() {
+        let src = "fn f() { x = a as u32 as u64; }";
+        assert_eq!(
+            rhs_shape(src),
+            "CastExpression(CastExpression(Identifier(a), TypeU32), TypeU64)"
+        );
+        let src = "fn f() { x = a as i8 as i16 as i32; }";
+        assert_eq!(
+            rhs_shape(src),
+            "CastExpression(CastExpression(CastExpression(Identifier(a), TypeI8), TypeI16), \
+             TypeI32)"
+        );
+    }
+
+    /// The postfix chain binds tighter than `as`, so the conversion takes the
+    /// whole chain as its operand.
+    #[test]
+    fn cast_takes_the_whole_postfix_chain() {
+        let src = "fn f() { x = a.b[i] as u64; }";
+        assert_eq!(
+            rhs_shape(src),
+            "CastExpression(ArrayIndexAccessExpression(MemberAccessExpression(Identifier(a), \
+             Identifier(b)), Identifier(i)), TypeU64)"
+        );
+        let src = "fn f() { x = g(y) as u64; }";
+        assert_eq!(
+            rhs_shape(src),
+            "CastExpression(FunctionCallExpression(Identifier(g), Identifier(y)), TypeU64)"
+        );
+        let src = "fn f() { x = s.m() as i16; }";
+        assert_eq!(
+            rhs_shape(src),
+            "CastExpression(FunctionCallExpression(MemberAccessExpression(Identifier(s), \
+             Identifier(m))), TypeI16)"
+        );
+    }
+
+    #[test]
+    fn parenthesized_operand_is_cast_as_a_whole() {
+        let src = "fn f() { x = (a + b) as i64; }";
+        assert_eq!(
+            rhs_shape(src),
+            "CastExpression(ParenthesizedExpression(BinaryExpression(Identifier(a), \
+             Identifier(b))), TypeI64)"
+        );
+        let src = "fn f() { x = wrapping(a as u8); }";
+        assert_eq!(
+            rhs_shape(src),
+            "ArithModeExpression(CastExpression(Identifier(a), TypeU8))"
+        );
+    }
+
+    /// A type keyword ends an expression, so a `-1` after the target is the
+    /// subtraction operator and not a stray negative literal.
+    #[test]
+    fn minus_after_a_cast_target_is_subtraction() {
+        for src in [
+            "fn f() { x = x as i64 -1; }",
+            "fn f() { x = x as i64-1; }",
+            "fn f() { x = x as i64 - 1; }",
+        ] {
+            assert_eq!(
+                rhs_shape(src),
+                "BinaryExpression(CastExpression(Identifier(x), TypeI64), NumberLiteral(1))",
+                "for {src:?}"
+            );
+        }
+    }
+
+    /// `x as u64 < y` could read as a type with arguments; it is a comparison
+    /// whose left operand is the conversion.
+    #[test]
+    fn comparison_after_a_cast_target_is_a_comparison() {
+        let src = "fn f() { x = x as u64 < y; }";
+        assert_eq!(
+            rhs_shape(src),
+            "BinaryExpression(CastExpression(Identifier(x), TypeU64), Identifier(y))"
+        );
+        let src = "fn f() { x = x as u64 > y; }";
+        assert_eq!(
+            rhs_shape(src),
+            "BinaryExpression(CastExpression(Identifier(x), TypeU64), Identifier(y))"
+        );
+    }
+
+    #[test]
+    fn cast_target_is_a_full_type() {
+        for (src, target) in [
+            ("fn f() { x = a as i8; }", "TypeI8"),
+            ("fn f() { x = a as i16; }", "TypeI16"),
+            ("fn f() { x = a as i32; }", "TypeI32"),
+            ("fn f() { x = a as u16; }", "TypeU16"),
+            ("fn f() { x = a as u32; }", "TypeU32"),
+            ("fn f() { x = a as bool; }", "TypeBool"),
+            ("fn f() { x = a as Foo; }", "Identifier(Foo)"),
+            ("fn f() { x = a as (); }", "TypeUnit"),
+        ] {
+            assert_eq!(
+                rhs_shape(src),
+                format!("CastExpression(Identifier(a), {target})"),
+                "for {src:?}"
+            );
+        }
+        let src = "fn f() { x = a as m::Foo; }";
+        let cast = first(src, SyntaxKind::CastExpression);
+        assert_clean(src);
+        assert_eq!(
+            cast.nth_node(1).unwrap().kind,
+            SyntaxKind::TypeQualifiedName
+        );
+        assert_eq!(cast.nth_node(1).unwrap().text(src), "m::Foo");
+        let src = "fn f() { x = a as [i32; 2]; }";
+        let cast = first(src, SyntaxKind::CastExpression);
+        assert_clean(src);
+        assert_eq!(cast.nth_node(1).unwrap().kind, SyntaxKind::TypeArray);
+        assert_eq!(cast.nth_node(1).unwrap().text(src), "[i32; 2]");
+    }
+
+    #[test]
+    fn cast_in_conditions_and_other_positions() {
+        let src = "fn f() { if x as u64 < y { } }";
+        assert_clean(src);
+        let cond = first(src, SyntaxKind::IfStatement);
+        assert_eq!(
+            shape(cond.nth_node(0).unwrap(), src),
+            "BinaryExpression(CastExpression(Identifier(x), TypeU64), Identifier(y))"
+        );
+        let src = "fn f() { loop x as bool { break; } }";
+        assert_clean(src);
+        let cond = first(src, SyntaxKind::LoopStatement);
+        assert_eq!(
+            shape(cond.nth_node(0).unwrap(), src),
+            "CastExpression(Identifier(x), TypeBool)"
+        );
+        let src = "fn f() -> u64 { return x as u64; }";
+        assert_clean(src);
+        let ret = first(src, SyntaxKind::ReturnStatement);
+        assert_eq!(
+            shape(ret.nth_node(0).unwrap(), src),
+            "CastExpression(Identifier(x), TypeU64)"
+        );
+        let src = "fn f() { let y: u64 = x as u64; g(x as u8, y); assert x as i64 == 0; }";
+        assert_clean(src);
+        assert_eq!(
+            count_kind(&parse_to_cst(src).0, SyntaxKind::CastExpression),
+            3
+        );
+    }
+
+    /// A missing target is reported once, and the conversion node still
+    /// closes over its operand.
+    ///
+    /// A value written where the target belongs (`a as -1`, `a as 5`) is not
+    /// consumed by the conversion, so the statement then reports the missing
+    /// `;` before it, exactly as `let y: -1 = 2;` does for a missing annotation
+    /// type: the recovery is the type position's, not the conversion's.
+    #[test]
+    fn missing_cast_target_is_one_error() {
+        for src in ["fn f() { x = a as; }", "fn f() { x = a as + b; }"] {
+            let (root, msgs) = parse_messages(src);
+            assert_eq!(
+                msgs,
+                ["expected a type"],
+                "for {src:?}:\n{}",
+                root.debug_tree(src)
+            );
+            assert_eq!(
+                count_kind(&root, SyntaxKind::CastExpression),
+                1,
+                "for {src:?}:\n{}",
+                root.debug_tree(src)
+            );
+        }
+        for src in ["fn f() { x = a as -1; }", "fn f() { x = a as 5; }"] {
+            let (root, msgs) = parse_messages(src);
+            assert_eq!(
+                msgs,
+                ["expected a type", "expected Semi"],
+                "for {src:?}:\n{}",
+                root.debug_tree(src)
+            );
+            assert_eq!(
+                count_kind(&root, SyntaxKind::CastExpression),
+                1,
+                "for {src:?}:\n{}",
+                root.debug_tree(src)
+            );
+        }
+    }
+
+    #[test]
+    fn as_is_reserved_and_cannot_be_a_name() {
+        for src in [
+            "fn f() { let as: i32 = 1; }",
+            "fn as() { }",
+            "fn f(as: i32) { }",
+            "struct as { }",
+        ] {
+            let (_, msgs) = parse_messages(src);
+            assert!(!msgs.is_empty(), "`as` must not parse as a name in {src:?}");
+        }
+    }
+
+    #[test]
+    fn leading_as_is_not_an_expression() {
+        let (root, msgs) = parse_messages("fn f() { x = as u64; }");
+        assert!(!msgs.is_empty());
+        assert_eq!(count_kind(&root, SyntaxKind::CastExpression), 0);
+    }
+
     // disambiguations
 
     #[test]

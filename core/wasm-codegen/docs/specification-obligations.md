@@ -332,8 +332,10 @@ admits.
 
 The guard is what puts the trap there. `+`, `-`, `*` and unary `-` carry one wherever
 the source has not written `wrapping(...)` around them: it traps through `unreachable`
-when the result leaves the operand type. Inside a `wrapping(...)` the operator is the
-bare machine instruction and there is no trap site at all.
+when the result leaves the operand type. So does an `as` conversion in an executable
+body that can lose a value, trapping when the value does not fit its target. Inside a
+`wrapping(...)` the operator is the bare machine instruction and there is no trap site at
+all.
 
 ```inference
 pub fn fixmul(a: i64, b: i64) -> i64 {
@@ -446,7 +448,11 @@ Because the judgment fixes an arbitrary typed entry vector before letting the ch
 range, that trap makes the theorem false rather than narrowing it — and in a `unique` body
 worse than false, since a trapping choice shrinks the successful set. Such an operator is
 refused by P017's second wording, with `wrapping(...)` accepted throughout as the remedy,
-and a body that *reaches* a guarded function through calls is refused by **P018**.
+and a body that *reaches* a guarded function through calls is refused by **P018**. A
+checked `as` conversion that can lose a value is refused by P017 too, in words of its own
+that offer no `wrapping(...)`: the translator refuses every conversion in a specification
+body for now (P002, [#559](https://github.com/Inferara/inference/issues/559)), so the
+remedy is stating the property at the operand's own type.
 
 ### What the corpus gate can and cannot say
 
@@ -536,7 +542,7 @@ function.
 | P014 | a constant-folded out-of-bounds index | the same fact analysis rule A037 states, at the spelling A037 cannot see |
 | P015 | a parameter, a `@`, or an aggregate leaf at an `enum` declared with no variants | an uninhabited type has no value for the claim to range over, so the obligation would either say nothing or be unprovable for a reason unrelated to the program; A009 only *warns* about the declaration, so such an enum really does reach here |
 | P016 | a non-constant array index inside an `exists`/`unique` body | code generation guards the access with a trap, and a reachability judgment fixes the entry vector before the choices range — an entry whose index trips the guard leaves no successful run, making the claim false rather than narrowing it |
-| P017 | `checked(...)` or `wrapping(...)` in a `forall`/plain body; arithmetic whose effective mode traps in an `exists`/`unique` body | an obligation's arithmetic *is* the wrapping machine operator, so an annotation over it would be silently dropped; a reachability body is reduced, so a trap in it empties the observation set and makes the claim false. `wrapping(...)` is the remedy in the second case and the refusal in the first |
+| P017 | `checked(...)` or `wrapping(...)` in a `forall`/plain body; arithmetic whose effective mode traps in an `exists`/`unique` body | an obligation's arithmetic *is* the wrapping machine operator, so an annotation over it would be silently dropped; a reachability body is reduced, so a trap in it empties the observation set and makes the claim false. `wrapping(...)` is the remedy in the second case, except for a lossy `as` conversion, which P002 refuses whatever its mode, and the refusal in the first |
 | P018 | an `exists`/`unique` body that reaches a function carrying an overflow guard through calls | the judgment reduces callee activations too, so a guard one call deep is this body's trap; a callee code generation cannot resolve counts as carrying one, and `external fn` callees are skipped for the linker to judge |
 | P008 | an aggregate as the value a `unique` block singles out | uniqueness is stated one scalar value at a time; draw one `@` per component |
 | P019 | a `let … = @;` inside an `if` arm, an `assume` block or a plain block of a `unique` block or `unique` body | a `unique` scope compares only the values drawn directly in it |

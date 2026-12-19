@@ -1160,13 +1160,14 @@ pub(crate) mod gate {
     /// same reason. `BI_loop` alone is produced by any `while`; it is the result
     /// type on it that no Inference lowering emits.
     ///
-    /// Three of the four forms are unproducible here and one is not, and the
+    /// Two of the four forms are unproducible here and two are not, and the
     /// difference is worth keeping straight rather than letting the stronger
-    /// claim cover them all. `BI_select` in any form, a `BI_loop` carrying a
-    /// result type, and `BI_cvtop` in either direction have no emitter arm at all
-    /// — this compiler never selects, its `while` lowering always writes
-    /// `BT_valtype None`, and it emits no width conversion, narrowing sub-`i32`
-    /// values with shifts and masks instead. `BI_load T_i32 None (Ma 0%N 2%N)` is
+    /// claim cover them all. `BI_select` in any form and a `BI_loop` carrying a
+    /// result type have no emitter arm at all — this compiler never selects, and
+    /// its `while` lowering always writes `BT_valtype None`. `BI_cvtop` does now
+    /// have one, an `as` conversion, but no source in the corpus holds a
+    /// conversion, so here it still comes only from the merged body.
+    /// `BI_load T_i32 None (Ma 0%N 2%N)` is
     /// merely *absent from the corpus*: an ordinary `values[i]` emits exactly that
     /// form, so what that needle pins is the merged body's lowering staying put,
     /// not a shape only a foreign compiler can reach.
@@ -2060,8 +2061,9 @@ pub(crate) mod gate {
     ///
     /// The eight width-changing operators are here for the same reason and are
     /// the module's only producer of `Unop_extend`, `cvtop` and `BI_cvtop`:
-    /// Inference codegen narrows sub-i32 values with shifts and masks and emits
-    /// no conversion at all, so nothing in the corpus reaches them. They also
+    /// Inference codegen narrows sub-i32 values with shifts and masks and never
+    /// emits a sign-extension operator, and while an `as` conversion emits the
+    /// three width conversions, no corpus source holds one. They also
     /// split across two constructors along a line the WASM mnemonics obscure —
     /// the five `extendN_s` are unops, the three `wrap`/`extend_i32` are cvtops —
     /// which is exactly the kind of shape only elaboration settles.

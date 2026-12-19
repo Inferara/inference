@@ -236,7 +236,7 @@
 //!   language and survives monomorphization. See
 //!   [`rules::generic_not_supported`].
 //!
-//! ### Arithmetic Overflow Known Before the Program Runs (A052)
+//! ### Arithmetic Overflow Known Before the Program Runs (A052, A059)
 //!
 //! - A052: an operation whose operands fold to constants and whose result leaves
 //!   the type it is performed at is rejected, because `+`, `-`, `*` and unary
@@ -247,14 +247,26 @@
 //!   call do not. An operator inside a `wrapping(...)` is exempt and folds
 //!   modularly, that spelling being the only way left to write a constant that
 //!   wraps. An operation with an operand A022 owns is skipped, so a literal out
-//!   of range is one finding rather than two. See
+//!   of range is one finding rather than two. An `as` conversion folds too: to
+//!   its operand's value when the target holds it, to the wrap under
+//!   `wrapping(...)`, and to nothing when a checked one cannot hold it. See
 //!   [`rules::constant_arithmetic_overflow`].
+//! - A059: a checked `as` conversion that can lose a value, whose operand folds
+//!   to a constant outside the target, is rejected for the same reason: it traps
+//!   on every run that reaches it. It runs on A052's walk with A052's fold, so a
+//!   conversion of an overflowing operation is A052's finding alone, and
+//!   `wrapping(A + B) as u8` is a conversion of the wrapped sum. A conversion
+//!   inside a `wrapping(...)` is exempt. The operand folds only as far as A052's
+//!   fold reaches, so a module-scope constant operand is not folded and its
+//!   conversion is left to the run-time guard. See
+//!   [`rules::conversion_always_traps`].
 //!
 //! ### Arithmetic-Mode Annotations (A053, A054)
 //!
 //! - A053: `checked(e)` and `wrapping(e)` must contain an operator to govern.
-//!   The annotation reaches the `+`, `-`, `*` and unary `-` written between its
-//!   own parentheses and nothing else — not the body of a function called
+//!   The annotation reaches the `+`, `-`, `*`, unary `-` and lossy `as`
+//!   conversions written between its own parentheses and nothing else — not a
+//!   conversion that cannot lose a value, not the body of a function called
 //!   inside it, and not a glued negative literal such as `-2147483648`, which is
 //!   one token carrying its own sign rather than a negation. An error rather
 //!   than a warning, because this is a typo: the annotation is somewhere other
@@ -534,6 +546,7 @@ mod tests {
             AnalysisDiagnostic::ArrayIndexNotProvenInBounds { index: Some("i".to_string()), number: inference_type_checker::type_info::NumberType::I32, length: 8, lo: -1, hi: 7, location: dummy_location() },
             AnalysisDiagnostic::AssertAlwaysFails { location: dummy_location() },
             AnalysisDiagnostic::StaticDataExceedsMemory { data: errors::ConstantData { items: Vec::new(), total: 0 }, refusal: inference_compiler_interface::StaticDataError { data_bytes: 0, stack_bytes: 0, stack_requested: false, pages: 1 }, chain_bytes: 0, layout: MemoryLayout::default(), location: dummy_location() },
+            AnalysisDiagnostic::ConversionAlwaysTraps { expression: "X as u8".to_string(), operand_source: "X".to_string(), value: 300, from: inference_type_checker::type_info::NumberType::U16, to: inference_type_checker::type_info::NumberType::U8, wrapped: 44, location: dummy_location() },
         ];
 
         let rules = rules::all_rules();

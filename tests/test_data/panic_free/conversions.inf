@@ -1,0 +1,15 @@
+// Every class of conversion between the executable integer types runs to a
+// module: lossless widening of both signednesses, a checked narrowing that
+// carries a guard, a wrapping one that re-narrows, a 64-bit operand wrapped to
+// 32 bits, and a conversion inside a specification body, which a compile build
+// strips and a proof build has to get through without aborting.
+pub fn widen(a: i8, b: u16) -> i64 { return a as i64 + b as i64; }
+pub fn narrow(x: i64) -> u8 { return x as u8; }
+pub fn wrap(x: i32) -> i8 { return wrapping(x as i8); }
+pub fn split(x: u64) -> u32 { return wrapping(x as u32); }
+spec S {
+    fn claim(x: u8) forall {
+        let w: u32 = x as u32;
+        assert(w <= 255);
+    }
+}

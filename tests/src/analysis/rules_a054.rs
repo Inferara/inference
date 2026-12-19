@@ -244,4 +244,50 @@ mod analysis_rules_tests {
         );
         assert_eq!(count_a054(&meaningful), 0);
     }
+
+    #[test]
+    fn an_annotation_naming_the_default_over_a_lossy_conversion_is_redundant() {
+        for (from, to) in [("u64", "u32"), ("i32", "u8"), ("i8", "u16"), ("u32", "i32")] {
+            let redundant = format!(
+                "pub fn f(x: {from}) -> {to} {{ return {}(x as {to}); }}",
+                redundant_spelling()
+            );
+            assert_eq!(a054_rule_ids(&redundant), vec!["A054"], "{redundant}");
+            let meaningful = format!(
+                "pub fn f(x: {from}) -> {to} {{ return {}(x as {to}); }}",
+                meaningful_spelling()
+            );
+            assert_eq!(count_a054(&meaningful), 0, "{meaningful}");
+        }
+    }
+
+    #[test]
+    fn an_annotation_restoring_the_default_over_a_conversion_changes_something() {
+        let source = format!(
+            "pub fn f(a: i32, b: i32) -> u8 {{ return {}((a + b) as u8 + {}(a as u8)); }}",
+            meaningful_spelling(),
+            redundant_spelling()
+        );
+        assert_eq!(count_a054(&source), 0, "{source}");
+        let doubled = format!(
+            "pub fn f(a: i32) -> u8 {{ return {m}({m}(a as u8) + 1); }}",
+            m = meaningful_spelling()
+        );
+        assert_eq!(a054_rule_ids(&doubled), vec!["A054"], "{doubled}");
+    }
+
+    #[test]
+    fn the_message_names_a_lossy_conversion_among_the_operators_the_default_governs() {
+        let source = format!(
+            "pub fn f(x: u64) -> u32 {{ return {}(x as u32); }}",
+            redundant_spelling()
+        );
+        let messages = a054_messages(&source);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains("`+`, `-`, `*`, unary `-` and a lossy `as` already"),
+            "{}",
+            messages[0]
+        );
+    }
 }

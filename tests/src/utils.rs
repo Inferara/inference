@@ -950,7 +950,7 @@ fn collect_exprs_from_expr(
             collect_exprs_from_expr(arena, *left, predicate, results);
             collect_exprs_from_expr(arena, *right, predicate, results);
         }
-        Expr::PrefixUnary { expr, .. } => {
+        Expr::PrefixUnary { expr, .. } | Expr::Cast { expr, .. } => {
             collect_exprs_from_expr(arena, *expr, predicate, results);
         }
         Expr::Parenthesized { expr } | Expr::ArithMode { expr, .. } => {

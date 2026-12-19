@@ -354,6 +354,10 @@ fn expr_children(arena: &AstArena, id: ExprId) -> Vec<NodeId> {
             out.push(NodeId::Expr(*value));
             out.push(NodeId::Expr(*count));
         }
+        Expr::Cast { expr, ty } => {
+            out.push(NodeId::Expr(*expr));
+            out.push(NodeId::Type(*ty));
+        }
         Expr::Type(ty) => out.push(NodeId::Type(*ty)),
         Expr::NumberLiteral { .. }
         | Expr::BoolLiteral { .. }
@@ -553,6 +557,44 @@ mod tests {
         let arg =
             hit_test(&arena, file, source.find("y)").unwrap() as u32).expect("covers the argument");
         assert_eq!(hit_text(&arena, source, &arg), "y");
+    }
+
+    /// `operand as Target`: the operand and the target type are both descent
+    /// targets under the conversion, and the `as` between them is covered by
+    /// the conversion alone.
+    #[test]
+    fn hits_the_operand_and_the_target_of_a_conversion() {
+        let source = "fn f() -> u64 { return count as Width; }";
+        let (arena, file) = single_file(source);
+
+        let operand =
+            hit_test(&arena, file, source.find("count").unwrap() as u32).expect("the operand");
+        assert_eq!(hit_text(&arena, source, &operand), "count");
+        assert!(matches!(operand.node, NodeId::Ident(_)));
+        let NodeId::Expr(parent) = operand.ancestors[operand.ancestors.len() - 2] else {
+            panic!(
+                "expected the conversion above the operand: {:?}",
+                operand.ancestors
+            );
+        };
+        assert!(matches!(arena[parent].kind, Expr::Cast { .. }));
+
+        let target =
+            hit_test(&arena, file, source.find("Width").unwrap() as u32).expect("the target");
+        assert_eq!(hit_text(&arena, source, &target), "Width");
+        assert!(matches!(target.node, NodeId::Ident(_)));
+        assert!(
+            matches!(
+                target.ancestors[target.ancestors.len() - 2..],
+                [NodeId::Expr(cast), NodeId::Type(_)] if cast == parent
+            ),
+            "the target is reached through its type node under the conversion: {target:?}"
+        );
+
+        let keyword =
+            hit_test(&arena, file, source.find("as").unwrap() as u32).expect("the keyword");
+        assert_eq!(keyword.node, NodeId::Expr(parent));
+        assert_eq!(hit_text(&arena, source, &keyword), "count as Width");
     }
 
     #[test]

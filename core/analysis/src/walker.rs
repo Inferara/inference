@@ -143,6 +143,7 @@ pub(crate) fn expr_children(
         Expr::PrefixUnary { expr, .. }
         | Expr::Parenthesized { expr }
         | Expr::ArithMode { expr, .. }
+        | Expr::Cast { expr, .. }
         | Expr::MemberAccess { expr, .. }
         | Expr::TypeMemberAccess { expr, .. } => visit(*expr),
         Expr::ArrayIndexAccess { array, index } => {
@@ -174,35 +175,19 @@ pub(crate) fn expr_children(
 }
 
 /// The operator an arithmetic-mode annotation would govern at this node, or
-/// `None` when the node is not one.
+/// `None` when the node is not one, for a rule that only asks whether there is
+/// one.
 ///
-/// The type is read off the node code generation reads it off — a binary
-/// operator's left operand, a negation's own node — and the operator is then put
-/// to the same `NumberType::has_operator` question the emitter's classifier
-/// asks, so what the rules call a governed operator and what the emitter puts a
-/// guard on are decided from the same fact. A `bool` or an aggregate carries no
-/// arithmetic for an annotation to reach, and a node whose type was never
-/// recorded is not one this rule can speak about.
+/// A rule that needs the types asks [`TypedContext::governed_operator`]
+/// directly. Its answer is the classifier the emitter asks as well, so what the
+/// rules call a governed operator and what the emitter puts a guard on are one
+/// set. A conversion is governed only when it can lose a value, and it is the
+/// one operator whose result is measured against a type other than its
+/// operand's: a rule asking whether a result fits reads the
+/// [`target`](inference_type_checker::type_info::GovernedOperator::target),
+/// never the source.
 pub(crate) fn governed_operator(ctx: &TypedContext, expr_id: ExprId) -> Option<GuardedOp> {
-    governed_operator_at(ctx, expr_id).map(|(op, _)| op)
-}
-
-/// [`governed_operator`] with the numeric type the operator is performed at.
-///
-/// One type serves the operands and the result — this language has no widening
-/// and no operator whose result is wider than what it consumed — so the type
-/// read off the operand is also the type a result has to fit, which is what the
-/// rule about a constant result leaving its type measures against.
-pub(crate) fn governed_operator_at(
-    ctx: &TypedContext,
-    expr_id: ExprId,
-) -> Option<(GuardedOp, NumberType)> {
-    let (op, operand) = ctx.arena().guarded_operator(expr_id)?;
-    let type_info = ctx.get_node_typeinfo(NodeId::Expr(operand))?;
-    let TypeInfoKind::Number(number) = type_info.kind else {
-        return None;
-    };
-    number.has_operator(op).then_some((op, number))
+    ctx.governed_operator(expr_id).map(|governed| governed.op)
 }
 
 /// Whether the literal text `value` names a number outside `number`'s range.

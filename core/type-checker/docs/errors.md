@@ -622,17 +622,97 @@ fn test() {
     let y: i64 = 20;
     let z: i32 = x + y;
     // Error: cannot apply operator `Add` to operands of different types: `i32` and `i64`
-    // note: Inference has no implicit widening and no cast operator, so `i32` and `i64`
-    //       never combine; change one of the two declarations so both operands have the
-    //       same type
+    // note: Inference has no implicit widening; convert the left operand with `as i64` —
+    //       every `i32` value fits `i64`, so this conversion cannot fail
 }
 ```
 
-**Solution**: Change one of the two declarations so both operands have the same type.
+**Solution**: Convert an operand with `as`, or change one of the two declarations so both operands have the same type.
 
-**This is not the same as an integer literal in an operand position.** Two *typed* values of different widths never combine, and that has not changed: Inference has no implicit widening and no cast operator, so the only fix is at a declaration. An integer *literal* is a different thing — it has no type of its own until a position gives it one, so `let x: i64 = 10; let z: i64 = x + 20;` is fine: the literal `20` takes `x`'s type rather than being widened from `i32`. See [Integer Literal Typing](./type-system.md#integer-literal-typing) for which positions supply a type and how far it descends.
+The note is computed from the two operand types, and names the conversion that loses nothing whenever there is one:
 
-The note names the two declarations rather than suggesting an annotation on an operand, because in the usual case both operands are typed variables and there is nothing to annotate. One shape still slips past that wording: a literal beside a non-numeric peer (`b == 1` with `b: bool`) keeps its `i32` default — peer typing only offers integer types — and reports `bool` against `i32`, where "change one of the two declarations" names a declaration the literal does not have.
+| Operand types | Note |
+|---|---|
+| Both integers, one holds every value of the other (`i32` and `i64`, `u16` and `i32`) | Convert the narrower operand with `as` the wider type; the conversion cannot fail. |
+| Both integers, neither holds the other, a wider type holds both (`i32` and `u32` → `i64`) | Convert both operands with `as` the narrowest type that holds every value of both. |
+| Both integers, no type holds both (`i64` and `u64`) | Decide which type the operation belongs to and convert the other operand with `as`, which traps if the value does not fit (`wrapping(... as T)` keeps the low bits instead). |
+| Not both integers (`bool` and `i32`) | The two never combine; change one of the two declarations. |
+
+**This is not the same as an integer literal in an operand position.** Two *typed* values of different widths never combine on their own: Inference has no implicit widening, so the fix is an explicit `as` conversion or a change at a declaration. An integer *literal* is a different thing — it has no type of its own until a position gives it one, so `let x: i64 = 10; let z: i64 = x + 20;` is fine: the literal `20` takes `x`'s type rather than being widened from `i32`. See [Integer Literal Typing](./type-system.md#integer-literal-typing) for which positions supply a type and how far it descends.
+
+The note never suggests an annotation on an operand, because in the usual case both operands are typed variables and there is nothing to annotate. One shape still slips past the non-integer wording: a literal beside a non-numeric peer (`b == 1` with `b: bool`) keeps its `i32` default — peer typing only offers integer types — and reports `bool` against `i32`, where "change one of the two declarations" names a declaration the literal does not have.
+
+### `InvalidCast`
+
+An `as` conversion whose operand type or target type is not an integer type. `as` converts only between `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32` and `u64`.
+
+**Example**:
+
+```rust
+fn test(flag: bool, x: i32) {
+    let a: i32 = flag as i32;
+    // Error: cannot convert `bool` to `i32` with `as`; `as` converts only between the
+    //        integer types (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`)
+    // note: a `bool` has no numeric value; choose the integer with an `if` on it
+    let b: bool = x as bool;
+    // note: to test an integer, compare it, as in `x != 0`
+}
+```
+
+A generic parameter is refused too, with a note saying why: `T` stands for any type at instantiation, so the conversion cannot be checked once for all of them. Take the parameter at a concrete integer type instead. A struct, an enum, an array or the unit type carries no note.
+
+The conversion's type is its target even when it is refused, so `return x as bool;` in a function returning `bool` reports the conversion and nothing else. Toward a target that is not an integer type the operand is inferred like any other expression, so `5 as bool` is this error (from `i32`), not `CastOfLiteral`.
+
+### `RedundantCast`
+
+An `as` conversion to the type its operand already has.
+
+```rust
+fn test(x: u64) -> u64 {
+    return x as u64;
+    // Error: the operand already has type `u64`, so `as u64` converts nothing; remove it
+}
+```
+
+### `CastOfLiteral`
+
+An `as` conversion applied to a bare integer literal: a literal, a literal in parentheses, or a literal under a unary `-`. A literal takes its type from where it is written, and `as` is not such a place, so the literal would first default to `i32` and only then be converted.
+
+```rust
+fn test() -> u64 {
+    return 5 as u64;
+    // Error: `as` cannot be applied to the literal `5`: a literal takes its type from where
+    //        it is written, and `as` is not such a place (the literal would first default
+    //        to `i32`)
+    // note: write the literal where the type `u64` is expected, as in `let x: u64 = 5;`
+}
+```
+
+Write the literal where its type is expected — `return 5;` already denotes a `u64` here. An expression built from literals, such as `(1 + 2) as u64`, is not a bare literal and is not refused by this error.
+
+### `CastOfUzumaki`
+
+An `as` conversion whose operand has no type of its own: `@`, possibly in parentheses, or an expression that takes its type from an `@`, such as `-@` or `@ + 1`. Like a literal, `@` takes its type from where it is written, and `as` is not such a place. The refusal does not depend on the target: `@ as bool` is refused the same way.
+
+```rust
+spec S {
+    fn f() exists {
+        let n: u64 = @ as u64;
+        // Error: `as` cannot be applied to an operand with no type of its own: an `@` takes
+        //        its type from where it is written, and `as` is not such a place
+        // note: write `@` where the type `u64` is expected, as in `let x: u64 = @;`
+    }
+}
+```
+
+### How a conversion is classified
+
+A conversion that passes these checks is classified once, by `NumberType::cast_kind`, and the class is recorded on the conversion (`TypedContext::cast_kind`):
+
+- **Lossless** — the target holds every value of the operand's type (`u8 as u32`, `u32 as i64`). The value is kept and the conversion cannot fail.
+- **Narrowing** — every other pair, including a change of sign that can lose a value (`i32 as u64`, `u32 as i32`, `u64 as i64`). Under the checked mode a value the target cannot hold traps; under `wrapping(...)` the conversion keeps the value's low bits, read at the target's signedness.
+
+In a module `const` initializer the conversion is evaluated: a checked narrowing conversion of a value that does not fit is reported as a constant evaluation failure, for example `` `as u8` receives 300, which does not fit `u8` (0..=255); write `wrapping(... as u8)` to keep the low 8 bits (`44`) if that is the value you mean ``. In a function body a conversion compiles: a checked narrowing one compares its operand against the target's bounds and traps when it does not fit, and analysis rule A059 rejects one whose operand folds — from literals and the function body's own `const` bindings, what A052's fold sees — to a value the target cannot hold. A module-scope constant operand is not folded, so such a conversion is left to its run-time guard. A narrowing conversion is an operator `wrapping(...)` and `checked(...)` govern, so `wrapping(A as u8)` is the spelling that keeps the low bits; a lossless one governs nothing. Only the specification translator does not handle a conversion yet ([#559](https://github.com/Inferara/inference/issues/559)): one in a specification body compiled under proof mode is refused with a diagnostic.
 
 ---
 

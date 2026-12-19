@@ -1,0 +1,3 @@
+// `as` to the type the operand already has converts nothing. The type checker
+// refuses the conversion and asks for it to be removed.
+pub fn f(x: u64) -> u64 { return x as u64; }

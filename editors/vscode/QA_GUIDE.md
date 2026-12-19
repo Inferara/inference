@@ -231,6 +231,7 @@ Many QA cases below are covered by automated tests (`npm test`). Cases marked wi
 | 5.11 | Block comment `/* ... */` | Highlighted as comment | |
 | 5.12 | Function names in declarations | Highlighted as function definitions | |
 | 5.13 | `checked(a + b)` and `wrapping(a + b)` | `checked` and `wrapping` highlighted as keywords, not as function calls | |
+| 5.13a | `let w: u64 = x as u64;` and `assert x;` | `as` highlighted as a keyword (operator); `assert` keeps its control-keyword scope, so `as` is not matched inside it | |
 | 5.14 | `fn unit() {` and `-> unit` | `unit` highlighted as a reserved word, not as a function or type name; `unit_count` stays an ordinary name | |
 | 5.15 | `type A = i32;` | `type` is NOT highlighted as a keyword (type aliases were removed from the language) | |
 

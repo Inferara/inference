@@ -23,6 +23,7 @@ mod bounds_elided_link;
 mod bounds_elision;
 mod bulk_free;
 mod bulk_memory_golden;
+mod cast;
 mod checked_arith;
 mod checked_link;
 mod div_overflow;

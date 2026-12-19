@@ -36,6 +36,11 @@
 //! - [`TypeCheckError::InvalidUnaryOperand`] - Invalid type for unary operator
 //! - [`TypeCheckError::BinaryOperandTypeMismatch`] - Operand types don't match
 //! - [`TypeCheckError::ArithModeOnNonScalar`] - `checked`/`wrapping` over a non-scalar
+//! - [`TypeCheckError::InvalidCast`] - `as` between types that are not both integers
+//! - [`TypeCheckError::RedundantCast`] - `as` to the type the operand already has
+//! - [`TypeCheckError::CastOfLiteral`] - `as` applied to a bare integer literal
+//! - [`TypeCheckError::CastOfUzumaki`] - `as` applied to an operand that takes its type
+//!   from an `@`
 //!
 //! **Function and Method Errors**:
 //! - [`TypeCheckError::ArgumentCountMismatch`] - Wrong number of arguments
@@ -85,7 +90,75 @@ use std::fmt::{self, Display, Formatter};
 use inference_ast::nodes::{ArithMode, Location, OperatorKind, UnaryOperatorKind};
 use thiserror::Error;
 
-use crate::type_info::{NumberType, TypeInfo, TypeInfoKind};
+use crate::type_info::{CastKind, NumberType, TypeInfo, TypeInfoKind};
+
+/// The note a [`TypeCheckError::InvalidCast`] carries, with its leading line
+/// break, or nothing when no advice is more specific than the message.
+fn invalid_cast_note(from: &TypeInfo, to: &TypeInfo) -> String {
+    match (&from.kind, &to.kind) {
+        (TypeInfoKind::Bool, _) => String::from(
+            "\nnote: a `bool` has no numeric value; choose the integer with an `if` on it",
+        ),
+        (TypeInfoKind::Number(_), TypeInfoKind::Bool) => {
+            String::from("\nnote: to test an integer, compare it, as in `x != 0`")
+        }
+        (TypeInfoKind::Generic(name), _) | (_, TypeInfoKind::Generic(name)) => format!(
+            "\nnote: `{name}` stands for any type at instantiation, so the conversion cannot be \
+             checked once for all of them; take the parameter at a concrete integer type"
+        ),
+        _ => String::new(),
+    }
+}
+
+/// The note a [`TypeCheckError::BinaryOperandTypeMismatch`] carries.
+///
+/// Two integer operands can always be made to agree with `as`, and the note
+/// names the conversion that loses nothing when there is one: the narrower
+/// operand converted to the wider when one holds every value of the other, or
+/// both converted to the narrowest type that holds every value of both. When no
+/// type does, choosing is the author's decision, and the note says what the
+/// conversion does with a value that does not fit. Operands that are not both
+/// integers never combine.
+fn binary_mismatch_note(left: &TypeInfo, right: &TypeInfo) -> String {
+    let (TypeInfoKind::Number(l), TypeInfoKind::Number(r)) = (&left.kind, &right.kind) else {
+        return format!(
+            "`{left}` and `{right}` never combine; change one of the two declarations so both \
+             operands have the same type"
+        );
+    };
+    let (l, r) = (*l, *r);
+    let widening = |side: &str, narrow: NumberType, wide: NumberType| {
+        format!(
+            "Inference has no implicit widening; convert the {side} operand with `as {wide}` — \
+             every `{narrow}` value fits `{wide}`, so this conversion cannot fail",
+            narrow = narrow.as_str(),
+            wide = wide.as_str()
+        )
+    };
+    if NumberType::cast_kind(l, r) == CastKind::Lossless {
+        return widening("left", l, r);
+    }
+    if NumberType::cast_kind(r, l) == CastKind::Lossless {
+        return widening("right", r, l);
+    }
+    match NumberType::narrowest_common(l, r) {
+        Some(common) => format!(
+            "Inference has no implicit widening, and neither `{l}` nor `{r}` holds every value of \
+             the other; convert both operands with `as {c}`, which holds every value of both",
+            l = l.as_str(),
+            r = r.as_str(),
+            c = common.as_str()
+        ),
+        None => format!(
+            "Inference has no implicit widening, and no integer type holds every value of both \
+             `{l}` and `{r}`; decide which type the operation belongs to and convert the other \
+             operand with `as`, which traps if the value does not fit (write `wrapping(... as T)` \
+             to keep the low bits instead)",
+            l = l.as_str(),
+            r = r.as_str()
+        ),
+    }
+}
 
 /// How a diagnostic names the kind of value an arithmetic-mode annotation was
 /// written over, together with the clause saying why the annotation has nothing
@@ -395,6 +468,9 @@ pub enum ConstEvalFailure {
     },
     /// An index past the end of the constant array it reads.
     IndexOutOfBounds { index: i128, length: u32 },
+    /// A checked narrowing `as` whose operand's value does not fit the target
+    /// type `to`.
+    CastOutOfRange { value: i128, to: NumberType },
 }
 
 impl Display for ConstEvalFailure {
@@ -431,25 +507,28 @@ impl Display for ConstEvalFailure {
                 f,
                 "`{op}` shifts by {count}, but a `{}` shift count must be in 0..{}",
                 number.as_str(),
-                number_bits(*number)
+                number.bits()
             ),
             ConstEvalFailure::IndexOutOfBounds { index, length } => write!(
                 f,
                 "index {index} is out of bounds for an array of length {length}; valid indices \
                  are 0..{length}"
             ),
+            ConstEvalFailure::CastOutOfRange { value, to } => {
+                let range = to.range();
+                write!(
+                    f,
+                    "`as {ty}` receives {value}, which does not fit `{ty}` ({}..={}); write \
+                     `wrapping(... as {ty})` to keep the low {} bits (`{}`) if that is the value \
+                     you mean",
+                    range.start(),
+                    range.end(),
+                    to.bits(),
+                    to.wrap(*value),
+                    ty = to.as_str()
+                )
+            }
         }
-    }
-}
-
-/// The bit width of a number type: the bound a shift count must stay below.
-#[must_use = "returns the width without side effects"]
-pub(crate) fn number_bits(number: NumberType) -> u32 {
-    match number {
-        NumberType::I8 | NumberType::U8 => 8,
-        NumberType::I16 | NumberType::U16 => 16,
-        NumberType::I32 | NumberType::U32 => 32,
-        NumberType::I64 | NumberType::U64 => 64,
     }
 }
 
@@ -589,8 +668,9 @@ pub enum TypeCheckError {
 
     /// `checked(e)` / `wrapping(e)` over an expression that is not scalar.
     ///
-    /// Both annotations say how the `+`, `-`, `*` and unary `-` written inside
-    /// them treat a result that does not fit its type. A `bool` expression is
+    /// Both annotations say how the `+`, `-`, `*`, unary `-` and `as`
+    /// conversions that can lose a value written inside them treat a result
+    /// that does not fit its type. A `bool` expression is
     /// squarely in scope — `checked(a + b == c)` and `wrapping(a * b > c)` are
     /// the comparison-of-sums shapes an author writes at a boundary — so the
     /// line is drawn at the scalar types: a struct, an array, a unit value or a
@@ -601,8 +681,9 @@ pub enum TypeCheckError {
     /// reported by the analysis rule that owns decorative annotations.
     #[error(
         "{location}: `{spelling}(...)` cannot be applied to `{found_type}`; the annotation fixes \
-         how `+`, `-`, `*` and unary `-` behave when their result leaves the operand type, which \
-         is a property of the scalar number types, and `{found_type}` is {clause}\nnote: \
+         how `+`, `-`, `*`, unary `-` and a lossy `as` behave when their result does not fit its \
+         type, which is a property of the scalar number types, and `{found_type}` is \
+         {clause}\nnote: \
          annotate the arithmetic on the scalar leaves instead, as in \
          `P {{ x: {spelling}(a + b) }}` or `arr[{spelling}(i + 1)]`",
         spelling = .mode.spelling(),
@@ -617,6 +698,59 @@ pub enum TypeCheckError {
         location: Location,
     },
 
+    /// `e as T` where the operand's type or the target is not an integer type.
+    ///
+    /// `as` converts between integers and nothing else: a `bool` has no numeric
+    /// value to convert, and a generic parameter stands for every type at once,
+    /// so no single conversion could be checked for it. The note, when there is
+    /// one, names what to write instead (see [`invalid_cast_note`]).
+    #[error(
+        "{location}: cannot convert `{from}` to `{to}` with `as`; `as` converts only between the \
+         integer types (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`){note}",
+        note = invalid_cast_note(.from, .to)
+    )]
+    InvalidCast {
+        from: TypeInfo,
+        to: TypeInfo,
+        location: Location,
+    },
+
+    /// `e as T` where `e` already has type `T`. The conversion changes nothing,
+    /// and in code that is read as a proof a conversion that does nothing is a
+    /// question the reader has to answer for no reason.
+    #[error(
+        "{location}: the operand already has type `{ty}`, so `as {ty}` converts nothing; remove it"
+    )]
+    RedundantCast { ty: TypeInfo, location: Location },
+
+    /// `literal as T`. A conversion is not a position that gives a literal its
+    /// type, so the literal would first default to `i32` and only then be
+    /// converted, which is never what writing it next to a type means. `literal`
+    /// is the spelling as written, sign included.
+    #[error(
+        "{location}: `as` cannot be applied to the literal `{literal}`: a literal takes its type \
+         from where it is written, and `as` is not such a place (the literal would first default \
+         to `i32`)\nnote: write the literal where the type `{to}` is expected, as in \
+         `let x: {to} = {literal};`"
+    )]
+    CastOfLiteral {
+        literal: String,
+        to: TypeInfo,
+        location: Location,
+    },
+
+    /// `@ as T`, `(-@) as T`, `(@ + 1) as T`: an operand with no type of its
+    /// own. Like a literal, `@` takes its type from where it is written, and a
+    /// conversion is not such a place, so the draw would have no type to be
+    /// made at. Reported for any operand that is left untyped without a
+    /// diagnostic of its own, whatever the target.
+    #[error(
+        "{location}: `as` cannot be applied to an operand with no type of its own: an `@` takes \
+         its type from where it is written, and `as` is not such a place\nnote: write `@` where \
+         the type `{to}` is expected, as in `let x: {to} = @;`"
+    )]
+    CastOfUzumaki { to: TypeInfo, location: Location },
+
     #[error(
         "{location}: unary operator `{operator:?}` can only be applied to {expected_type}, found `{found_type}`"
     )]
@@ -628,11 +762,13 @@ pub enum TypeCheckError {
     },
 
     /// Both operands already have types of their own, so neither can take the
-    /// other's — an integer literal in either position would have done so. The
-    /// note says why there is no third option, since a reader coming from C or
-    /// Rust expects either a promotion or a cast to be available.
+    /// other's — an integer literal in either position would have done so. A
+    /// reader coming from C expects a promotion, so the note says there is none
+    /// and, when both operands are integers, names the `as` conversion that
+    /// makes them agree (see [`binary_mismatch_note`]).
     #[error(
-        "{location}: cannot apply operator `{operator:?}` to operands of different types: `{left}` and `{right}`\nnote: Inference has no implicit widening and no cast operator, so `{left}` and `{right}` never combine; change one of the two declarations so both operands have the same type"
+        "{location}: cannot apply operator `{operator:?}` to operands of different types: `{left}` and `{right}`\nnote: {note}",
+        note = binary_mismatch_note(.left, .right)
     )]
     BinaryOperandTypeMismatch {
         operator: OperatorKind,
@@ -1370,6 +1506,10 @@ impl TypeCheckError {
             | TypeCheckError::InvalidBinaryOperand { location, .. }
             | TypeCheckError::InvalidUnaryOperand { location, .. }
             | TypeCheckError::ArithModeOnNonScalar { location, .. }
+            | TypeCheckError::InvalidCast { location, .. }
+            | TypeCheckError::RedundantCast { location, .. }
+            | TypeCheckError::CastOfLiteral { location, .. }
+            | TypeCheckError::CastOfUzumaki { location, .. }
             | TypeCheckError::BinaryOperandTypeMismatch { location, .. }
             | TypeCheckError::SelfReferenceInFunction { location, .. }
             | TypeCheckError::SelfReferenceOutsideMethod { location }
@@ -1872,9 +2012,253 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "1:5: cannot apply operator `Add` to operands of different types: `i32` and `i64`\n\
-             note: Inference has no implicit widening and no cast operator, so `i32` and `i64` \
-             never combine; change one of the two declarations so both operands have the same type"
+             note: Inference has no implicit widening; convert the left operand with `as i64` — \
+             every `i32` value fits `i64`, so this conversion cannot fail"
         );
+    }
+
+    fn number(number: NumberType) -> TypeInfo {
+        TypeInfo {
+            kind: TypeInfoKind::Number(number),
+            type_params: vec![],
+        }
+    }
+
+    fn mismatch(left: TypeInfo, right: TypeInfo) -> String {
+        TypeCheckError::BinaryOperandTypeMismatch {
+            operator: OperatorKind::Mul,
+            left,
+            right,
+            location: test_location(),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn display_binary_operand_type_mismatch_right_operand_is_narrower() {
+        assert_eq!(
+            mismatch(number(NumberType::U64), number(NumberType::U8)),
+            "1:5: cannot apply operator `Mul` to operands of different types: `u64` and `u8`\n\
+             note: Inference has no implicit widening; convert the right operand with `as u64` — \
+             every `u8` value fits `u64`, so this conversion cannot fail"
+        );
+        assert_eq!(
+            mismatch(number(NumberType::I64), number(NumberType::U32)),
+            "1:5: cannot apply operator `Mul` to operands of different types: `i64` and `u32`\n\
+             note: Inference has no implicit widening; convert the right operand with `as i64` — \
+             every `u32` value fits `i64`, so this conversion cannot fail"
+        );
+    }
+
+    #[test]
+    fn display_binary_operand_type_mismatch_with_a_third_common_type() {
+        assert_eq!(
+            mismatch(number(NumberType::I32), number(NumberType::U32)),
+            "1:5: cannot apply operator `Mul` to operands of different types: `i32` and `u32`\n\
+             note: Inference has no implicit widening, and neither `i32` nor `u32` holds every \
+             value of the other; convert both operands with `as i64`, which holds every value of \
+             both"
+        );
+        assert_eq!(
+            mismatch(number(NumberType::U8), number(NumberType::I8)),
+            "1:5: cannot apply operator `Mul` to operands of different types: `u8` and `i8`\n\
+             note: Inference has no implicit widening, and neither `u8` nor `i8` holds every \
+             value of the other; convert both operands with `as i16`, which holds every value of \
+             both"
+        );
+    }
+
+    #[test]
+    fn display_binary_operand_type_mismatch_with_no_common_type() {
+        assert_eq!(
+            mismatch(number(NumberType::I64), number(NumberType::U64)),
+            "1:5: cannot apply operator `Mul` to operands of different types: `i64` and `u64`\n\
+             note: Inference has no implicit widening, and no integer type holds every value of \
+             both `i64` and `u64`; decide which type the operation belongs to and convert the \
+             other operand with `as`, which traps if the value does not fit (write \
+             `wrapping(... as T)` to keep the low bits instead)"
+        );
+        assert_eq!(
+            mismatch(number(NumberType::U64), number(NumberType::I8)),
+            "1:5: cannot apply operator `Mul` to operands of different types: `u64` and `i8`\n\
+             note: Inference has no implicit widening, and no integer type holds every value of \
+             both `u64` and `i8`; decide which type the operation belongs to and convert the \
+             other operand with `as`, which traps if the value does not fit (write \
+             `wrapping(... as T)` to keep the low bits instead)"
+        );
+    }
+
+    #[test]
+    fn display_binary_operand_type_mismatch_with_a_non_integer_operand() {
+        assert_eq!(
+            mismatch(TypeInfo::boolean(), number(NumberType::I32)),
+            "1:5: cannot apply operator `Mul` to operands of different types: `bool` and `i32`\n\
+             note: `bool` and `i32` never combine; change one of the two declarations so both \
+             operands have the same type"
+        );
+        assert_eq!(
+            mismatch(number(NumberType::U8), TypeInfo::default()),
+            "1:5: cannot apply operator `Mul` to operands of different types: `u8` and `()`\n\
+             note: `u8` and `()` never combine; change one of the two declarations so both \
+             operands have the same type"
+        );
+    }
+
+    fn invalid_cast(from: TypeInfo, to: TypeInfo) -> String {
+        TypeCheckError::InvalidCast {
+            from,
+            to,
+            location: test_location(),
+        }
+        .to_string()
+    }
+
+    const INVALID_CAST_HEAD: &str = "`as` converts only between the integer types (`i8`, \
+                                     `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`)";
+
+    #[test]
+    fn display_invalid_cast_of_a_bool_operand() {
+        assert_eq!(
+            invalid_cast(TypeInfo::boolean(), number(NumberType::U8)),
+            format!(
+                "1:5: cannot convert `bool` to `u8` with `as`; {INVALID_CAST_HEAD}\nnote: a \
+                 `bool` has no numeric value; choose the integer with an `if` on it"
+            )
+        );
+        assert_eq!(
+            invalid_cast(TypeInfo::boolean(), TypeInfo::default()),
+            format!(
+                "1:5: cannot convert `bool` to `()` with `as`; {INVALID_CAST_HEAD}\nnote: a \
+                 `bool` has no numeric value; choose the integer with an `if` on it"
+            )
+        );
+    }
+
+    #[test]
+    fn display_invalid_cast_to_bool() {
+        assert_eq!(
+            invalid_cast(number(NumberType::I64), TypeInfo::boolean()),
+            format!(
+                "1:5: cannot convert `i64` to `bool` with `as`; {INVALID_CAST_HEAD}\nnote: to \
+                 test an integer, compare it, as in `x != 0`"
+            )
+        );
+    }
+
+    /// The headline renders a type parameter primed, as every diagnostic
+    /// quotes a type, while the note names the parameter bare.
+    #[test]
+    fn display_invalid_cast_of_a_generic_parameter() {
+        let generic = TypeInfo {
+            kind: TypeInfoKind::Generic(String::from("T")),
+            type_params: vec![],
+        };
+        let note = "note: `T` stands for any type at instantiation, so the conversion cannot be \
+                    checked once for all of them; take the parameter at a concrete integer type";
+        assert_eq!(
+            invalid_cast(generic.clone(), number(NumberType::U64)),
+            format!("1:5: cannot convert `T'` to `u64` with `as`; {INVALID_CAST_HEAD}\n{note}")
+        );
+        assert_eq!(
+            invalid_cast(number(NumberType::U64), generic),
+            format!("1:5: cannot convert `u64` to `T'` with `as`; {INVALID_CAST_HEAD}\n{note}")
+        );
+    }
+
+    #[test]
+    fn display_invalid_cast_without_a_note() {
+        assert_eq!(
+            invalid_cast(TypeInfo::default(), number(NumberType::I32)),
+            format!("1:5: cannot convert `()` to `i32` with `as`; {INVALID_CAST_HEAD}")
+        );
+        let array = TypeInfo {
+            kind: TypeInfoKind::Array(Box::new(number(NumberType::I32)), 2),
+            type_params: vec![],
+        };
+        assert_eq!(
+            invalid_cast(number(NumberType::I32), array),
+            format!("1:5: cannot convert `i32` to `[i32; 2]` with `as`; {INVALID_CAST_HEAD}")
+        );
+    }
+
+    #[test]
+    fn display_redundant_cast() {
+        let err = TypeCheckError::RedundantCast {
+            ty: number(NumberType::U16),
+            location: test_location(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "1:5: the operand already has type `u16`, so `as u16` converts nothing; remove it"
+        );
+    }
+
+    #[test]
+    fn display_cast_of_literal() {
+        let err = TypeCheckError::CastOfLiteral {
+            literal: String::from("-5"),
+            to: number(NumberType::I64),
+            location: test_location(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "1:5: `as` cannot be applied to the literal `-5`: a literal takes its type from where \
+             it is written, and `as` is not such a place (the literal would first default to \
+             `i32`)\nnote: write the literal where the type `i64` is expected, as in \
+             `let x: i64 = -5;`"
+        );
+    }
+
+    #[test]
+    fn display_cast_of_uzumaki() {
+        let err = TypeCheckError::CastOfUzumaki {
+            to: number(NumberType::U64),
+            location: test_location(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "1:5: `as` cannot be applied to an operand with no type of its own: an `@` takes its \
+             type from where it is written, and `as` is not such a place\nnote: write `@` where \
+             the type `u64` is expected, as in `let x: u64 = @;`"
+        );
+    }
+
+    #[test]
+    fn display_cast_out_of_range() {
+        for (value, to, expected) in [
+            (
+                256,
+                NumberType::U8,
+                "`as u8` receives 256, which does not fit `u8` (0..=255); write \
+                 `wrapping(... as u8)` to keep the low 8 bits (`0`) if that is the value you mean",
+            ),
+            (
+                -1,
+                NumberType::U64,
+                "`as u64` receives -1, which does not fit `u64` (0..=18446744073709551615); write \
+                 `wrapping(... as u64)` to keep the low 64 bits (`18446744073709551615`) if that \
+                 is the value you mean",
+            ),
+            (
+                128,
+                NumberType::I8,
+                "`as i8` receives 128, which does not fit `i8` (-128..=127); write \
+                 `wrapping(... as i8)` to keep the low 8 bits (`-128`) if that is the value you \
+                 mean",
+            ),
+        ] {
+            let failure = ConstEvalFailure::CastOutOfRange { value, to };
+            assert_eq!(failure.to_string(), expected);
+            let err = TypeCheckError::ConstEvaluationFailed {
+                name: String::from("B"),
+                reason: failure,
+                location: test_location(),
+            };
+            assert_eq!(
+                err.to_string(),
+                format!("1:5: `const B` cannot be computed: {expected}")
+            );
+        }
     }
 
     #[test]

@@ -368,8 +368,11 @@ fn excluding(values: Interval, excluded: Interval) -> Option<Interval> {
     }
 }
 
-/// The result of a checked or wrapping `+`, `-`, `*` or unary `-` whose exact
-/// result lies in `exact`, at a type holding `full`.
+/// The result of a checked or wrapping `+`, `-`, `*`, unary `-` or `as` whose
+/// exact result lies in `exact`, at a type holding `full`.
+///
+/// A conversion's exact result is its operand's value, so the same answer
+/// serves it: kept when the target holds it, trapped or wrapped otherwise.
 ///
 /// A checked operator traps on a result outside the type, so every run that
 /// continues has a result inside it; `None` when every result traps. A
@@ -684,6 +687,14 @@ impl Interpreter<'_> {
                 let left = self.value_of(*left, env, mode)?;
                 let right = self.value_of(*right, env, mode)?;
                 binary_value(op, left, right, number, mode)
+            }
+            // The operand's interval is computed at the operand's own type, and
+            // the conversion keeps every value the target holds. A checked one
+            // traps on the rest, so a run that continues has a value inside the
+            // target; a wrapping one can reinterpret them as any value of it.
+            Expr::Cast { expr, .. } => {
+                let operand = self.value_of(*expr, env, mode)?;
+                arithmetic_result(operand, full, mode)
             }
             _ => None,
         };

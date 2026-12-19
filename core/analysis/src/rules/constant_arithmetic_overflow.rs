@@ -18,7 +18,12 @@
 //! ## What folds
 //!
 //! Literals, `const` bindings of the same function body, parentheses,
-//! arithmetic-mode annotations and nested arithmetic. A `let` binding does not:
+//! arithmetic-mode annotations, nested arithmetic and `as` conversions. A
+//! conversion folds the way the type checker evaluates one in a module
+//! constant: to its operand's value when the target holds it, to the wrap of it
+//! under `wrapping(...)`, and to nothing under the checked mode, where the
+//! conversion traps — that finding is A059's, so an operation over such a
+//! conversion is not reported here as well. A `let` binding does not:
 //! it is a variable, and a rule that folded one would be reporting a value the
 //! language does not promise stays put. Neither does a call — the annotation
 //! does not reach into a callee and neither does this.
@@ -82,46 +87,54 @@ crate::rule! {
     pub struct ConstantArithmeticOverflow;
     fn check(ctx: &TypedContext) -> Vec<LabeledDiagnostic> {
         let mut errors = Vec::new();
-        let arena = ctx.arena();
-        for source_file in ctx.source_files() {
-            let module_path = &source_file.module_path;
-            walker::for_each_lowered_function_body(arena, &source_file.defs, &mut |body_id| {
-                let constants = body_constants(arena, body_id);
-                walker::walk_block_stmts(arena, body_id, &mut |stmt_id| {
-                    walker::for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |expr_id| {
-                        walker::walk_expr_with_arith_mode(
-                            arena,
-                            expr_id,
-                            None,
-                            &mut |node, enclosing| {
-                                if walker::arith_mode_under(arena, enclosing)
-                                    != ArithMode::Checked
-                                {
-                                    return;
-                                }
-                                let mut folder = Folder::new(ctx, &constants);
-                                let Some(operation) = folder.overflowing_operation(node) else {
-                                    return;
-                                };
-                                errors.push(LabeledDiagnostic::new(
-                                    module_path.clone(),
-                                    AnalysisDiagnostic::ConstantArithmeticOverflow {
-                                        expression: operation.source,
-                                        operands: operation.operands,
-                                        op: operation.op,
-                                        number: operation.number,
-                                        exact: operation.exact,
-                                        wrapped: operation.wrapped,
-                                        location: arena[node].location,
-                                    },
-                                ));
-                            },
-                        );
+        for_each_checked_node(ctx, &mut |module_path, node, folder| {
+            let Some(operation) = folder.overflowing_operation(node) else {
+                return;
+            };
+            errors.push(LabeledDiagnostic::new(
+                module_path.to_vec(),
+                AnalysisDiagnostic::ConstantArithmeticOverflow {
+                    expression: operation.source,
+                    operands: operation.operands,
+                    op: operation.op,
+                    number: operation.number,
+                    exact: operation.exact,
+                    wrapped: operation.wrapped,
+                    location: ctx.arena()[node].location,
+                },
+            ));
+        });
+        errors
+    }
+}
+
+/// Applies `visit` to every expression of every lowered function body whose
+/// effective arithmetic mode is checked, with the file it is in and a folder
+/// over that body's constants.
+///
+/// The one walk both rules about a constant that leaves its type run on — this
+/// one for an operation and A059 for a conversion — so the two examine the same
+/// bodies, skip the same specification bodies, and fold with the same constants:
+/// neither can report a site the other would have read differently.
+pub(super) fn for_each_checked_node(
+    ctx: &TypedContext,
+    visit: &mut dyn FnMut(&[String], ExprId, &mut Folder<'_>),
+) {
+    let arena = ctx.arena();
+    for source_file in ctx.source_files() {
+        let module_path = &source_file.module_path;
+        walker::for_each_lowered_function_body(arena, &source_file.defs, &mut |body_id| {
+            let constants = body_constants(arena, body_id);
+            walker::walk_block_stmts(arena, body_id, &mut |stmt_id| {
+                walker::for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |expr_id| {
+                    walker::walk_expr_with_arith_mode(arena, expr_id, None, &mut |node, enclosing| {
+                        if walker::arith_mode_under(arena, enclosing) == ArithMode::Checked {
+                            visit(module_path, node, &mut Folder::new(ctx, &constants));
+                        }
                     });
                 });
             });
-        }
-        errors
+        });
     }
 }
 
@@ -167,6 +180,19 @@ struct Operation {
     exact: ExactValue,
 }
 
+/// A checked conversion whose operand folded to a value outside its target,
+/// with the value `wrapping(...)` would give instead.
+pub(super) struct TrappingConversion {
+    /// The conversion as the source spells it.
+    pub(super) expression: String,
+    /// The operand as the source spells it.
+    pub(super) operand_source: String,
+    pub(super) value: i128,
+    pub(super) from: NumberType,
+    pub(super) to: NumberType,
+    pub(super) wrapped: i128,
+}
+
 /// A governed operator whose result leaves its type, with both answers.
 struct Overflow {
     op: GuardedOp,
@@ -183,7 +209,7 @@ struct Overflow {
 /// among them ends the recursion instead of the stack. The type checker refuses
 /// a circular definition, but a rule that reads the arena directly must not
 /// depend on an earlier pass to stay finite.
-struct Folder<'a> {
+pub(super) struct Folder<'a> {
     ctx: &'a TypedContext,
     constants: &'a FxHashMap<String, ExprId>,
     visiting: FxHashSet<ExprId>,
@@ -222,10 +248,39 @@ impl<'a> Folder<'a> {
         })
     }
 
+    /// The finding at the conversion `expr_id`, or `None` when there is none.
+    ///
+    /// Only a conversion that can lose a value is a candidate, and only one
+    /// whose operand folds: an operand that is itself an overflowing operation
+    /// does not fold, so `(A + B) as u8` is that operation's finding alone. The
+    /// operand folds under the checked mode the caller established, and a
+    /// `wrapping(...)` inside it still folds modularly, which is what makes
+    /// `wrapping(A + B) as u8` a conversion of the wrapped sum.
+    pub(super) fn trapping_conversion(&mut self, expr_id: ExprId) -> Option<TrappingConversion> {
+        let governed = self.ctx.governed_operator(expr_id)?;
+        let Expr::Cast { expr, .. } = &self.ctx.arena()[expr_id].kind else {
+            return None;
+        };
+        let operand = self.fold(*expr, ArithMode::Checked)?;
+        let to = governed.target;
+        if to.range().contains(&operand.value) {
+            return None;
+        }
+        Some(TrappingConversion {
+            expression: conversion_source(&operand.source, to),
+            operand_source: operand.source,
+            value: operand.value,
+            from: governed.source,
+            to,
+            wrapped: to.wrap(operand.value),
+        })
+    }
+
     /// The governed operator at `expr_id` with its operands folded under `mode`,
     /// or `None` when it is not one or an operand does not fold.
     fn operation(&mut self, expr_id: ExprId, mode: ArithMode) -> Option<Operation> {
-        let (op, number) = walker::governed_operator_at(self.ctx, expr_id)?;
+        let governed = self.ctx.governed_operator(expr_id)?;
+        let (op, number) = (governed.op, governed.target);
         let arena = self.ctx.arena();
         match &arena[expr_id].kind {
             Expr::Binary { left, right, .. } => {
@@ -237,8 +292,9 @@ impl<'a> Folder<'a> {
                     GuardedOp::Sub => left.value.checked_sub(right.value).map(ExactValue::Narrow),
                     GuardedOp::Mul => Some(exact_product(left.value, right.value)),
                     // The operator was read off this same node, so reaching here
-                    // would mean a binary expression writing a unary operator.
-                    GuardedOp::Neg => None,
+                    // would mean a binary expression writing a unary operator or
+                    // a conversion.
+                    GuardedOp::Neg | GuardedOp::Cast => None,
                 }?;
                 Some(Operation {
                     op,
@@ -259,6 +315,8 @@ impl<'a> Folder<'a> {
                     exact,
                 })
             }
+            // A conversion is governed but is not arithmetic: its operand is
+            // already a value, and one outside the target is A059's finding.
             _ => None,
         }
     }
@@ -318,6 +376,21 @@ impl<'a> Folder<'a> {
                     source: format!("{}({})", written.spelling(), inner.source),
                 })
             }
+            // A conversion the type checker refused has no kind and does not
+            // fold; its diagnostic is already reported.
+            Expr::Cast { expr, .. } if self.ctx.cast_kind(expr_id).is_some() => {
+                let TypeInfoKind::Number(to) =
+                    self.ctx.get_node_typeinfo(NodeId::Expr(expr_id))?.kind
+                else {
+                    return None;
+                };
+                let operand = self.fold(*expr, mode)?;
+                let value = converted(operand.value, to, mode)?;
+                Some(Folded {
+                    value,
+                    source: conversion_source(&operand.source, to),
+                })
+            }
             Expr::Binary { .. } | Expr::PrefixUnary { .. } => {
                 let operation = self.operation(expr_id, mode)?;
                 let range = operation.number.range();
@@ -336,6 +409,31 @@ impl<'a> Folder<'a> {
             _ => None,
         }
     }
+}
+
+/// `value` converted to `to` under `mode`, or `None` when the conversion traps.
+///
+/// The same three answers the type checker's constant evaluator gives a
+/// conversion: the value itself when `to` holds it, its wrap when it does not
+/// and the conversion is `wrapping(...)`, and nothing when it does not and the
+/// conversion is checked — there is no value for an enclosing expression to
+/// use, and the conversion is A059's finding.
+fn converted(value: i128, to: NumberType, mode: ArithMode) -> Option<i128> {
+    if to.range().contains(&value) {
+        return Some(value);
+    }
+    match mode {
+        ArithMode::Wrapping => Some(to.wrap(value)),
+        ArithMode::Checked => None,
+    }
+}
+
+/// The conversion of `operand` to `to` as the source spells it.
+///
+/// A target is always one of the integer keywords, so its spelling is the
+/// type's own name.
+fn conversion_source(operand: &str, to: NumberType) -> String {
+    format!("{operand} as {}", to.as_str())
 }
 
 /// The exact product of two folded operands.

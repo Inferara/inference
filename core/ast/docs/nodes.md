@@ -71,6 +71,7 @@ AstNode
 │   ├── FunctionCall
 │   ├── Struct
 │   ├── PrefixUnary
+│   ├── Cast
 │   ├── Parenthesized
 │   ├── Literal
 │   ├── Identifier
@@ -679,6 +680,46 @@ It is never stored as a `BinaryExpression`.
 -42
 ~mask              // Bitwise NOT
 ~0xFF
+```
+
+### CastExpression
+
+A conversion of an integer value to another integer type: `expr as ty`.
+
+```rust
+Expr::Cast {
+    expr: ExprId, // the operand
+    ty: TypeId,   // the target type, as written
+}
+```
+
+`as` binds tighter than every binary operator, `**` included, and looser than
+the prefix operators and the postfix chain, and it is left-associative:
+`-x as i64` is `(-x) as i64`, `a * b as u64` is `a * (b as u64)`, and
+`a as u32 as u64` is `(a as u32) as u64`. The right side is a full type.
+
+The type checker accepts a conversion only between two different integer types
+and refuses a bare literal operand (`5 as u64`), since a literal takes its type
+from where it is written. It records whether each conversion is lossless or
+narrowing (`TypedContext::cast_kind`); a narrowing conversion of a value the
+target cannot hold traps under the checked mode and keeps the low bits under
+`wrapping(...)`. A cast is not a transparent wrapper: `transparent_inner` does
+not look through it, because it denotes a value of a different type than its
+operand.
+
+Constant evaluation computes a conversion in a module `const` initializer, and
+code generation lowers one in a function body. A narrowing conversion is a
+governed operator, but `AstArena::guarded_operator` does not report it — whether
+a conversion narrows depends on its operand's type — so the typed classifier
+`TypedContext::governed_operator` adds it. The specification translator does not
+handle a conversion yet ([#559](https://github.com/Inferara/inference/issues/559))
+and refuses one with a diagnostic.
+
+**Example source:**
+```inference
+x as u64
+(a + b) as i64
+wrapping(big as u8)
 ```
 
 ### FunctionCallExpression

@@ -1,8 +1,10 @@
 //! A053: an arithmetic-mode annotation must have arithmetic to govern.
 //!
-//! `checked(e)` and `wrapping(e)` say how the `+`, `-`, `*` and unary `-`
-//! written *between their own parentheses* treat a result that leaves the
-//! operand type. An annotation with none of those inside it therefore does
+//! `checked(e)` and `wrapping(e)` say how the `+`, `-`, `*`, unary `-` and
+//! lossy `as` conversions written *between their own parentheses* treat a
+//! result that does not fit its type. A conversion that cannot lose a value —
+//! `x as u64` on a `u32` — has nothing for an annotation to decide and is not
+//! among them. An annotation with none of those inside it therefore does
 //! nothing at all, and the two spellings fail differently enough to be worth
 //! separate wordings:
 //!

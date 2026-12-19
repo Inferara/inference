@@ -191,6 +191,10 @@ pub(crate) struct TypeChecker {
     /// report, not collapse to the importer's single message. Same-site repeats
     /// within one file still dedup because they share file label, kind, and name.
     reported_errors: FxHashSet<(Option<String>, DedupKind, String)>,
+    /// How many diagnostics `reported_errors` kept out of `errors` as repeats.
+    /// A skipped repeat is still a diagnostic for its site, so
+    /// [`Self::diagnostics_raised`] counts it.
+    suppressed_duplicate_errors: usize,
     /// Type parameter names for the function/method body currently being inferred.
     /// Set before walking the body, cleared after. Used by `infer_statement` to
     /// pass type param context to `validate_type` and `TypeInfo::from_type_id_with_type_params`.
@@ -2415,6 +2419,117 @@ impl TypeChecker {
         }
     }
 
+    /// Infers the type of the conversion `operand as ty` at `expr_id`.
+    ///
+    /// The conversion's type is its target, whatever its surroundings expect
+    /// and whether or not the conversion is accepted: the caller compares it
+    /// with the expected type as it would any other expression's, and a refused
+    /// conversion is not followed by a second error in the expression around
+    /// it. Recording the target first also makes a repeated visit, such as the
+    /// generic-argument pre-pass, answer from the memo instead of reporting the
+    /// conversion again.
+    ///
+    /// The operand is inferred with nothing expected of it, since a conversion
+    /// is not a position that gives a type. That is why a bare literal operand
+    /// of an integer target is refused rather than typed at its default `i32`;
+    /// toward a target that is not an integer type the literal is inferred like
+    /// any other operand, because the conversion is refused whatever it is. An
+    /// operand left with no type and no diagnostic, such as `@`, `-@` or
+    /// `@ + 1`, is refused whatever the target, so no conversion passes
+    /// unchecked.
+    ///
+    /// Both types must be integer types and must differ. A conversion that
+    /// passes is classified here, once, and the classification is recorded
+    /// (see [`TypedContext::cast_kind`]).
+    fn infer_cast(
+        &mut self,
+        expr_id: ExprId,
+        operand: ExprId,
+        ty: TypeId,
+        ctx: &mut TypedContext,
+    ) -> Option<TypeInfo> {
+        if let Some(type_info) = ctx.get_node_typeinfo(NodeId::Expr(expr_id)) {
+            return Some(type_info);
+        }
+        let arena = ctx.arena();
+        let location = arena[expr_id].location;
+        let tp = self.current_type_params.clone();
+        self.validate_type(arena, ty, &tp);
+        let target = self
+            .symbol_table
+            .resolve_custom_type(TypeInfo::from_type_id_with_type_params(arena, ty, &tp));
+        ctx.set_node_typeinfo(NodeId::Expr(expr_id), target.clone());
+
+        if target.is_number()
+            && let Some(literal) = Self::bare_literal_spelling(ctx.arena(), operand)
+        {
+            self.push_error(TypeCheckError::CastOfLiteral {
+                literal,
+                to: target.clone(),
+                location,
+            });
+            return Some(target);
+        }
+        let raised_before = self.diagnostics_raised();
+        let Some(source) = self.infer_expression(operand, ctx) else {
+            // An operand left untyped with nothing reported takes its type from
+            // an `@` it contains; the conversion gives it none, so it would pass
+            // unchecked and unclassified.
+            if self.diagnostics_raised() == raised_before {
+                self.push_error(TypeCheckError::CastOfUzumaki {
+                    to: target.clone(),
+                    location,
+                });
+            }
+            return Some(target);
+        };
+        match (&source.kind, &target.kind) {
+            (TypeInfoKind::Number(from), TypeInfoKind::Number(to)) if from == to => {
+                self.push_error(TypeCheckError::RedundantCast {
+                    ty: target.clone(),
+                    location,
+                });
+            }
+            (TypeInfoKind::Number(from), TypeInfoKind::Number(to)) => {
+                ctx.set_cast_kind(expr_id, NumberType::cast_kind(*from, *to));
+            }
+            _ => {
+                self.push_error(TypeCheckError::InvalidCast {
+                    from: source,
+                    to: target.clone(),
+                    location,
+                });
+            }
+        }
+        Some(target)
+    }
+
+    /// The source spelling of `expr_id`, sign included, when it is a bare
+    /// integer literal: a literal, a literal in parentheses, or a literal
+    /// under a spaced unary `-` (a glued `-1` is already one literal).
+    ///
+    /// Narrower than [`Self::is_literal_closed`] on purpose: `1 + 2` and
+    /// `wrapping(1)` are not literals, and refusing them as `as` operands would
+    /// name a literal the author did not write.
+    fn bare_literal_spelling(arena: &AstArena, expr_id: ExprId) -> Option<String> {
+        match &arena[expr_id].kind {
+            Expr::NumberLiteral { value } => Some(value.clone()),
+            Expr::Parenthesized { expr } => Self::bare_literal_spelling(arena, *expr),
+            Expr::PrefixUnary {
+                expr,
+                op: UnaryOperatorKind::Neg,
+            } => {
+                let inner = Self::bare_literal_spelling(arena, *expr)?;
+                if inner.starts_with('-') {
+                    Some(format!("-({inner})"))
+                } else {
+                    Some(format!("-{inner}"))
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Infers the type of `expr_id` under the type its position requires.
     ///
     /// An integer literal has no intrinsic type; it denotes whatever integer
@@ -2880,6 +2995,7 @@ impl TypeChecker {
                 }
                 inner_type
             }
+            Expr::Cast { expr, ty } => self.infer_cast(expr_id, expr, ty, ctx),
             Expr::ArithMode { mode, expr } => {
                 // The annotation selects how the arithmetic inside it treats a
                 // result that does not fit; it does not change the value's type,
@@ -5729,6 +5845,7 @@ impl TypeChecker {
             let key = (self.current_file_label.clone(), kind, name);
             if !self.reported_errors.insert(key) {
                 cov_mark::hit!(type_checker_error_dedup_skips_duplicate);
+                self.suppressed_duplicate_errors += 1;
                 return;
             }
             cov_mark::hit!(type_checker_error_dedup_first_occurrence);
@@ -5765,6 +5882,13 @@ impl TypeChecker {
                 });
             }
         }
+    }
+
+    /// How many diagnostics have been raised so far, a repeat that dedup kept
+    /// out of the report included. Comparing two readings tells whether the
+    /// work between them reported anything.
+    fn diagnostics_raised(&self) -> usize {
+        self.errors.len() + self.suppressed_duplicate_errors
     }
 
     /// Records an error, stamping it with the file currently being checked so the

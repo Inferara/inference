@@ -57,8 +57,9 @@ Typed AST (TypedContext)
    declarations to appear at the very start of a function body, before the instruction
    sequence. See [docs/local-variables-lowering.md](docs/local-variables-lowering.md) for a
    detailed explanation. The same pass reserves the scratch locals a body's overflow guards
-   write, asking `overflow_guard::guard_kind` about each `+`, `-`, `*` and unary `-` — the
-   same classifier emission asks — so a guard cannot reach a scratch slot that was never
+   write, asking `overflow_guard::guard_kind` about each `+`, `-`, `*`, unary `-` and `as`
+   conversion that can lose a value — the same classifier emission asks, fed by the typed
+   context's `governed_operator` — so a guard cannot reach a scratch slot that was never
    reserved. A body whose governed operators are all written inside a `wrapping(...)`, or
    that has none, reserves nothing.
 5. **Instruction Emission** - Lower functions, statements, and expressions to WASM
@@ -133,12 +134,13 @@ Typed AST (TypedContext)
    GlobalSection (only when at least one function uses arrays or structs), ExportSection,
    CodeSection, NameSection, then up to four `inference.*` custom sections in that order:
    (proof mode, when non-empty) `inference.spec_funcs` and `inference.hspecs`; in
-   either mode when the module carries at least one overflow guard, `inference.checked`;
+   either mode when the module carries at least one overflow guard — a checked conversion
+   that can lose a value included — `inference.checked`;
    and in either mode when a build under `BoundsChecks::OmitProven` omitted at least one
    bounds guard, `inference.bounds_elided`, listing the functions that lost one.
    Each is omitted when it would say nothing, and for each the omission is the statement:
    no `inference.checked` section means no function of this module traps on arithmetic
-   overflow, which is also true of every module a foreign toolchain produced, and no
+   overflow or on a conversion, which is also true of every module a foreign toolchain produced, and no
    `inference.bounds_elided` section means every dynamic array access keeps its guard. The import
    section placement is mandatory because imported functions occupy the lowest indices and
    the section ordering is enforced by the binary format.
@@ -334,7 +336,7 @@ Inference types map to WebAssembly types:
 | `struct S`     | i32       | Pointer to shadow-stack frame              |
 | `enum E`       | i32       | Zero-based variant tag; no heap allocation |
 
-WebAssembly only supports `i32`, `i64`, `f32`, and `f64` as value types. Smaller integer types use `i32` with appropriate truncation and extension during operations. Arrays and structs are represented as i32 pointers to linear memory; the compiler manages a shadow stack and emits prologue/epilogue code for frame allocation. Struct fields are laid out with C-compatible natural alignment. Enum values are pure scalars — a variant is compiled to its zero-based index (`Red = 0`, `Green = 1`, `Blue = 2`) and stored directly in an `i32` local or register without touching linear memory.
+WebAssembly only supports `i32`, `i64`, `f32`, and `f64` as value types. Smaller integer types use `i32` with appropriate truncation and extension during operations, and every value is kept canonical in its machine width: a narrow signed type sign-extended, a narrow unsigned one zero-extended. An `as` conversion moves a value between those representations with `i64.extend_i32_s`/`_u` (by the source's signedness) toward 64 bits, `i32.wrap_i64` away from them, and nothing within one class, re-narrowing a narrow target when the result may not be canonical for it — the result is Rust's `as` on the same pair. A conversion that can lose a value, compiled checked, first compares its operand at the operand's own width against the bounds of the target it can cross and traps through `unreachable` (the `CastFit` guard row); under `wrapping(...)` it keeps the target's low bits. Only WebAssembly 1.0 instructions are used. Arrays and structs are represented as i32 pointers to linear memory; the compiler manages a shadow stack and emits prologue/epilogue code for frame allocation. Struct fields are laid out with C-compatible natural alignment. Enum values are pure scalars — a variant is compiled to its zero-based index (`Red = 0`, `Green = 1`, `Blue = 2`) and stored directly in an `i32` local or register without touching linear memory.
 
 ## WebAssembly Execution Model
 
@@ -460,7 +462,7 @@ Detailed design documents live in `docs/`:
 - `output.rs` - `CodegenOutput` containing WASM bytes, metadata, and (proof mode only) the per-spec `hassert` obligation map (`hspecs()`); also carries the source-level signature of every exported function (`export_signatures()`, `ExportSignature`, `AbiParam`, `AbiType`, `AbiReturn`) — a pure observation absent from the emitted bytes, read by the Stellar admissibility gate below and by `inference-stellar-abi`'s Val-ABI rewrite
 - `target.rs` - Compilation target definitions (`Wasm32`, `Stellar`, `SpaceWasm`) and the requestable post-MVP instruction families (`EmitFeatures`)
 - `stellar_cli.rs` - What `stellar contract invoke` derives from a parameter list: `stellar_cli_flag_alias`, the kebab-case second flag it gives a parameter — a transcription of `heck` 0.5.0's `to_kebab_case` — and `stellar_flag_collision`, the first two parameter names that claim one flag, which the Stellar gate here and `inference-stellar-abi`'s rewriter both refuse; the refusal itself stays in each gate
-- `overflow_guard.rs` - The overflow-guard catalogue: `guard_kind`, the single classifier both the two arithmetic lowering sites and the pre-body scratch reservation ask about a `+`, `-`, `*` or unary `-`; the per-row instruction sequences, every one of which traps through `unreachable`; and `GuardScratchPool`, the per-function scratch shared by all of a body's guards
+- `overflow_guard.rs` - The overflow-guard catalogue: `guard_kind`, the single classifier the arithmetic and conversion lowering sites and the pre-body scratch reservation ask about a governed operator — a `+`, `-`, `*`, unary `-`, or an `as` that can lose a value, whose `CastFit` row compares the operand against the target's bounds before converting; the per-row instruction sequences, every one of which traps through `unreachable`; and `GuardScratchPool`, the per-function scratch shared by all of a body's guards
 - `hassert/` - Proof-mode-only pass translating each `spec` free function into a `hassert` verification obligation — kind-tagged, so a `forall`/plain body yields a `ValidSpec` payload and an `exists`/`unique` body a reachability payload with its entry arity and source-visible slots — read-only over the typed AST (`mod.rs`: `translate_spec_fns` entry point and callee resolution index; `translate.rs`: the right-folded statement/term translator with its `Univ`/`UnivLvl`/`Exist`/`Reach` modes, the `AggValue` leaf tree that aggregate values translate to, and the pinned-witness machinery short-circuit operators and non-constant indices share; `reach.rs`: the reachability pre-scan whose `ChoicePlan` maps each scalar `@` to its appended choice parameter, shared by signature registration, body lowering, and payload translation; `overflow_reach.rs`: the per-hop re-scoped call walk that decides whether a reachability body reaches a function carrying an overflow guard, reusing code generation's own call resolution, counting an unresolvable callee as guarded and skipping `external fn` callees for the linker to judge; `diag.rs`: the `P001`–`P018` diagnostic registry). See [`docs/specification-obligations.md`](docs/specification-obligations.md) for the obligation shapes a specification author reads, and [`core/wasm-to-v/ROCQ_CONTRACT.md`](../wasm-to-v/ROCQ_CONTRACT.md) for the full translation scheme
 - `hspecs_section.rs` - Encodes the obligation map into the `inference.hspecs` custom WASM section (via the shared `inference-hassert` codec) and the fail-closed pre-encode depth guard
 - `bounds_elided_section.rs` - Encodes the list of functions that hold an array access emitted without its bounds guard into the `inference.bounds_elided` custom WASM section, in `inference.checked`'s format, emitted in both compilation modes and only when non-empty. Only a build under `BoundsChecks::OmitProven` writes it; it exists so the choice is visible in the artifact, and the static merge linker carries it into a merged module

@@ -109,9 +109,11 @@ them and the corpus can never exercise them:
   needs a float number type on one side or the other, and this stub
   declares none. The two integer-to-integer constructors, `CVO_wrap` and
   `CVO_extend`, *are* declared, alongside `BI_cvtop` and the
-  `Unop_extend` sign-extension operator: Inference codegen emits none of
-  those either, but a statically-linked external compiled by a real
-  toolchain does, and the translator lowers all eight.
+  `Unop_extend` sign-extension operator. Inference codegen emits the two
+  conversions for an `as` conversion between a 64-bit and a narrower
+  integer type, but never a sign-extension operator; a statically-linked
+  external compiled by a real toolchain can contain all eight, and the
+  translator lowers each.
 - **SIMD/vector** (`T_v128`), **GC/reference-typing instructions**, and
   **atomics**.
 

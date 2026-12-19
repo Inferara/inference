@@ -7250,6 +7250,25 @@ fn p018_counts_an_unresolvable_callee_as_trapping() {
     );
 }
 
+/// A callee whose only guard is a checked conversion that can lose a value is
+/// reached all the same, and the message says a conversion can be what traps.
+#[test]
+fn p018_counts_a_callee_whose_only_guard_is_a_conversion() {
+    let e = err(
+        "fn narrow(a: i32) -> u8 { return a as u8; } \
+         spec S { fn f(lo: i32) exists { let n: i32 = @; assume { assert(n >= lo); } \
+         narrow(n); assert(n >= lo); } }",
+    );
+    assert!(e.contains("error[P018]"), "{e}");
+    assert!(
+        e.contains(
+            "reaches arithmetic that traps on overflow, or a conversion that traps on a value \
+             its target cannot hold, in `narrow`"
+        ),
+        "{e}"
+    );
+}
+
 /// The same call in a `forall` body raises nothing: no judgment reduces that
 /// body, so there is no activation for a callee's trap to empty.
 #[test]
@@ -7616,5 +7635,106 @@ fn no_reachability_fixture_reaches_an_overflow_guard() {
         retained_bodies, 25,
         "the retained `exists`/`unique` bodies are what the two rules are about, so their \
          number is what says this sweep is not passing over an empty corpus"
+    );
+}
+
+/// The text a conversion in a specification body is refused with, once per
+/// conversion, at the conversion.
+const CAST_REFUSAL: &str = "error[P002]: `as` conversions are not yet supported in \
+                            specifications (#559); state the property at the operand's own \
+                            type until then";
+
+/// A conversion has no encoding in an obligation yet, so the translator
+/// refuses each one it meets with `P002`.
+#[test]
+fn p002_refuses_a_conversion_in_a_spec_body() {
+    let source = "fn main() -> i32 { return 0; } \
+                  spec S { fn f() forall { let n: i32 = @; assert(n as i64 >= 0); } }";
+    let ctx = type_check(source);
+    let (_, diagnostics) = translate(&ctx);
+    let column = source.find("n as").unwrap() + 1;
+    assert_eq!(diagnostics, [format!("1:{column}: {CAST_REFUSAL}")]);
+}
+
+/// A diagnostic that quotes an expression back renders a conversion inside it
+/// as written, `operand as type`.
+#[test]
+fn a_quoted_expression_renders_its_conversion() {
+    let source = "fn main() -> i32 { return 0; } \
+                  spec S { fn f(lo: i64) exists { let n: i32 = @; \
+                  assume { assert(n as i64 >= lo); } assert(n as i64 + lo >= lo); } }";
+    let ctx = type_check(source);
+    let (_, diagnostics) = translate_under(&ctx, ArithMode::Checked);
+    let first = source.find("n as i64 >=").unwrap() + 1;
+    let second = source.find("n as i64 +").unwrap() + 1;
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].starts_with(&format!(
+            "1:{second}: error[P017]: a `+` at `i64` has no place unmarked in the body of an \
+             `exists`-quantified spec function"
+        )),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics[0].contains("write `wrapping(n as i64 + lo)` if this body's arithmetic"),
+        "{diagnostics:?}"
+    );
+    assert_eq!(diagnostics[1], format!("1:{first}: {CAST_REFUSAL}"));
+    assert_eq!(diagnostics[2], format!("1:{second}: {CAST_REFUSAL}"));
+}
+
+/// A checked conversion that can lose a value in a reachability body is
+/// `P017`, then `P002` at the same conversion.
+///
+/// `P017` names it as a conversion to its target — not as an operator that
+/// overflows — and offers no `wrapping(...)`, which `P002` would refuse just
+/// the same; it points at the operand's own type instead, as `P002` does.
+#[test]
+fn p017_names_a_checked_lossy_conversion_and_offers_no_wrapping() {
+    let source = "fn main() -> i32 { return 0; } \
+                  spec S { fn r() exists { let n: i32 = @; assume { assert(n == 3); } \
+                  let m: u8 = n as u8; assert(m == 3); } }";
+    let ctx = type_check(source);
+    let (_, diagnostics) = translate_under(&ctx, ArithMode::Checked);
+    let column = source.find("n as u8").unwrap() + 1;
+    assert_eq!(
+        diagnostics,
+        [
+            format!(
+                "1:{column}: error[P017]: an `as` conversion to `u8`, `n as u8`, has no place in \
+                 the body of an `exists`-quantified spec function: it traps when its `i32` \
+                 operand does not fit `u8`, and this is the one specification body the \
+                 downstream judgment reduces, so the conversion's trap is the claim's trap — at \
+                 every entry whose operand does not fit, no choice reaches an exit state, the \
+                 observation set is empty, and the theorem is false rather than restricted; \
+                 conversions are not yet supported in specification bodies (#559), so state the \
+                 property at the operand's own type, `i32`, instead"
+            ),
+            format!("1:{column}: {CAST_REFUSAL}"),
+        ]
+    );
+}
+
+/// Under an explicit `checked(...)` the `P017` conversion message says so, as
+/// the arithmetic one does.
+#[test]
+fn p017_on_a_conversion_under_checked_names_the_annotation() {
+    let source = "fn main() -> i32 { return 0; } \
+                  spec S { fn r() unique { let n: i64 = @; assume { assert(n == 3); } \
+                  let m: i8 = checked(n as i8); assert(m == 3); } }";
+    let ctx = type_check(source);
+    let (_, diagnostics) = translate_under(&ctx, ArithMode::Checked);
+    let column = source.find("n as i8").unwrap() + 1;
+    assert!(
+        diagnostics.iter().any(|d| d.starts_with(&format!(
+            "1:{column}: error[P017]: an `as` conversion to `i8`, `n as i8`, inside a \
+             `checked(...)` has no place in the body of a `unique`-quantified spec function: it \
+             traps when its `i64` operand does not fit `i8`"
+        ))),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().all(|d| !d.contains("wrapping(")),
+        "{diagnostics:?}"
     );
 }

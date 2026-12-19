@@ -67,8 +67,8 @@ pub struct CompletionItem {
 const KEYWORDS: &[&str] = &[
     "fn", "let", "mut", "spec", "struct", "enum", "const", "external", "return", "loop", "if",
     "else", "assert", "break", "use", "from", "self", "pub", "assume", "forall", "exists",
-    "unique", "checked", "wrapping", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "bool",
-    "true", "false",
+    "unique", "checked", "wrapping", "as", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+    "bool", "true", "false",
 ];
 
 /// Computes completions for byte `offset` in the entry file.
@@ -521,6 +521,15 @@ mod tests {
         assert!(has(&items, "forall", CompletionItemKind::Keyword));
         assert!(has(&items, "Widget", CompletionItemKind::Struct));
         assert!(has(&items, "compute", CompletionItemKind::Function));
+    }
+
+    /// `as` is a keyword the completion list offers inside a body, where a
+    /// conversion is written.
+    #[test]
+    fn the_conversion_keyword_is_offered_in_a_body() {
+        let source = "fn f(x: u32) -> u64 { return x; }";
+        let items = complete(source, at(source, "x; }"));
+        assert!(has(&items, "as", CompletionItemKind::Keyword));
     }
 
     #[test]

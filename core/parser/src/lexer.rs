@@ -76,6 +76,10 @@ pub fn tokenize(src: &str) -> Vec<Token> {
 /// So can `UnitKw`: the grammar reads the reserved word as the name it was
 /// written as in order to refuse it, and `unit-1` has to stay a subtraction or
 /// the one refusal is followed by a cascade over a stray literal.
+///
+/// The primitive type keywords end the conversion `x as i64`, so `x as i64 -1`
+/// is a subtraction and not a type followed by a stray literal. Anywhere else a
+/// `-` directly after one of them is a parse error however it lexes.
 const EXPR_END: TokenSet = TokenSet::new(&[
     SyntaxKind::Number,
     SyntaxKind::String,
@@ -87,6 +91,15 @@ const EXPR_END: TokenSet = TokenSet::new(&[
     SyntaxKind::FromKw,
     SyntaxKind::SpecKw,
     SyntaxKind::UnitKw,
+    SyntaxKind::I8Kw,
+    SyntaxKind::I16Kw,
+    SyntaxKind::I32Kw,
+    SyntaxKind::I64Kw,
+    SyntaxKind::U8Kw,
+    SyntaxKind::U16Kw,
+    SyntaxKind::U32Kw,
+    SyntaxKind::U64Kw,
+    SyntaxKind::BoolKw,
     SyntaxKind::RParen,
     SyntaxKind::RBracket,
     SyntaxKind::At,
@@ -725,6 +738,15 @@ mod tests {
             ("from-1", SyntaxKind::FromKw),
             ("spec-1", SyntaxKind::SpecKw),
             ("unit-1", SyntaxKind::UnitKw),
+            ("i8-1", SyntaxKind::I8Kw),
+            ("i16-1", SyntaxKind::I16Kw),
+            ("i32-1", SyntaxKind::I32Kw),
+            ("i64-1", SyntaxKind::I64Kw),
+            ("u8-1", SyntaxKind::U8Kw),
+            ("u16-1", SyntaxKind::U16Kw),
+            ("u32-1", SyntaxKind::U32Kw),
+            ("u64-1", SyntaxKind::U64Kw),
+            ("bool-1", SyntaxKind::BoolKw),
             (")-1", SyntaxKind::RParen),
             ("]-1", SyntaxKind::RBracket),
             ("@-1", SyntaxKind::At),
@@ -745,6 +767,68 @@ mod tests {
                 "expected an infix minus for {src:?}, got {kinds:?}"
             );
         }
+    }
+
+    /// `as` is a whole-word keyword: names that merely start or end with it
+    /// stay identifiers.
+    #[test]
+    fn as_is_a_keyword_only_as_a_whole_word() {
+        assert_eq!(
+            kinds("as ask was as_x _as"),
+            [
+                SyntaxKind::AsKw,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Ident,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Ident,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Ident,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Ident,
+                SyntaxKind::Eof,
+            ]
+        );
+    }
+
+    /// The target type ends the conversion, so a spaced `-1` after it is the
+    /// subtraction operator and a literal, not a negative literal.
+    #[test]
+    fn minus_after_a_cast_target_is_the_operator() {
+        assert_eq!(
+            kinds("x as i64 -1"),
+            [
+                SyntaxKind::Ident,
+                SyntaxKind::Whitespace,
+                SyntaxKind::AsKw,
+                SyntaxKind::Whitespace,
+                SyntaxKind::I64Kw,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Minus,
+                SyntaxKind::Number,
+                SyntaxKind::Eof,
+            ]
+        );
+    }
+
+    /// `as` itself does not end an expression: a type follows it, so a `-1`
+    /// there folds into one literal and the grammar reports the missing type.
+    #[test]
+    fn minus_after_as_folds_into_the_literal() {
+        assert_eq!(
+            kinds("x as -1"),
+            [
+                SyntaxKind::Ident,
+                SyntaxKind::Whitespace,
+                SyntaxKind::AsKw,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Number,
+                SyntaxKind::Eof,
+            ]
+        );
+        assert_eq!(
+            kinds("as-1"),
+            [SyntaxKind::AsKw, SyntaxKind::Number, SyntaxKind::Eof]
+        );
     }
 
     #[test]

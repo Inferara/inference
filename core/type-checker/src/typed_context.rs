@@ -10,13 +10,13 @@ use crate::{
     symbol_table::{
         BindingMutability, EnumInfo, ExternOrigin, ResolvedNominalType, StructInfo, SymbolTable,
     },
-    type_info::{NumberType, TypeInfo, TypeInfoKind},
+    type_info::{CastKind, GovernedOperator, NumberType, TypeInfo, TypeInfoKind},
 };
 
 use inference_ast::{
     arena::AstArena,
     ids::{DefId, ExprId, NodeId},
-    nodes::{SourceFileData, Visibility},
+    nodes::{Expr, GuardedOp, SourceFileData, Visibility},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -176,6 +176,19 @@ pub struct TypedContext {
     /// the binding's value changes across the call and the source must say it
     /// may.
     binding_mutability: FxHashMap<ExprId, BindingMutability>,
+    /// What each `as` conversion can do to its operand's value, keyed by the
+    /// conversion's expression id.
+    ///
+    /// **Contract.** An entry exists exactly for a conversion that type-checked:
+    /// both its operand and its target are integer types and they differ. A
+    /// conversion that was refused, or whose operand could not be typed, has no
+    /// entry, so `None` means "not a well-typed conversion".
+    ///
+    /// The classification is made once, by `infer_cast`, from the operand's
+    /// inferred type and the target, while both are at hand. It is recorded so
+    /// a later pass that needs to know whether a conversion can fail reads one
+    /// answer instead of deriving its own from the two types.
+    cast_kinds: FxHashMap<ExprId, CastKind>,
     /// Every `external fn` declaration in the program, keyed by the scope that
     /// introduces it. A pure function of the arena, so it is built at
     /// construction and is already answering queries while type checking runs.
@@ -233,6 +246,7 @@ impl TypedContext {
             resolved_call_targets: FxHashMap::default(),
             literal_type_sources: FxHashMap::default(),
             binding_mutability: FxHashMap::default(),
+            cast_kinds: FxHashMap::default(),
             module_const_refs: FxHashMap::default(),
             body_const_refs: FxHashSet::default(),
             module_const_values: FxHashMap::default(),
@@ -331,6 +345,60 @@ impl TypedContext {
     #[must_use = "this is a pure lookup with no side effects"]
     pub fn binding_mutability(&self, expr_id: ExprId) -> Option<BindingMutability> {
         self.binding_mutability.get(&expr_id).copied()
+    }
+
+    /// Records what the well-typed `as` conversion at `expr_id` can do to a
+    /// value — see the contract on [`Self::cast_kinds`].
+    pub(crate) fn set_cast_kind(&mut self, expr_id: ExprId, kind: CastKind) {
+        self.cast_kinds.insert(expr_id, kind);
+    }
+
+    /// What the `as` conversion at `expr_id` can do to a value, or `None` when
+    /// `expr_id` is not a conversion that type-checked.
+    #[must_use = "this is a pure lookup with no side effects"]
+    pub fn cast_kind(&self, expr_id: ExprId) -> Option<CastKind> {
+        self.cast_kinds.get(&expr_id).copied()
+    }
+
+    /// The operator an arithmetic-mode annotation governs at `expr_id`, or
+    /// `None` when the node is not one.
+    ///
+    /// The whole definition of "governed", asked by every pass that has to
+    /// agree on it: the analysis rules that judge an annotation, fold a
+    /// constant or bound a value, and the emitter that decides which operators
+    /// carry a guard and how much scratch a body reserves for them.
+    ///
+    /// `+`, `-` and `*` are read at their left operand's type and a negation at
+    /// its own, as [`AstArena::guarded_operator`] pairs them, and count when the
+    /// type has the operator at all. A conversion counts when the type checker
+    /// classified it [`CastKind::Narrowing`]: one that cannot lose a value has
+    /// nothing for an annotation to decide. It reads its operand's type and its
+    /// result has to fit its own, so it is the one operator whose
+    /// [`GovernedOperator::source`] and [`GovernedOperator::target`] differ. A
+    /// node whose types were never recorded, or are not numbers, is not one.
+    #[must_use = "this is a pure classification with no side effects"]
+    pub fn governed_operator(&self, expr_id: ExprId) -> Option<GovernedOperator> {
+        let number_at = |node: ExprId| match self.get_node_typeinfo(NodeId::Expr(node))?.kind {
+            TypeInfoKind::Number(number) => Some(number),
+            _ => None,
+        };
+        if let Expr::Cast { expr, .. } = &self.arena[expr_id].kind {
+            if self.cast_kind(expr_id)? != CastKind::Narrowing {
+                return None;
+            }
+            return Some(GovernedOperator {
+                op: GuardedOp::Cast,
+                source: number_at(*expr)?,
+                target: number_at(expr_id)?,
+            });
+        }
+        let (op, operand) = self.arena.guarded_operator(expr_id)?;
+        let number = number_at(operand)?;
+        number.has_operator(op).then_some(GovernedOperator {
+            op,
+            source: number,
+            target: number,
+        })
     }
 
     /// Records the defining-file identity of a resolved call, keyed by its

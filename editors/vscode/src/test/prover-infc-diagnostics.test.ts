@@ -59,7 +59,7 @@ describe('parseInfcDiagnostics (output of the accepted infc, d71a9c3e)', () => {
 
     it('keeps the errors that follow a message with a note line', () => {
         // BinaryOperandTypeMismatch prints a note line; the next error is joined onto it.
-        const note = 'note: Inference has no implicit widening and no cast operator, so `i32` and `i64` never combine; change one of the two declarations so both operands have the same type';
+        const note = 'note: Inference has no implicit widening; convert the left operand with `as i64` — every `i32` value fits `i64`, so this conversion cannot fail';
         const parsed = parseInfcDiagnostics([
             'Type checking failed: 3:13: cannot apply operator `Add` to operands of different types: `i32` and `i64`',
             `${note}; 5:5: use of undeclared variable \`z\`; lib::arith:2:1: cannot access private function \`helper\``,

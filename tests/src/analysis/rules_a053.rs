@@ -266,4 +266,56 @@ mod analysis_rules_tests {
             CodegenAttempt::Ok(_)
         ));
     }
+
+    #[test]
+    fn a_lossless_conversion_inside_an_annotation_governs_nothing() {
+        // A conversion that cannot lose a value has nothing to check or wrap,
+        // so an annotation around it alone is as empty as one around a name.
+        for (from, to) in [("u32", "u64"), ("i8", "i64"), ("u8", "i16"), ("u16", "u32")] {
+            for mode in ["wrapping", "checked"] {
+                let source = format!(
+                    "pub fn f(x: {from}) -> {to} {{ return {mode}(x as {to}); }}"
+                );
+                assert_eq!(error_rule_ids(&source), vec!["A053"], "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lossy_conversion_is_an_operator_an_annotation_governs() {
+        for (from, to) in [
+            ("u32", "u8"),
+            ("i64", "i32"),
+            ("i8", "u64"),
+            ("u64", "i64"),
+            ("i32", "u32"),
+            ("u8", "i8"),
+        ] {
+            let source = format!(
+                "pub fn f(x: {from}) -> {to} {{ return wrapping(x as {to}); }}"
+            );
+            assert_eq!(count_a053(&source), 0, "{source}");
+            assert_eq!(error_rule_ids(&source), Vec::<&str>::new(), "{source}");
+        }
+        // A lossless conversion next to a lossy one: the annotation has the
+        // lossy one to govern.
+        assert_eq!(
+            count_a053("pub fn f(y: i64) -> i64 { return wrapping(y as u8 as i64); }"),
+            0
+        );
+    }
+
+    #[test]
+    fn the_message_names_a_lossy_conversion_among_what_an_annotation_governs() {
+        let messages = a053_messages("pub fn f(x: u32) -> u64 { return wrapping(x as u64); }");
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains(
+                "or an `as` conversion to a type that cannot hold every value of its operand"
+            ),
+            "{}",
+            messages[0]
+        );
+        assert!(messages[0].starts_with("this `wrapping(...)` has no arithmetic to change"));
+    }
 }

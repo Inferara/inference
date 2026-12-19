@@ -2317,8 +2317,10 @@ entries are matched by name, not position.
 
   Like the non-det rule above, the rejected set is unreachable from
   Inference-compiled code — the language has no floating-point or vector
-  types, and its codegen emits no conversion or sign-extension at all
-  (it narrows sub-`i32` values with shifts and masks). It is reachable
+  types, and the only conversions its codegen emits are the integer
+  `i32.wrap_i64` and `i64.extend_i32_s/u` of an `as` conversion, which
+  translate rather than being rejected; it emits no sign-extension
+  operator (it narrows sub-`i32` values with shifts and masks). It is reachable
   only through foreign bytes: the external linking path and the public
   `translate_bytes` API. `core/wasm-linker` refuses the same content in
   external modules, so this is the second of two layers, and on the CLI

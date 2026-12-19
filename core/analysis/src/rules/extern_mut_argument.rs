@@ -338,8 +338,10 @@ fn argument_root(arena: &AstArena, expr_id: ExprId) -> ArgumentRoot {
             })
         }
         Expr::Uzumaki => ArgumentRoot::Temporary("@".to_string()),
+        // A conversion's value is a new number, not the operand's storage.
         Expr::Binary { .. }
         | Expr::PrefixUnary { .. }
+        | Expr::Cast { .. }
         | Expr::TypeMemberAccess { .. }
         | Expr::NumberLiteral { .. }
         | Expr::BoolLiteral { .. }

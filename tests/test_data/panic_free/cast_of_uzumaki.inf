@@ -1,0 +1,9 @@
+// `as` over a bare `@`: `@` takes its type from where it is written, and `as`
+// is not such a place, so the draw would have no type to be made at. The type
+// checker refuses it, naming the type to write the `@` at.
+pub fn f() -> i32 { return 0; }
+spec S {
+    fn g() exists {
+        let n: u64 = @ as u64;
+    }
+}
