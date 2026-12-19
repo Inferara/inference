@@ -711,9 +711,9 @@ Constant evaluation computes a conversion in a module `const` initializer, and
 code generation lowers one in a function body. A narrowing conversion is a
 governed operator, but `AstArena::guarded_operator` does not report it — whether
 a conversion narrows depends on its operand's type — so the typed classifier
-`TypedContext::governed_operator` adds it. The specification translator does not
-handle a conversion yet ([#559](https://github.com/Inferara/inference/issues/559))
-and refuses one with a diagnostic.
+`TypedContext::governed_operator` adds it. The specification translator
+translates a conversion to the wrapping one, a `T_cvtop` term where the width
+class changes ([#559](https://github.com/Inferara/inference/issues/559)).
 
 **Example source:**
 ```inference

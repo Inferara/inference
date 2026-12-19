@@ -450,9 +450,30 @@ worse than false, since a trapping choice shrinks the successful set. Such an op
 refused by P017's second wording, with `wrapping(...)` accepted throughout as the remedy,
 and a body that *reaches* a guarded function through calls is refused by **P018**. A
 checked `as` conversion that can lose a value is refused by P017 too, in words of its own
-that offer no `wrapping(...)`: the translator refuses every conversion in a specification
-body for now (P002, [#559](https://github.com/Inferara/inference/issues/559)), so the
-remedy is stating the property at the operand's own type.
+that name the two types, and with the same remedy: `wrapping(x as u8)` translates.
+
+### Conversions
+
+An `as` conversion translates in every specification body, and to one term: the
+wrapping conversion, exactly what the compiled `wrapping(x as T)` computes. A value
+rides canonical in its machine word — a 64-bit type in an `i64`, every other type in an
+`i32` holding its mathematical value — so the term changes class where the instruction
+does. An `i32`-class operand widened to `i64`/`u64` is `T_cvtop T_i64 CVO_extend T_i32`
+with `Some SX_S` or `Some SX_U` by the operand's own signedness; an `i64`/`u64` operand
+taken to a narrower type is `T_cvtop T_i32 CVO_wrap T_i64 None`; a conversion within one
+class (`i32 as u32`, `i8 as u16`) is no conversion at all. A conversion that can lose a
+value is then re-narrowed to a sub-word target with the mask or the `shl`/`shr_s` pair the
+arithmetic operators use, so `x as u8` is `x & 255` at `i32`. The result has the target's
+class, signedness and domain, so `(x as u32) > 0` compares unsigned.
+
+No obligation says that the value fits, and no `HA_defined` conjunct is added:
+`T_cvtop` is total on a typed operand. In a `forall` body that makes an unmarked `as` the
+wrapping one whatever the default mode, and an annotation around a conversion is P017's
+first wording, in a version that names the conversion and spells the fit to state instead
+— `assume { assert(0 <= x && x <= 255); }` over an `i32` operand of `x as u8`. In an `exists`/`unique` body a
+conversion that cannot lose a value needs no annotation, `wrapping(x as u8)` translates,
+and an unmarked or `checked(...)` one that can lose a value is P017, because the compiled
+body would trap on the values its target cannot hold.
 
 ### What the corpus gate can and cannot say
 
@@ -542,7 +563,7 @@ function.
 | P014 | a constant-folded out-of-bounds index | the same fact analysis rule A037 states, at the spelling A037 cannot see |
 | P015 | a parameter, a `@`, or an aggregate leaf at an `enum` declared with no variants | an uninhabited type has no value for the claim to range over, so the obligation would either say nothing or be unprovable for a reason unrelated to the program; A009 only *warns* about the declaration, so such an enum really does reach here |
 | P016 | a non-constant array index inside an `exists`/`unique` body | code generation guards the access with a trap, and a reachability judgment fixes the entry vector before the choices range — an entry whose index trips the guard leaves no successful run, making the claim false rather than narrowing it |
-| P017 | `checked(...)` or `wrapping(...)` in a `forall`/plain body; arithmetic whose effective mode traps in an `exists`/`unique` body | an obligation's arithmetic *is* the wrapping machine operator, so an annotation over it would be silently dropped; a reachability body is reduced, so a trap in it empties the observation set and makes the claim false. `wrapping(...)` is the remedy in the second case, except for a lossy `as` conversion, which P002 refuses whatever its mode, and the refusal in the first |
+| P017 | `checked(...)` or `wrapping(...)` in a `forall`/plain body; arithmetic or a lossy `as` conversion whose effective mode traps in an `exists`/`unique` body | an obligation's arithmetic and conversions *are* the wrapping machine operations, so an annotation over one would be silently dropped; a reachability body is reduced, so a trap in it empties the observation set and makes the claim false. `wrapping(...)` is the remedy in the second case, and the refusal in the first |
 | P018 | an `exists`/`unique` body that reaches a function carrying an overflow guard through calls | the judgment reduces callee activations too, so a guard one call deep is this body's trap; a callee code generation cannot resolve counts as carrying one, and `external fn` callees are skipped for the linker to judge |
 | P008 | an aggregate as the value a `unique` block singles out | uniqueness is stated one scalar value at a time; draw one `@` per component |
 | P019 | a `let … = @;` inside an `if` arm, an `assume` block or a plain block of a `unique` block or `unique` body | a `unique` scope compares only the values drawn directly in it |

@@ -56,6 +56,20 @@ pub enum HRelop {
     GeU,
 }
 
+/// Conversion operator of a [`HTerm::Cvt`], mirroring `WasmCert`'s `cvtop`
+/// together with its `option sx`, restricted to the integer-to-integer
+/// conversions between the two widths: `T_cvtop` is `target op source sx`, and
+/// each variant fixes all four.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HCvt {
+    /// `T_cvtop T_i32 CVO_wrap T_i64 None` — the low 32 bits of an `i64`.
+    WrapI64,
+    /// `T_cvtop T_i64 CVO_extend T_i32 (Some SX_S)` — an `i32` sign-extended.
+    ExtendS,
+    /// `T_cvtop T_i64 CVO_extend T_i32 (Some SX_U)` — an `i32` zero-extended.
+    ExtendU,
+}
+
 /// A numeric constant. The raw bit pattern is stored; a downstream renderer
 /// decides the `Vi32`/`Vi64` spelling. Mirrors `T_const (Vi32 _)` /
 /// `T_const (Vi64 _)`.
@@ -118,6 +132,9 @@ impl HFnRef {
 ///
 /// There is deliberately no `T_global` variant: an Inference specification
 /// cannot reference a global.
+///
+/// **Declaration order is the wire format**, as for [`HAssert`]: a new variant
+/// is appended.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum HTerm {
     /// `T_const` — a numeric constant.
@@ -133,6 +150,8 @@ pub enum HTerm {
     /// `T_relop` — an interpreted relational operator (result is an i32 truth
     /// value).
     Relop(HNumType, HRelop, Box<HTerm>, Box<HTerm>),
+    /// `T_cvtop` — an integer conversion between the two widths.
+    Cvt(HCvt, Box<HTerm>),
 }
 
 /// An assertion, mirroring the `hassert` inductive plus its three transparent

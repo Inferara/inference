@@ -212,6 +212,7 @@ mod name_section_identity_tests {
                 collect_applied_in_term(left, out);
                 collect_applied_in_term(right, out);
             }
+            HTerm::Cvt(_, operand) => collect_applied_in_term(operand, out),
         }
     }
 

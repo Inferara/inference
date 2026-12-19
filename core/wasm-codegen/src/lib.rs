@@ -1580,6 +1580,7 @@ fn applied_obligation_symbols(hspecs: &HSpecMap) -> FxHashSet<String> {
                 walk_term(left, acc);
                 walk_term(right, acc);
             }
+            HTerm::Cvt(_, operand) => walk_term(operand, acc),
         }
     }
 

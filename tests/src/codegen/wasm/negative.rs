@@ -1194,34 +1194,54 @@ mod misplaced_self_parameter {
     }
 }
 
-/// In proof mode a specification body is translated into an obligation, and
-/// the translator has no term for an `as` conversion yet, so a conversion there
-/// is refused with a located diagnostic — never a panic. The conversion
-/// compiles: the refusal is the translator's, not the backend's.
+/// In proof mode a specification body is translated into an obligation. A
+/// conversion in a `forall` body translates to the wrapping conversion, and a
+/// checked one that can lose a value in an `exists` body — whose compiled body
+/// the obligation reduces, trap included — is refused with a located `P017`
+/// and nothing after it. Neither is a panic.
 mod cast_in_spec_body {
     use crate::utils::{AnalysisMode, CodegenAttempt, codegen_attempt_with_mode};
 
-    #[test]
-    fn a_conversion_in_a_spec_body_is_refused_by_the_specification_translator() {
-        let source = "pub fn main() -> i32 { return 0; } spec S { fn f() forall { let n: i32 = @; \
-                      assert(n as i64 >= 0); } }";
-        let attempt = codegen_attempt_with_mode(
+    fn proof_attempt(source: &str) -> CodegenAttempt {
+        codegen_attempt_with_mode(
             source,
             AnalysisMode::Run,
             inference_wasm_codegen::CompilationMode::Proof,
-        );
-        let message = match attempt {
+        )
+    }
+
+    #[test]
+    fn a_conversion_in_a_forall_body_translates() {
+        let source = "pub fn main() -> i32 { return 0; } spec S { fn f() forall { let n: i32 = @; \
+                      assert(n as i64 >= 0); } }";
+        match proof_attempt(source) {
+            CodegenAttempt::Ok(_) => {}
+            CodegenAttempt::Panicked(payload) => panic!("must translate, not crash: {payload}"),
+            CodegenAttempt::Rejected(message) => panic!("must translate, got: {message}"),
+        }
+    }
+
+    #[test]
+    fn a_checked_lossy_conversion_in_an_exists_body_is_p017_alone() {
+        let source = "pub fn main() -> i32 { return 0; } spec S { fn f() exists { let n: i64 = @; \
+                      assert(n as u8 == 3); } }";
+        let message = match proof_attempt(source) {
             CodegenAttempt::Ok(_) => panic!("the specification translator must refuse"),
             CodegenAttempt::Panicked(payload) => panic!("must refuse, not crash: {payload}"),
             CodegenAttempt::Rejected(message) => message,
         };
         let column = source.find("n as").expect("the conversion is in the source") + 1;
-        assert_eq!(
-            message,
-            format!(
-                "1:{column}: error[P002]: `as` conversions are not yet supported in \
-                 specifications (#559); state the property at the operand's own type until then"
-            )
+        assert!(
+            message.starts_with(&format!(
+                "1:{column}: error[P017]: an `as` conversion from `i64` to `u8`, `n as u8`, has \
+                 no place unmarked in the body of an `exists`-quantified spec function"
+            )),
+            "{message}"
         );
+        assert!(
+            message.contains("write `wrapping(n as u8)`"),
+            "{message}"
+        );
+        assert_eq!(message.lines().count(), 1, "one diagnostic, no trailing P002: {message}");
     }
 }

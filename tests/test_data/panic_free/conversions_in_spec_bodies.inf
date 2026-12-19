@@ -1,0 +1,34 @@
+// Conversions in every kind of specification body a proof build translates to
+// an obligation: a `forall` body over drawn sub-word values, a chain through
+// both machine classes, a conversion as a call argument and as an index, and
+// `exists` and `unique` bodies whose conversions are lossless or spelled
+// `wrapping(...)`. A compile build strips them all; a proof build translates
+// every one with no diagnostic.
+pub fn widen(v: i64) -> i64 { return v; }
+spec CastBodies {
+    fn sub_word() forall {
+        let a: u8 = @;
+        let b: i16 = @;
+        assert((a as i16) + b == b + (a as i16));
+        assert((b as u8) as i32 <= 255);
+    }
+    fn chained(x: i32) forall {
+        let r: [i32; 2] = @;
+        assert((x as i64 as u8) as u64 == (x as u8) as u64);
+        assert(widen(x as i64) == x as i64);
+        assert(r[(x as u32 % 2) as i32] == r[(x as u32 % 2) as i32]);
+    }
+    fn reach() exists {
+        let n: u32 = @;
+        assume { assert(n == 3); }
+        let m: i64 = n as i64;
+        let k: u8 = wrapping(m as u8);
+        assert(k == 3);
+    }
+    fn single() unique {
+        let n: i64 = @;
+        assume { assert(n == 3); }
+        let m: i16 = wrapping(n as i16);
+        assert(m == 3);
+    }
+}

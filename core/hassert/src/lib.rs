@@ -69,6 +69,6 @@ pub use codec::{
     MAX_VISIBLE_LOCS, PayloadError, decode, encode, validate,
 };
 pub use ir::{
-    HAssert, HBinop, HConst, HFnRef, HNumType, HRelop, HSpecEntry, HSpecMap, HTerm, ReachMeta,
-    SpecKind,
+    HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HSpecEntry, HSpecMap, HTerm,
+    ReachMeta, SpecKind,
 };

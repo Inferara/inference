@@ -331,7 +331,7 @@ Within that context, the translator depends on:
   the section variable is simply unused there.
 - The `term`/`hassert` inductives (wasm-verifier `theories/Assertions.v`):
   `term` has constructors `T_const`, `T_lvar`, `T_local`, `T_global`,
-  `T_app`, `T_binop`, `T_relop`; `hassert` has (among others) `HA_false`,
+  `T_app`, `T_cvtop`, `T_binop`, `T_relop`; `hassert` has (among others) `HA_false`,
   `HA_true`, `HA_not`, `HA_and`, `HA_ex`, `HA_pred`, `HA_has_type`,
   `HA_defined`, `HA_app_ok`, plus the heap-fragment constructors the
   emitter never produces. `T_app`/`HA_app_ok` take a `nat` function index
@@ -2296,6 +2296,13 @@ entries are matched by name, not position.
   | `i64.extend_i32_s` | `BI_cvtop T_i64 CVO_extend T_i32 (Some SX_S)` |
   | `i64.extend_i32_u` | `BI_cvtop T_i64 CVO_extend T_i32 (Some SX_U)` |
 
+  The obligation term `T_cvtop` takes the same four arguments in the same
+  order, then the operand term, and an `as` conversion written in a
+  specification body prints exactly these three instances:
+  `T_cvtop T_i32 CVO_wrap T_i64 None (t)`,
+  `T_cvtop T_i64 CVO_extend T_i32 (Some SX_S) (t)` and
+  `T_cvtop T_i64 CVO_extend T_i32 (Some SX_U) (t)`.
+
   Sign-extension is **not** a conversion in the contract. The five
   `extendN_s` operators emit `BI_unop`, alongside `clz`/`ctz`/`popcnt`:
 
@@ -2460,6 +2467,7 @@ The table below shows the two payload polarities:
 | `!` (assertion position) | Falsiness dual (De Morgan push-through) | same |
 | `==` | `nz(relop Eq …)` — wasm-verifier's `ValidSpec` evaluates the payload through a strong-Kleene strictification (`Assertions.ktrue`), under which the negated equality demands the relop denote, so this is only dischargeable inside the slots' typing guards | strict `term_eq` |
 | `!=` | `nz(relop Ne …)` — no per-side `HA_defined` conjunct: the strictified negation already demands both sides denote, so an emitted conjunct would be implied | same |
+| `e as T` | The wrapping conversion in every mode, mirroring the compiled `wrapping(e as T)`: an `i32`-class source widened to `i64`/`u64` is `T_cvtop T_i64 CVO_extend T_i32 (Some SX_S)` or `(Some SX_U)` by the *source's* signedness, an `i64`/`u64` source taken to a narrower type is `T_cvtop T_i32 CVO_wrap T_i64 None`, and a conversion within one class is no term at all; a conversion that can lose a value is then re-narrowed to a sub-word target with the mask or `shl`/`shr_s` pair the arithmetic operators use. No fit obligation is emitted and no `HA_defined` conjunct: `T_cvtop` is total on a typed operand. The result takes the target's class, signedness and domain | same; an `exists`/`unique` body refuses a conversion that can lose a value unless it is written `wrapping(…)` (`P017`), since the compiled body would trap |
 | A call in term position | `T_app` (single scalar result required) | same |
 | A bare call statement | `HA_app_ok`, any result arity | same |
 

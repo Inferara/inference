@@ -2,7 +2,7 @@
 // module: lossless widening of both signednesses, a checked narrowing that
 // carries a guard, a wrapping one that re-narrows, a 64-bit operand wrapped to
 // 32 bits, and a conversion inside a specification body, which a compile build
-// strips and a proof build has to get through without aborting.
+// strips and a proof build translates to the wrapping conversion.
 pub fn widen(a: i8, b: u16) -> i64 { return a as i64 + b as i64; }
 pub fn narrow(x: i64) -> u8 { return x as u8; }
 pub fn wrap(x: i32) -> i8 { return wrapping(x as i8); }

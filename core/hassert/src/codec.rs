@@ -67,6 +67,7 @@
 //!   0x03 App      symbol_idx:varu32  arg_count:varu32  term * arg_count
 //!   0x04 Binop    numtype:u8  binop:u8  term term
 //!   0x05 Relop    numtype:u8  relop:u8  term term
+//!   0x06 Cvt      hcvt:u8  term
 //!
 //! hconst := tag:u8, then:
 //!   0x00 I32      value: signed LEB128 (must fit i32)
@@ -77,6 +78,7 @@
 //!              0x07 And  0x08 Or   0x09 Xor  0x0A Shl  0x0B ShrS 0x0C ShrU
 //! relop:u8     0x00 Eq   0x01 Ne   0x02 LtS  0x03 LtU  0x04 GtS  0x05 GtU
 //!              0x06 LeS  0x07 LeU  0x08 GeS  0x09 GeU
+//! hcvt:u8      0x00 WrapI64  0x01 ExtendS  0x02 ExtendU
 //! ```
 //!
 //! The tag values are stable and part of the format: they follow each enum's
@@ -86,14 +88,15 @@
 //!
 //! Adding a tag is *additive* and does not move [`HSPECS_SECTION_VERSION`]: a
 //! decoder that predates the tag rejects the payload loudly with
-//! [`DecodeError::UnknownHassertTag`], the section is proof-mode intermediate
+//! [`DecodeError::UnknownHassertTag`] (an assertion tag) or
+//! [`DecodeError::UnknownTermTag`] (a term tag), the section is proof-mode intermediate
 //! data, and recompilation rather than migration is the compatibility story. A
 //! version bump is for a change that reshapes entries the old decoder would
 //! otherwise misread.
 
 use crate::ir::{
-    HAssert, HBinop, HConst, HFnRef, HNumType, HRelop, HSpecEntry, HSpecMap, HTerm, ReachMeta,
-    SpecKind,
+    HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HSpecEntry, HSpecMap, HTerm,
+    ReachMeta, SpecKind,
 };
 
 /// Name of the custom WASM section carrying the per-program obligation map.
@@ -371,6 +374,7 @@ fn validate_term(spec: &str, function: &str, t: &HTerm, depth: usize) -> Result<
             validate_term(spec, function, l, depth + 1)?;
             validate_term(spec, function, r, depth + 1)
         }
+        HTerm::Cvt(_, operand) => validate_term(spec, function, operand, depth + 1),
     }
 }
 
@@ -592,6 +596,11 @@ fn decode_term(r: &mut Reader, symbols: &[String], depth: usize) -> Result<HTerm
             let rhs = decode_term(r, symbols, depth + 1)?;
             HTerm::Relop(ty, op, Box::new(lhs), Box::new(rhs))
         }
+        0x06 => {
+            let op = decode_cvt(r)?;
+            let operand = decode_term(r, symbols, depth + 1)?;
+            HTerm::Cvt(op, Box::new(operand))
+        }
         other => return Err(DecodeError::UnknownTermTag(other)),
     })
 }
@@ -670,6 +679,15 @@ fn decode_relop(r: &mut Reader) -> Result<HRelop, DecodeError> {
     })
 }
 
+fn decode_cvt(r: &mut Reader) -> Result<HCvt, DecodeError> {
+    Ok(match r.read_u8()? {
+        0x00 => HCvt::WrapI64,
+        0x01 => HCvt::ExtendS,
+        0x02 => HCvt::ExtendU,
+        other => return Err(DecodeError::UnknownCvt(other)),
+    })
+}
+
 fn resolve_symbol(symbols: &[String], index: u32) -> Result<HFnRef, DecodeError> {
     symbols
         .get(index as usize)
@@ -720,6 +738,7 @@ fn collect_term_symbols<'a>(t: &'a HTerm, acc: &mut Vec<&'a str>) {
             collect_term_symbols(l, acc);
             collect_term_symbols(r, acc);
         }
+        HTerm::Cvt(_, operand) => collect_term_symbols(operand, acc),
     }
 }
 
@@ -839,6 +858,11 @@ fn encode_term(t: &HTerm, symbols: &[&str], out: &mut Vec<u8>) {
             encode_term(l, symbols, out);
             encode_term(r, symbols, out);
         }
+        HTerm::Cvt(op, operand) => {
+            out.push(0x06);
+            out.push(cvt_tag(*op));
+            encode_term(operand, symbols, out);
+        }
     }
 }
 
@@ -877,6 +901,14 @@ fn binop_tag(op: HBinop) -> u8 {
         HBinop::Shl => 0x0A,
         HBinop::ShrS => 0x0B,
         HBinop::ShrU => 0x0C,
+    }
+}
+
+fn cvt_tag(op: HCvt) -> u8 {
+    match op {
+        HCvt::WrapI64 => 0x00,
+        HCvt::ExtendS => 0x01,
+        HCvt::ExtendU => 0x02,
     }
 }
 
@@ -1102,6 +1134,8 @@ pub enum DecodeError {
     UnknownBinop(u8),
     #[error("unknown relop tag {0:#04x}")]
     UnknownRelop(u8),
+    #[error("unknown conversion tag {0:#04x}")]
+    UnknownCvt(u8),
     #[error("i32 constant value out of range")]
     ConstOutOfRange,
     #[error("assertion or term nesting exceeds the inference.hspecs depth cap")]
@@ -1138,7 +1172,8 @@ mod tests {
     }
 
     /// A tree exercising every `HAssert`, `HTerm`, `HConst`, binop, relop, and
-    /// number type, plus `App`/`AppOk` symbol references. Both binders appear,
+    /// number type, plus `App`/`AppOk` symbol references (one of them under a
+    /// conversion). Both binders appear,
     /// nested one inside the other, so their tags cannot be swapped without
     /// this round trip noticing.
     fn kitchen_sink() -> HAssert {
@@ -1167,7 +1202,7 @@ mod tests {
                     HTerm::Relop(
                         HNumType::I64,
                         HRelop::GeU,
-                        Box::new(HTerm::Const(HConst::I64(7))),
+                        Box::new(HTerm::Cvt(HCvt::ExtendU, Box::new(call.clone()))),
                         Box::new(HTerm::LVar(0)),
                     ),
                 )),
@@ -1179,8 +1214,8 @@ mod tests {
         )
     }
 
-    /// A term spanning every binop and relop so the tag tables round-trip in
-    /// full.
+    /// A term spanning every binop, relop and conversion so the tag tables
+    /// round-trip in full.
     fn every_operator() -> HAssert {
         let binops = [
             HBinop::Add,
@@ -1227,6 +1262,9 @@ mod tests {
                 Box::new(HTerm::Local(1)),
             );
             a = HAssert::and(a, HAssert::nz(t));
+        }
+        for op in [HCvt::WrapI64, HCvt::ExtendS, HCvt::ExtendU] {
+            a = HAssert::and(a, HAssert::eqz(HTerm::Cvt(op, Box::new(HTerm::Local(0)))));
         }
         a
     }
@@ -2100,5 +2138,176 @@ mod tests {
             let decoded = decode(&encode(&map)).expect("valid map round-trips");
             assert_eq!(validate(&decoded), Ok(()), "decoded map must validate");
         }
+    }
+
+    // -- conversions: wire shape, round-trips, rejections ------------------
+
+    const ALL_CONVERSIONS: [HCvt; 3] = [HCvt::WrapI64, HCvt::ExtendS, HCvt::ExtendU];
+
+    fn cvt(op: HCvt, operand: HTerm) -> HTerm {
+        HTerm::Cvt(op, Box::new(operand))
+    }
+
+    /// Each conversion survives the round trip in every position a term can
+    /// take a sub-term — both operands of a binop and a relop, an `App` and an
+    /// `AppOk` argument, under another conversion — so no encode arm writes an
+    /// operand the decoder reads back into a neighbouring slot.
+    #[test]
+    fn every_conversion_round_trips_in_every_operand_position() {
+        let entries: Vec<HSpecEntry> = ALL_CONVERSIONS
+            .iter()
+            .enumerate()
+            .map(|(i, &op)| {
+                let converted = cvt(op, HTerm::Local(1));
+                let tree = HAssert::And(
+                    Box::new(HAssert::TermEq(
+                        HTerm::Binop(
+                            HNumType::I64,
+                            HBinop::Add,
+                            Box::new(converted.clone()),
+                            Box::new(HTerm::Const(HConst::I64(-1))),
+                        ),
+                        HTerm::Binop(
+                            HNumType::I32,
+                            HBinop::And,
+                            Box::new(HTerm::Const(HConst::I32(0xFF))),
+                            Box::new(converted.clone()),
+                        ),
+                    )),
+                    Box::new(HAssert::And(
+                        Box::new(HAssert::nz(HTerm::Relop(
+                            HNumType::I64,
+                            HRelop::LtU,
+                            Box::new(converted.clone()),
+                            Box::new(HTerm::App(
+                                href("callee"),
+                                vec![HTerm::LVar(0), converted.clone()],
+                            )),
+                        ))),
+                        Box::new(HAssert::AppOk(
+                            href("sink"),
+                            vec![cvt(op, converted.clone()), HTerm::Local(0)],
+                        )),
+                    )),
+                );
+                forall(&format!("f{i}"), tree)
+            })
+            .collect();
+        let map = map_of(vec![("s", entries)]);
+        assert_eq!(validate(&map), Ok(()));
+        assert_eq!(decode(&encode(&map)).unwrap(), map);
+    }
+
+    /// Pins the bytes of one conversion term: tag `0x06`, then the operator
+    /// byte in declaration order, then the operand. The whole payload is
+    /// version 2, one symbol `f`, one spec `s` with one entry at symbol 0, the
+    /// `Forall` kind, then `Defined`, `Cvt`, the operator and `Local 3`.
+    #[test]
+    fn conversion_wire_shape_is_exact() {
+        for (op, byte) in [
+            (HCvt::WrapI64, 0x00),
+            (HCvt::ExtendS, 0x01),
+            (HCvt::ExtendU, 0x02),
+        ] {
+            let map = map_of(vec![(
+                "s",
+                vec![forall("f", HAssert::Defined(cvt(op, HTerm::Local(3))))],
+            )]);
+            let bytes = encode(&map);
+            assert_eq!(
+                bytes,
+                vec![2, 1, 1, b'f', 1, 1, b's', 1, 0, 0x00, 0x09, 0x06, byte, 0x02, 3],
+                "{op:?}"
+            );
+            assert_eq!(decode(&bytes).unwrap(), map, "{op:?}");
+        }
+    }
+
+    /// An operator byte past the three assigned ones is a clean rejection,
+    /// both the first unassigned value and a far one, read from an entry tree
+    /// `Defined(Cvt(<op byte>, Local 0))`.
+    #[test]
+    fn rejects_an_unknown_conversion_tag() {
+        for byte in [0x03, 0x7F] {
+            let decoded = decode(&[
+                2, 1, 1, b'f', 1, 1, b'S', 1, 0, 0x00, 0x09, 0x06, byte, 0x02, 0x00,
+            ]);
+            assert_eq!(decoded, Err(DecodeError::UnknownCvt(byte)));
+        }
+        assert_eq!(
+            DecodeError::UnknownCvt(0x7F).to_string(),
+            "unknown conversion tag 0x7f"
+        );
+    }
+
+    /// The term tag table is closed at the conversion: the first unassigned
+    /// value is a clean rejection, so a payload written by a newer producer
+    /// fails loudly here instead of being misparsed.
+    #[test]
+    fn rejects_the_first_unassigned_term_tag() {
+        assert_eq!(
+            decode(&[2, 1, 1, b'f', 1, 1, b'S', 1, 0, 0x00, 0x09, 0x07]),
+            Err(DecodeError::UnknownTermTag(0x07))
+        );
+    }
+
+    /// A payload cut off after the conversion tag, or after its operator byte,
+    /// is reported as truncated rather than read past its end.
+    #[test]
+    fn rejects_a_conversion_truncated_after_its_tag_or_its_operator() {
+        let prefix = [2, 1, 1, b'f', 1, 1, b'S', 1, 0, 0x00, 0x09, 0x06];
+        assert_eq!(decode(&prefix), Err(DecodeError::Truncated));
+        let mut with_operator = prefix.to_vec();
+        with_operator.push(0x01);
+        assert_eq!(decode(&with_operator), Err(DecodeError::Truncated));
+        with_operator.push(0x02);
+        assert_eq!(decode(&with_operator), Err(DecodeError::Truncated));
+    }
+
+    /// A conversion costs a term level exactly as every other one-child node
+    /// does, on both the decode and the `validate` side. Built as a spine of
+    /// conversions under one `Defined`, whose term is budgeted from a fresh
+    /// counter, so the leaf of a spine of `n` terms sits at depth `n`. The
+    /// decode half past the cap is a hand-built spine, since `encode` refuses
+    /// an over-deep tree by contract.
+    #[test]
+    fn the_conversion_counts_a_depth_level() {
+        let cvt_spine = |n: usize| {
+            (1..n).fold(HTerm::Local(0), |acc, i| {
+                cvt(ALL_CONVERSIONS[i % ALL_CONVERSIONS.len()], acc)
+            })
+        };
+        let at_cap = map_of(vec![(
+            "s",
+            vec![forall("f", HAssert::Defined(cvt_spine(MAX_TREE_DEPTH)))],
+        )]);
+        assert_eq!(validate(&at_cap), Ok(()));
+        assert_eq!(decode(&encode(&at_cap)).unwrap(), at_cap);
+
+        let past_cap = map_of(vec![(
+            "s",
+            vec![forall("f", HAssert::Defined(cvt_spine(MAX_TREE_DEPTH + 1)))],
+        )]);
+        assert_eq!(
+            validate(&past_cap),
+            Err(PayloadError::TreeTooDeep {
+                spec: "s".to_string(),
+                function: "f".to_string(),
+            })
+        );
+
+        let spine_bytes = |conversions: usize| {
+            let mut bytes = vec![2, 1, 1, b'f', 1, 1, b's', 1, 0, 0x00, 0x09];
+            for _ in 0..conversions {
+                bytes.extend_from_slice(&[0x06, 0x01]);
+            }
+            bytes.extend_from_slice(&[0x02, 0x00]);
+            bytes
+        };
+        assert!(decode(&spine_bytes(MAX_TREE_DEPTH - 1)).is_ok());
+        assert_eq!(
+            decode(&spine_bytes(MAX_TREE_DEPTH)),
+            Err(DecodeError::TreeTooDeep)
+        );
     }
 }

@@ -181,6 +181,7 @@ pub(crate) mod gate {
             "spec_unique_reach_discharge",
         ),
         ("rocq_name_collisions.inf", "rocq_name_collisions"),
+        ("spec_cast_conversions.inf", "spec_cast_conversions"),
     ];
 
     /// Corpus fixtures that only type-check once their externals are merged in,
@@ -1165,8 +1166,9 @@ pub(crate) mod gate {
     /// claim cover them all. `BI_select` in any form and a `BI_loop` carrying a
     /// result type have no emitter arm at all — this compiler never selects, and
     /// its `while` lowering always writes `BT_valtype None`. `BI_cvtop` does now
-    /// have one, an `as` conversion, but no source in the corpus holds a
-    /// conversion, so here it still comes only from the merged body.
+    /// have one, an `as` conversion, and `spec_cast_conversions.inf` reaches it
+    /// from source; what the needle pins here is the merged body, whose
+    /// conversions another compiler chose.
     /// `BI_load T_i32 None (Ma 0%N 2%N)` is
     /// merely *absent from the corpus*: an ordinary `values[i]` emits exactly that
     /// form, so what that needle pins is the merged body's lowering staying put,
@@ -1222,9 +1224,8 @@ pub(crate) mod gate {
             (
                 "rustlib_mulhi",
                 "BI_cvtop T_i64 CVO_extend T_i32 (Some SX_S)",
-                "the widening half of the 64-bit intermediate. This compiler emits no \
-                 conversion at all, so without a foreign body the constructor reaches \
-                 `coqc` only from a hand-assembled module",
+                "the widening half of the 64-bit intermediate, which the foreign compiler \
+                 chose rather than any `as` in this corpus",
             ),
             (
                 "rustlib_mulhi",
@@ -1435,6 +1436,78 @@ pub(crate) mod gate {
         );
     }
 
+    /// Each obligation of `spec_cast_conversions.inf`, as printed, states the
+    /// conversion its executable function performs: a wrap, a sign and a zero
+    /// extension, a mask, a sign-extending shift pair over a wrap, and the
+    /// operand itself for a change of signedness at one width — each compared
+    /// at the target's class with the call whose result it claims.
+    ///
+    /// The whole term is pinned, not a needle, so a conversion that drifted to
+    /// the other extension, lost its re-narrowing or moved to the other side of
+    /// the equality fails here even though `coqc` would still elaborate it.
+    #[test]
+    fn the_cast_fixture_prints_one_conversion_per_obligation() {
+        const FIXTURE: &str = "spec_cast_conversions.inf";
+        let v = generate_v(FIXTURE, "spec_cast_conversions");
+        let functions = module_func_names(&v);
+        let call = |name: &str| {
+            let index = functions
+                .iter()
+                .position(|f| *f == name)
+                .unwrap_or_else(|| panic!("no `module_func` named `{name}` in:\n{v}"));
+            format!("(T_app {index} ((T_local 0%N) :: nil))")
+        };
+        let guard = |class: &str| format!("HA_has_type (T_local 0%N) {class}");
+        let claim = |guard_class: &str, class: &str, function: &str, converted: &str| {
+            format!(
+                "Himpl ({}) (HA_not (term_eq (T_relop {class} (Relop_i ROI_eq) {} ({converted})) \
+                 (T_const (Vi32 0)))).",
+                guard(guard_class),
+                call(function)
+            )
+        };
+        let expected = [
+            claim(
+                "T_i64",
+                "T_i32",
+                "low_word",
+                "T_cvtop T_i32 CVO_wrap T_i64 None (T_local 0%N)",
+            ),
+            claim(
+                "T_i32",
+                "T_i64",
+                "widen_signed",
+                "T_cvtop T_i64 CVO_extend T_i32 (Some SX_S) (T_local 0%N)",
+            ),
+            claim(
+                "T_i32",
+                "T_i64",
+                "widen_unsigned",
+                "T_cvtop T_i64 CVO_extend T_i32 (Some SX_U) (T_local 0%N)",
+            ),
+            claim(
+                "T_i32",
+                "T_i32",
+                "low_byte",
+                "T_binop T_i32 (Binop_i BOI_and) (T_local 0%N) (T_const (Vi32 255))",
+            ),
+            claim(
+                "T_i64",
+                "T_i32",
+                "low_signed_byte",
+                "T_binop T_i32 (Binop_i (BOI_shr SX_S)) (T_binop T_i32 (Binop_i BOI_shl) \
+                 (T_cvtop T_i32 CVO_wrap T_i64 None (T_local 0%N)) (T_const (Vi32 24))) \
+                 (T_const (Vi32 24))",
+            ),
+            claim("T_i32", "T_i32", "reinterpret", "T_local 0%N"),
+        ];
+        assert_eq!(
+            obligation_terms(&v),
+            expected,
+            "{FIXTURE}'s obligations drifted from the conversions its functions perform"
+        );
+    }
+
     #[test]
     fn corpus_type_checks_against_vendored_stub() {
         // 1. Generate every corpus module in-process.
@@ -1471,6 +1544,22 @@ pub(crate) mod gate {
                     );
                 }
             }
+        }
+
+        // The obligation printer's conversion arm, all three instances. Like
+        // the operators above, `T_cvtop` comes from a spec body and nothing
+        // else.
+        for needle in [
+            "T_cvtop T_i32 CVO_wrap T_i64 None (",
+            "T_cvtop T_i64 CVO_extend T_i32 (Some SX_S) (",
+            "T_cvtop T_i64 CVO_extend T_i32 (Some SX_U) (",
+        ] {
+            assert!(
+                all.contains(needle),
+                "no corpus fixture puts `{needle}` in an obligation, so `coqc` never \
+                 elaborates that arm of the obligation printer — add an `as` conversion to \
+                 a `spec` in tests/test_data/inf/"
+            );
         }
 
         // 4. The data-segment preamble line is conditional on a data segment:
@@ -2060,10 +2149,11 @@ pub(crate) mod gate {
     /// can request.
     ///
     /// The eight width-changing operators are here for the same reason and are
-    /// the module's only producer of `Unop_extend`, `cvtop` and `BI_cvtop`:
-    /// Inference codegen narrows sub-i32 values with shifts and masks and never
-    /// emits a sign-extension operator, and while an `as` conversion emits the
-    /// three width conversions, no corpus source holds one. They also
+    /// the corpus's only producer of `Unop_extend`: Inference codegen narrows
+    /// sub-i32 values with shifts and masks and never emits a sign-extension
+    /// operator. An `as` conversion emits the three width conversions, and
+    /// `spec_cast_conversions.inf` holds each, but only this module puts all
+    /// eight beside one another. They also
     /// split across two constructors along a line the WASM mnemonics obscure —
     /// the five `extendN_s` are unops, the three `wrap`/`extend_i32` are cvtops —
     /// which is exactly the kind of shape only elaboration settles.

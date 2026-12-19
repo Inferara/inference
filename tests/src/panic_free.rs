@@ -36,10 +36,10 @@
 //! missing; [`gate::every_panic_free_fixture_is_listed`] closes it in both
 //! directions so a file cannot escape the table by being added beside it.
 //!
-//! The three sources, 240 fixtures and 480 compilations between them:
+//! The three sources, 243 fixtures and 486 compilations between them:
 //!
 //! - `tests/test_data/inf/` — the language corpus, every `.inf` in the
-//!   directory: 54.
+//!   directory: 55.
 //! - `tests/test_data/codegen/wasm/` — the canonical paired golden fixtures,
 //!   selected by the rule that a fixture's file stem equals its parent directory
 //!   name: 151. That rule admits both paired layouts, the one with a module
@@ -48,7 +48,7 @@
 //!   whose `use` clauses need a project driver this in-process pipeline does not
 //!   have.
 //! - `tests/test_data/panic_free/` — one minimal program per construct whose
-//!   verdict this sweep is written to pin, 35 of them; eight are stopped by
+//!   verdict this sweep is written to pin, 37 of them; eight are stopped by
 //!   the type checker. Each is a single offence, so that the stage it stops at
 //!   is attributable to the construct it is named for.
 //!
@@ -125,7 +125,7 @@ mod gate {
     /// Every `.inf` under `tests/test_data/panic_free/`.
     ///
     /// Most of these name a construct the compiler once had no lowering for and
-    /// has since gained either a lowering or a rule that refuses it. Nine run
+    /// has since gained either a lowering or a rule that refuses it. Eleven run
     /// to a module, eighteen are refused by analysis, and eight are stopped by
     /// the type checker: one before its rule is reached, the two repeated array
     /// literal shapes the type checker owns, a module constant whose
@@ -252,7 +252,8 @@ mod gate {
             declared: Module,
             why: "every class of conversion between the executable integer types has a \
                   lowering — a width change, a guard, a re-narrowing — and a conversion in a \
-                  specification body is stripped from a compile build",
+                  specification body is stripped from a compile build and translated to the \
+                  wrapping conversion in a proof build",
         },
         Shape {
             stem: "conversion_always_traps",
@@ -260,6 +261,22 @@ mod gate {
             why: "a checked conversion of a constant its target cannot hold traps on every run \
                   that reaches it, so A059 refuses it rather than let code generation emit a \
                   guard that can only fire",
+        },
+        Shape {
+            stem: "conversions_in_spec_bodies",
+            declared: Module,
+            why: "a conversion in a specification body is stripped from a compile build, and a \
+                  proof build translates every one written here — over drawn sub-word values, \
+                  chained through both machine classes, as a call argument and an index, and \
+                  lossless or `wrapping(...)` in a reachability body — with no diagnostic",
+        },
+        Shape {
+            stem: "conversion_annotations_in_spec_bodies",
+            declared: Module,
+            why: "the conversions a proof build refuses in a specification body — an annotation \
+                  over one in a `forall` body, a lossy one unmarked or `checked(...)` in a \
+                  reachability body — are stripped from a compile build, and the proof build \
+                  reports each instead of aborting",
         },
         Shape {
             stem: "string_array_element",
