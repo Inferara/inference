@@ -268,12 +268,11 @@ fn signature_words(ctx: &TypedContext, function: &DefinedFunction<'_>) -> ParamW
 /// The words a parameter of type `ty` occupies in a lowered signature, or `None`
 /// when code generation gives the type no lowering.
 ///
-/// Mirrors `Compiler::val_type_from_type_id` in `inference-wasm-codegen`, arm for
-/// arm and on the same queries: an `i64` value type is two words and an `i32`
-/// one, and every type that lowers lowers to one of those two. A 128-bit integer
-/// is counted as the two `i64` values it is passed as, although code generation
-/// refuses it for now; counting it now keeps this rule from approving a
-/// signature that the lowering will take over the limit.
+/// Mirrors `Compiler::wasm_values_from_type_id` in `inference-wasm-codegen`, arm
+/// for arm and on the same queries: an `i64` value type is two words and an
+/// `i32` one, and every type that lowers lowers to one or two of those. A
+/// 128-bit integer is the two `i64` values it is passed as, low word first, so
+/// four words.
 fn type_words(ctx: &TypedContext, ty: TypeId, module_path: &[String]) -> Option<u32> {
     let arena = ctx.arena();
     match &arena[ty].kind {

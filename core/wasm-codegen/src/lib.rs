@@ -58,7 +58,7 @@ use inference_type_checker::typed_context::TypedContext;
 use inference_type_checker::{ExternKind, ExternOrigin};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::compiler::{Compiler, FunctionOrigin};
+use crate::compiler::{Compiler, FunctionOrigin, UndescribedExport, WideHolder};
 use crate::errors::CodegenError;
 
 #[cfg(test)]
@@ -79,6 +79,7 @@ pub mod output;
 mod spec_section;
 mod stellar_cli;
 pub mod target;
+mod wide;
 
 pub use output::{AbiParam, AbiReturn, AbiType, CodegenOutput, ExportSignature};
 pub use stellar_cli::{stellar_cli_flag_alias, stellar_flag_collision};
@@ -336,6 +337,7 @@ pub fn codegen_with_proven_in_bounds<S: BuildHasher>(
     )?;
 
     if target == Target::Stellar {
+        check_stellar_undescribed_exports(&emitted.undescribed_exports)?;
         check_stellar_exports(&emitted.export_signatures)?;
     }
 
@@ -714,6 +716,9 @@ struct Emitted {
     has_main: bool,
     guarded_functions: Vec<FnKey>,
     export_signatures: Vec<ExportSignature>,
+    /// The exports `export_signatures` has no entry for, because their
+    /// signature holds a 128-bit integer. Read by the Stellar gate only.
+    undescribed_exports: Vec<UndescribedExport>,
 }
 
 /// Refuses a proven set that cannot have been proven about `typed_context`.
@@ -850,6 +855,7 @@ fn emit(
     let has_main = compiler.has_main();
     let guarded_functions = compiler.guarded_functions();
     let export_signatures = compiler.export_signatures();
+    let undescribed_exports = compiler.undescribed_exports();
 
     let (wasm, spec_func_indices_by_spec, frame_sizes) = compiler.finish_and_take(&hspecs);
     debug_assert!(
@@ -866,6 +872,7 @@ fn emit(
         has_main,
         guarded_functions,
         export_signatures,
+        undescribed_exports,
     })
 }
 
@@ -1029,6 +1036,35 @@ fn check_stellar_exports(exports: &[ExportSignature]) -> anyhow::Result<()> {
         check_stellar_parameter_name_collision(signature)?;
     }
     Ok(())
+}
+
+/// Refuses an exported function whose signature holds a 128-bit integer, which
+/// the export descriptor has no type for yet, so the gate reading it below
+/// cannot see the function at all.
+///
+/// Runs ahead of [`check_stellar_exports`], whose first rule would otherwise
+/// report a module whose only export is such a function as exporting nothing.
+fn check_stellar_undescribed_exports(undescribed: &[UndescribedExport]) -> anyhow::Result<()> {
+    let Some(export) = undescribed.first() else {
+        return Ok(());
+    };
+    cov_mark::hit!(wasm_codegen_stellar_gate_wide_integer);
+    let name = &export.function;
+    let declared = &export.declared;
+    let because = match &export.holder {
+        WideHolder::Parameter { position, name } => format!(
+            "{} is declared '{declared}'",
+            stellar_parameter_label(name.as_deref(), *position)
+        ),
+        WideHolder::Return => format!("it returns '{declared}'"),
+    };
+    Err(anyhow::anyhow!(
+        "Stellar target: exported function '{name}' cannot be a contract method because \
+         {because}. {STELLAR_SCALAR_SET} Inference passes a 128-bit integer as its two raw \
+         'i64' words, or inside a compound by address; mapping it to Soroban's 'U128' and \
+         'I128' values, and a type for it in the export descriptor, are not implemented yet \
+         — tracked under issue #559. {STELLAR_UNEXPORT_HINT}"
+    ))
 }
 
 /// Refuses an exported name the host cannot dispatch to.

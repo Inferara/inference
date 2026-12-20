@@ -1,4 +1,4 @@
-// A conversion from an `i128` module constant to `i64`: the result has a
-// value type, and it is the operand the conversion would read that has none.
+// A conversion from an `i128` module constant to `i64`: the constant is read
+// as its two words, and the conversion keeps the low one after a range check.
 const W: i128 = -5;
 pub fn f() -> i64 { return W as i64; }

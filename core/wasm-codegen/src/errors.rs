@@ -417,26 +417,63 @@ pub(crate) enum CodegenError {
     #[error("{0}")]
     UntranslatableSpec(String),
 
-    /// A value of `i128` or `u128` reached a position code generation lowers.
+    /// A value of `i128` or `u128` reached one of the uses of it that code
+    /// generation does not lower yet.
     ///
     /// Unlike [`Self::UnsupportedConstruct`] this names no rule: the program
     /// is well-typed and passes analysis, so the refusal here is the
-    /// diagnostic its author sees. A 128-bit integer has no single WebAssembly
-    /// value type, and every site that would place one on the operand stack, in
-    /// a local, in a signature or in memory refuses it rather than lowering it
-    /// as something narrower. `location` is `None` where the refusal is made
-    /// against a type rather than a node, as in the layout helpers.
+    /// diagnostic its author sees. A 128-bit value is lowered as two `i64`
+    /// words almost everywhere — a local, a parameter, a field or element, a
+    /// constant, an `@`, a comparison, a bitwise operator and a conversion —
+    /// and [`WideIntegerSite`] names the uses that are still refused.
     #[error(
-        "{}`{ty}` cannot be lowered to WebAssembly yet: a 128-bit integer has no single \
-         WebAssembly value type, and the two-word lowering it needs is not implemented; the \
-         program type-checks and passes analysis, and only code generation refuses it — \
-         tracked under issue #559",
-        .location.map_or_else(String::new, |l| format!("{}:{}: ", l.start_line, l.start_column))
+        "{}:{}: {}",
+        .location.start_line,
+        .location.start_column,
+        .site.refusal(ty)
     )]
     WideIntegerNotLowered {
         ty: &'static str,
-        location: Option<Location>,
+        site: WideIntegerSite,
+        location: Location,
     },
+}
+
+/// A use of a 128-bit integer that code generation refuses, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WideIntegerSite {
+    /// An arithmetic or shift operator, spelled as the source spells it: `+`,
+    /// `-`, `*`, `/`, `%`, `<<`, `>>`, or `-` for the unary negation.
+    Operator(&'static str),
+    /// A function, method or specification function declared to return one.
+    Result,
+    /// An `external fn` parameter or result holding one, directly or as an
+    /// array element or a struct field.
+    ExternSignature,
+}
+
+impl WideIntegerSite {
+    /// The refusal of `ty` at this site, after its position.
+    fn refusal(self, ty: &str) -> String {
+        match self {
+            WideIntegerSite::Operator(operator) => format!(
+                "the operator `{operator}` on `{ty}` cannot be lowered to WebAssembly yet: a \
+                 128-bit value can be stored, passed, compared, combined with `&`, `|`, `^` \
+                 and `~`, and converted with `as`, but its arithmetic and shifts are not \
+                 implemented — tracked under issue #559"
+            ),
+            WideIntegerSite::Result => format!(
+                "a function returning `{ty}` cannot be lowered to WebAssembly yet: a 128-bit \
+                 result has no single WebAssembly value type, and returning one through a \
+                 hidden result pointer is not implemented — tracked under issue #559"
+            ),
+            WideIntegerSite::ExternSignature => format!(
+                "`{ty}` cannot appear in an `external fn` signature yet, directly or inside an \
+                 array or a struct: how its two 64-bit words cross the boundary is not settled \
+                 — tracked under issue #565, a follow-up of #559"
+            ),
+        }
+    }
 }
 
 /// The boxed payload of [`CodegenError::SpecNameReservesSeparator`]. Boxed so the

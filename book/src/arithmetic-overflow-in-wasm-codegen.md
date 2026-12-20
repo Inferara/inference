@@ -406,7 +406,7 @@ Arithmetic lowering is in `core/wasm-codegen/src/compiler.rs`, and the guard cat
 
 `overflow_guard::guard_kind` is the single guard catalogue, fed by `TypedContext::governed_operator`, the classifier analysis asks too. All three lowering sites ask it what to emit, and the pre-body pass that reserves the scratch pool asks it what to reserve, so a body cannot reach a guard whose scratch was never reserved.
 
-**`lower_binary_expression`** dispatches on the left operand's `TypeInfoKind` using `is_i64_type()` and `is_unsigned_type()`. Where the effective mode is wrapping it emits a single WASM instruction with no surrounding guards:
+**`lower_binary_expression`** classifies both operands with `ScalarRepr::of` — one `i32`, one `i64`, or the two `i64` words of a 128-bit integer — and reads the signedness off the left operand with `is_unsigned_type()`. A 128-bit operand on either side takes the two-word path, `lower_wide_binary`, which compares and combines the operands word by word and refuses the arithmetic operators and the shifts, which have no 128-bit lowering yet (issue #559). Otherwise the left operand's width picks the instruction, and where the effective mode is wrapping it emits a single WASM instruction with no surrounding guards:
 
 ```rust
 OperatorKind::Add => {

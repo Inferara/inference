@@ -1,3 +1,3 @@
-// An `i128` result: the signature has no WebAssembly value type to return it
-// in.
+// An `i128` result: WebAssembly 1.0 returns at most one value, and the two
+// words of a 128-bit result have no other way out yet.
 pub fn f() -> i128 { return 7; }

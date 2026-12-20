@@ -2007,4 +2007,54 @@ mod analysis_rules_tests {
             "literal out of range in const inside function should trigger A022, got: {errors:?}"
         );
     }
+
+    /// The rule ids of every error the analysis reports for `source`.
+    fn wide_rule_ids(source: &str) -> Vec<&'static str> {
+        match analyze(source) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors.errors().iter().map(AnalysisDiagnostic::rule_id).collect(),
+        }
+    }
+
+    /// A 128-bit value is a scalar to the rules that police compound values in
+    /// argument and expression positions, even though it is two machine words:
+    /// a wide literal argument is not A012, a wide `@` argument is not A014, and
+    /// a call returning one is neither A016 as an argument or an operand nor
+    /// A017 as an assignment's value (#559). Code generation still refuses a
+    /// function returning a 128-bit integer, so the call positions are pinned
+    /// here at the analysis level only. Each case has a compound control that
+    /// does fire.
+    #[test]
+    fn compound_position_rules_treat_a_128_bit_integer_as_a_scalar() {
+        for ty in ["u128", "i128"] {
+            let wide = [
+                (
+                    "A012",
+                    format!("fn take(x: {ty}) -> bool {{ return x == x; }} pub fn f() -> bool {{ return take(18446744073709551621); }}"),
+                    format!("fn take(x: [{ty}; 2]) -> bool {{ return true; }} pub fn f() -> bool {{ return take([1, 2]); }}"),
+                ),
+                (
+                    "A014",
+                    format!("fn take(x: {ty}) -> bool {{ return x == x; }} pub fn f() -> bool {{ return take(@); }}"),
+                    format!("fn take(x: [{ty}; 2]) -> bool {{ return true; }} pub fn f() -> bool {{ return take(@); }}"),
+                ),
+                (
+                    "A016",
+                    format!("fn g(x: {ty}) -> {ty} {{ return x; }} fn h(a: {ty}) -> bool {{ return a == a; }} pub fn f(x: {ty}) -> bool {{ g(x); if h(g(x)) {{ return g(x) == x; }} return false; }}"),
+                    format!("fn g(x: {ty}) -> [{ty}; 2] {{ let r: [{ty}; 2] = [x, x]; return r; }} fn h(a: [{ty}; 2]) -> bool {{ return true; }} pub fn f(x: {ty}) -> bool {{ return h(g(x)); }}"),
+                ),
+                (
+                    "A017",
+                    format!("fn g(x: {ty}) -> {ty} {{ return x; }} pub fn f(x: {ty}) -> bool {{ let mut y: {ty} = 0; y = g(x); return y == x; }}"),
+                    format!("fn g(x: {ty}) -> [{ty}; 2] {{ let r: [{ty}; 2] = [x, x]; return r; }} pub fn f(x: {ty}) -> bool {{ let mut y: [{ty}; 2] = [0, 0]; y = g(x); return true; }}"),
+                ),
+            ];
+            for (rule, scalar, control) in wide {
+                let ids = wide_rule_ids(&scalar);
+                assert!(!ids.contains(&rule), "{rule} must not fire on `{ty}`: {ids:?}\n{scalar}");
+                let ids = wide_rule_ids(&control);
+                assert!(ids.contains(&rule), "{rule} control must fire: {ids:?}\n{control}");
+            }
+        }
+    }
 }

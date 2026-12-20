@@ -337,6 +337,7 @@ The store instruction depends on the element type:
 | `i16`, `u16` | 2 | `i32.store16` | 1 (2^1 = 2) |
 | `i32`, `u32` | 4 | `i32.store` | 2 (2^2 = 4) |
 | `i64`, `u64` | 8 | `i64.store` | 3 (2^3 = 8) |
+| `i128`, `u128` | 16 | two `i64.store`: low word at offset 0, high word at offset 8 | 3 (2^3 = 8) |
 
 WASM encodes alignment as `log2(byte_alignment)`. A 4-byte `i32.store` with natural alignment encodes `align=2` because `2^2 = 4`.
 
@@ -437,6 +438,7 @@ The load instruction depends on the element type and its signedness:
 | `i16` | `i32.load16_s` | Sign-extending |
 | `i32`, `u32` | `i32.load` | Full width |
 | `i64`, `u64` | `i64.load` | Full width |
+| `i128`, `u128` | two `i64.load`, offsets 0 and 8 | Full width, low word first |
 
 Signed types use sign-extending loads (`load8_s`, `load16_s`) to correctly propagate the sign bit from the stored byte/halfword into the full i32 value. Unsigned types and `bool` use zero-extending loads (`load8_u`, `load16_u`).
 

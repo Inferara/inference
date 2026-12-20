@@ -73,14 +73,14 @@
 
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{BlockId, DefId, ExprId, NodeId};
-use inference_ast::nodes::{BlockKind, Def, Expr, Stmt};
-use inference_type_checker::type_info::{NumberType, TypeInfoKind};
+use inference_ast::nodes::{ArgKind, BlockKind, Def, Expr, Stmt};
+use inference_type_checker::type_info::{NumberType, TypeInfo, TypeInfoKind};
 use inference_type_checker::typed_context::TypedContext;
 use rustc_hash::FxHashMap;
 
 use crate::EmittableFunctions;
 use crate::compiler::{
-    Compiler, MAX_UZUMAKI_UNROLL_ELEMENTS, UZUMAKI_I32_OPCODE, UZUMAKI_I64_OPCODE,
+    MAX_UZUMAKI_UNROLL_ELEMENTS, ScalarRepr, UZUMAKI_I32_OPCODE, UZUMAKI_I64_OPCODE,
     leaf_scalar_type, total_leaf_count,
 };
 use crate::memory::{CompoundFieldLayout, compute_struct_field_layout};
@@ -124,8 +124,8 @@ impl ChoiceClass {
             | TypeInfoKind::Enum(_, _) => Some(Self::I32),
             TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => Some(Self::I64),
             // A 128-bit integer is two `i64` words, which no single parameter
-            // supplies, and the emitter refuses a draw of one. The rest are not
-            // scalars.
+            // supplies: its `@` stays a pair of draws, which the obligation pass
+            // refuses. The rest are not scalars.
             TypeInfoKind::Number(NumberType::I128 | NumberType::U128)
             | TypeInfoKind::Unit
             | TypeInfoKind::String
@@ -141,12 +141,15 @@ impl ChoiceClass {
     }
 
     /// The class the emitters derive for a leaf, mirroring their own
-    /// `is_i64_type` test rather than re-deciding it.
+    /// [`ScalarRepr`] classification rather than re-deciding it. Asked only of
+    /// a leaf [`Self::of_scalar`] accepted, which no 128-bit integer is.
     fn of_leaf(kind: &TypeInfoKind) -> Self {
-        if Compiler::is_i64_type(kind) {
-            Self::I64
-        } else {
-            Self::I32
+        match ScalarRepr::of(kind) {
+            ScalarRepr::I32 => Self::I32,
+            ScalarRepr::I64 => Self::I64,
+            ScalarRepr::Wide => {
+                unreachable!("a 128-bit leaf is never planned as one choice parameter")
+            }
         }
     }
 }
@@ -363,12 +366,24 @@ fn plan_function(
     } else {
         FrameContract::Free
     };
-    // Every declared parameter costs one frame slot, named or not: the WebAssembly
-    // signature declares one per written argument, and the choice suffix is
-    // appended after all of them. A count that skipped the unnamed ones would put
-    // the k-th choice on a declared parameter's slot, so the obligation payload
-    // would read an argument where it expects a drawn value.
-    let entry_arity = u32::try_from(args.len()).expect("more than u32::MAX parameters");
+    // Every declared parameter costs its frame slots, named or not: the
+    // WebAssembly signature declares one per written argument — two for a
+    // 128-bit integer — and the choice suffix is appended after all of them. A
+    // count that skipped the unnamed ones, or counted a 128-bit one once, would
+    // put the k-th choice on a declared parameter's slot, so the obligation
+    // payload would read an argument where it expects a drawn value.
+    let entry_arity = args
+        .iter()
+        .map(|arg| match &arg.kind {
+            ArgKind::Named { ty, .. } | ArgKind::Ignored { ty } | ArgKind::TypeOnly(ty) => {
+                match ScalarRepr::of(&TypeInfo::from_type_id(arena, *ty).kind) {
+                    ScalarRepr::I32 | ScalarRepr::I64 => 1,
+                    ScalarRepr::Wide => 2,
+                }
+            }
+            ArgKind::SelfRef { .. } => 1,
+        })
+        .sum();
 
     let mut builder = PlanBuilder {
         ctx,

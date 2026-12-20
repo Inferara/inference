@@ -653,7 +653,9 @@ fn private(a: i32) -> i32 {
 
     /// The whole corpus, not one fixture at a time: for every module the
     /// compiler produces, the descriptor names exactly the functions the export
-    /// section carries, in the same order.
+    /// section carries, in the same order — less those whose signature holds a
+    /// 128-bit integer, which the descriptor has no type for yet (#559) and
+    /// declines on purpose.
     ///
     /// The per-shape tests above each pin a construct somebody thought to write
     /// down. This one holds the invariant open over every construct the suite
@@ -677,6 +679,7 @@ fn private(a: i32) -> i32 {
 
         let mut compiled = 0usize;
         let mut with_exports = 0usize;
+        let mut with_undescribed = 0usize;
         for (label, source) in &sources {
             let Ok(output) = codegen_with_full_config_no_analysis(
                 source,
@@ -689,10 +692,16 @@ fn private(a: i32) -> i32 {
             compiled += 1;
             let described: Vec<&str> = names_of(&output);
             let exported = exported_function_names(output.wasm());
+            let wide = crate::corpus::top_level_functions_holding_a_128_bit_integer(source);
+            let expected: Vec<&String> =
+                exported.iter().filter(|name| !wide.contains(*name)).collect();
             assert_eq!(
-                described, exported,
+                described, expected,
                 "{label}: the descriptor and the export section disagree"
             );
+            if exported.len() != expected.len() {
+                with_undescribed += 1;
+            }
             if !exported.is_empty() {
                 with_exports += 1;
             }
@@ -706,6 +715,11 @@ fn private(a: i32) -> i32 {
             with_exports >= 50,
             "expected at least 50 compiled fixtures to export a function, got \
              {with_exports}; comparing two empty lists proves nothing"
+        );
+        assert!(
+            with_undescribed >= 2,
+            "the `u128_plumbing` and `i128_plumbing` fixtures export functions the descriptor \
+             declines; only {with_undescribed} fixtures did, so the exemption is untested"
         );
     }
 }

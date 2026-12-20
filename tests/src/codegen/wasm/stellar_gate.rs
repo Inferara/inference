@@ -107,28 +107,125 @@ mod stellar_gate_tests {
         assert!(message.contains("issue #324"), "{message}");
     }
 
-    /// A 128-bit integer on the contract surface is refused for being 128 bits,
-    /// not for being wider than the target's 32-bit scalars: code generation
-    /// refuses it before the export gate reads a descriptor, so its author is
-    /// pointed at #559 and never told the 64-bit story of issue #324. With
-    /// analysis run, as a real build runs it, the outcome is the same.
+    /// A 128-bit parameter on the contract surface is refused by the gate for
+    /// being 128 bits, not for being wider than the target's 32-bit scalars:
+    /// the export descriptor has no type for it, so the gate names the
+    /// function, the parameter and the declared type from the record code
+    /// generation keeps of such an export, points at #559, and never tells the
+    /// 64-bit story of issue #324. A module whose only export is such a
+    /// function is not reported as exporting nothing. With analysis run, as a
+    /// real build runs it, the outcome is the same.
     #[test]
-    fn a_128_bit_export_is_refused_for_its_width_not_by_the_gate() {
-        for source in [
-            "pub fn f(x: u128) -> u32 { return 1; }",
-            "pub fn f(x: i128) -> u32 { return 1; }",
-            "pub fn f(a: u32, x: u128) -> u32 { return a; }",
-            "pub fn f() -> u128 { return 1; }",
-            "pub fn f() -> i128 { return 1; }",
+    fn a_128_bit_parameter_is_refused_for_its_width() {
+        cov_mark::check!(wasm_codegen_stellar_gate_wide_integer);
+        for (source, parameter, declared) in [
+            ("pub fn f(x: u128) -> u32 { return 1; }", "parameter 1 'x'", "u128"),
+            ("pub fn f(x: i128) -> u32 { return 1; }", "parameter 1 'x'", "i128"),
+            ("pub fn f(a: u32, x: u128) -> u32 { return a; }", "parameter 2 'x'", "u128"),
+            ("pub fn f(_: i128) -> u32 { return 1; }", "parameter 1 is", "i128"),
+            ("pub fn f(x: [u128; 2]) -> u32 { return 1; }", "parameter 1 'x'", "[u128; 2]"),
+            (
+                "struct P { a: i128; }\npub fn f(p: P, x: u128) -> u32 { return 1; }",
+                "parameter 2 'x'",
+                "u128",
+            ),
         ] {
-            let ty = if source.contains("i128") { "i128" } else { "u128" };
             let with_analysis =
                 codegen_with_target_mode(source, Target::Stellar, CompilationMode::Compile)
                     .expect_err("a 128-bit export must be refused")
                     .to_string();
             for message in [refused(source), with_analysis] {
+                assert!(message.contains("exported function 'f'"), "{source}: {message}");
+                assert!(message.contains(parameter), "{source}: {message}");
                 assert!(
-                    message.contains(&format!("`{ty}` cannot be lowered to WebAssembly yet")),
+                    message.contains(&format!("declared '{declared}'")),
+                    "{source}: {message}"
+                );
+                assert!(message.contains(WIDE_INTEGER_REASON), "{source}: {message}");
+                assert!(!message.contains("#324"), "{source}: {message}");
+                assert!(!message.contains("exports no function"), "{source}: {message}");
+            }
+        }
+    }
+
+    /// Why the gate refuses a 128-bit integer on the contract surface: the
+    /// words Inference passes, and the Soroban values they are not yet mapped
+    /// to. Soroban has 128-bit values, so this is not a platform limit.
+    const WIDE_INTEGER_REASON: &str = "Inference passes a 128-bit integer as its two raw 'i64' \
+         words, or inside a compound by address; mapping it to Soroban's 'U128' and 'I128' \
+         values, and a type for it in the export descriptor, are not implemented yet — \
+         tracked under issue #559.";
+
+    /// An array result of 128-bit integers is returned by address, so code
+    /// generation lowers it, and the descriptor has no element type for it:
+    /// the gate refuses it the same way it refuses such a parameter, naming
+    /// the declared return type.
+    #[test]
+    fn an_array_result_of_128_bit_integers_is_refused_for_its_width() {
+        cov_mark::check!(wasm_codegen_stellar_gate_wide_integer);
+        for (source, declared) in [
+            ("pub fn f() -> [u128; 2] { let a: [u128; 2] = [1, 2]; return a; }", "[u128; 2]"),
+            (
+                "pub fn f() -> [[i128; 1]; 2] { let a: [[i128; 1]; 2] = [[1], [2]]; return a; }",
+                "[[i128; 1]; 2]",
+            ),
+        ] {
+            let with_analysis =
+                codegen_with_target_mode(source, Target::Stellar, CompilationMode::Compile)
+                    .expect_err("a 128-bit export must be refused")
+                    .to_string();
+            for message in [refused(source), with_analysis] {
+                assert!(message.contains("exported function 'f'"), "{source}: {message}");
+                assert!(
+                    message.contains(&format!("because it returns '{declared}'")),
+                    "{source}: {message}"
+                );
+                assert!(message.contains(WIDE_INTEGER_REASON), "{source}: {message}");
+                assert!(!message.contains("#324"), "{source}: {message}");
+            }
+        }
+    }
+
+    /// The descriptor names a struct without its fields, so a struct holding a
+    /// 128-bit integer is described, and as a result it meets the compound
+    /// rule of issue #324 like any other struct, not the 128-bit refusal.
+    #[test]
+    fn a_struct_result_holding_a_128_bit_integer_is_refused_as_a_compound() {
+        let source = "struct P { a: u32; b: i128; }\n\
+                      pub fn f() -> P { let p: P = P { a: 1, b: 2 }; return p; }";
+        let with_analysis =
+            codegen_with_target_mode(source, Target::Stellar, CompilationMode::Compile)
+                .expect_err("a struct result must be refused")
+                .to_string();
+        for message in [refused(source), with_analysis] {
+            assert!(
+                message.contains("because it returns 'P', which the caller receives through a \
+                     hidden pointer into linear memory"),
+                "{message}"
+            );
+            assert!(message.contains("issue #324"), "{message}");
+            assert!(!message.contains(WIDE_INTEGER_REASON), "{message}");
+        }
+    }
+
+    /// A 128-bit result is refused by code generation before the gate reads a
+    /// descriptor: no target can return one yet, so its author is pointed at
+    /// #559 and never at the Stellar target.
+    #[test]
+    fn a_128_bit_result_is_refused_for_its_width_not_by_the_gate() {
+        for (source, ty) in [
+            ("pub fn f() -> u128 { return 1; }", "u128"),
+            ("pub fn f() -> i128 { return 1; }", "i128"),
+        ] {
+            let with_analysis =
+                codegen_with_target_mode(source, Target::Stellar, CompilationMode::Compile)
+                    .expect_err("a 128-bit result must be refused")
+                    .to_string();
+            for message in [refused(source), with_analysis] {
+                assert!(
+                    message.contains(&format!(
+                        "a function returning `{ty}` cannot be lowered to WebAssembly yet"
+                    )),
                     "{source}: {message}"
                 );
                 assert!(message.contains("#559"), "{source}: {message}");

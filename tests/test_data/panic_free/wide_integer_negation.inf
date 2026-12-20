@@ -1,2 +1,2 @@
-// The negation of an `i128`: the negated value has no WebAssembly value type.
+// The negation of an `i128`: 128-bit arithmetic has no lowering yet.
 pub fn f(x: i64) -> bool { return -(x as i128) == 0; }

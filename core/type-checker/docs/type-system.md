@@ -181,7 +181,7 @@ enum NumberType {
 }
 ```
 
-**WebAssembly representation**: WebAssembly provides only `i32` and `i64` as integer types. All numeric types narrower than 64 bits (`i8`, `i16`, `i32`, `u8`, `u16`, `u32`) are lowered to WASM `i32`. `i64` and `u64` are lowered to WASM `i64`. `i128` and `u128` type-check and are analysed like the other integers, but code generation refuses them for now: a 128-bit integer has no single WASM value type, and its two-word lowering is tracked under issue #559. The type checker preserves the Inference-level type so that the code generator can use the correct parse width when emitting literal values.
+**WebAssembly representation**: WebAssembly provides only `i32` and `i64` as integer types. All numeric types narrower than 64 bits (`i8`, `i16`, `i32`, `u8`, `u16`, `u32`) are lowered to WASM `i32`. `i64` and `u64` are lowered to WASM `i64`. `i128` and `u128` have no single WASM value type and are lowered to two WASM `i64` words, low word first; their arithmetic, shifts and results are refused by code generation for now, tracked under issue #559. The type checker preserves the Inference-level type so that the code generator can use the correct parse width when emitting literal values.
 
 **Range validation**: The type checker records the type of each literal but never parses its value; whether the value fits is analysis rule A022 (`LiteralOutOfRange`), which reads the recorded type. `let a: i8 = 200;` is rejected — 200 exceeds the `i8` maximum of 127 — rather than silently truncated.
 

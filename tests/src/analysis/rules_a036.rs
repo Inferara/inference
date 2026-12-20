@@ -1528,31 +1528,45 @@ mod analysis_rules_tests {
             .expect("the estimate has a frame for `f`")
     }
 
-    /// A 128-bit element is 16 bytes in the frame estimate, twice an `i64`,
-    /// and a struct field of one aligns like an `i64` does, at 8 (#559).
-    /// Code generation refuses the type for now, so the estimate is compared
-    /// against its own 64-bit twin rather than against an emitted frame.
+    /// The frame code generation emits for the free function `f` in `source`.
+    fn real_frame_of_f(source: &str) -> u32 {
+        codegen_output_no_analysis(source)
+            .frame_sizes()
+            .iter()
+            .find(|(key, _)| key.to_string() == "f")
+            .map(|(_, &bytes)| bytes)
+            .expect("code generation emits a frame for `f`")
+    }
+
+    /// A 128-bit element is 16 bytes in the frame estimate and in the frame
+    /// code generation emits, twice an `i64`, and a struct field of one aligns
+    /// like an `i64` does, at 8 (#559). The estimate is an upper bound on the
+    /// emitted frame, and a 128-bit array's frame is exactly its bytes.
     #[test]
     fn a036_a_128_bit_slot_is_sixteen_bytes_aligned_at_eight() {
         let array = |ty: &str| {
             format!("fn f() {{ forall {{ let arr: [{ty}; 1000] = @; }} }}")
         };
         for (wide, narrow) in [("u128", "u64"), ("i128", "i64")] {
+            let (estimate, real) = (estimated_frame_of_f(&array(wide)), real_frame_of_f(&array(wide)));
+            assert!(estimate >= real, "`{wide}`: estimate {estimate} under the emitted {real}");
+            assert_eq!(real, 16_000, "1000 `{wide}` elements are 16000 emitted bytes");
             assert_eq!(
-                estimated_frame_of_f(&array(wide)) - estimated_frame_of_f(&array(narrow)),
+                real - real_frame_of_f(&array(narrow)),
                 8000,
                 "1000 `{wide}` elements take 8000 bytes more than 1000 `{narrow}`"
             );
         }
         let wide = "struct S { a: u8; b: u128; }\n\
-                    fn f() { let s: S = S { a: 1, b: 2 }; }";
+                    pub fn f(x: u128) -> bool { let s: S = S { a: 1, b: x }; return s.b == x; }";
         let split = "struct S { a: u8; b: u64; c: u64; }\n\
-                     fn f() { let s: S = S { a: 1, b: 2, c: 3 }; }";
+                     pub fn f(x: u64) -> bool { let s: S = S { a: 1, b: x, c: 3 }; return s.b == x; }";
         assert_eq!(
-            estimated_frame_of_f(wide),
-            estimated_frame_of_f(split),
+            real_frame_of_f(wide),
+            real_frame_of_f(split),
             "a `u128` after a `u8` lays out as two `u64`s do: aligned at 8, not 16"
         );
+        assert!(estimated_frame_of_f(wide) >= real_frame_of_f(wide));
     }
 
     /// A chain whose frames hold 128-bit arrays is measured at 16 bytes an

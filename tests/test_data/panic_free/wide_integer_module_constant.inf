@@ -1,4 +1,4 @@
-// A `u128` module constant read in a body: the constant itself is computed
-// exactly, and it is the read that has no value type to produce.
+// A `u128` module constant read in a body: the constant is computed
+// exactly, and the read pushes its two words.
 const BIG: u128 = 340282366920938463463374607431768211455;
 pub fn f() -> bool { return BIG == BIG; }

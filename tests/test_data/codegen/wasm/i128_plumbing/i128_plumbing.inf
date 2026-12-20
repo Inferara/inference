@@ -1,0 +1,338 @@
+// `i128` as a two-word scalar: declared, initialised, moved, reassigned,
+// stored in structs and arrays, read from module constants, passed as a
+// parameter, compared, combined bitwise and converted.
+//
+// A function cannot return a `i128` yet, so every export reports through a
+// `bool`, the low word (`wrapping(x as u64)`) or a narrower value, and takes
+// the value it expects as a further `i128` parameter, which a host passes as
+// two `i64` words, low word first.
+
+const MIN: i128 = -170141183460469231731687303715884105728;
+const MIXED: i128 = -1512366075204170947332355369683137040;
+const TABLE: [i128; 2] = [-18446744073709551621, 170141183460469231731687303715884105727];
+
+struct Account {
+    id: i32;
+    balance: i128;
+    open: bool;
+
+    fn holds(self, v: i128) -> bool {
+        return self.balance == v;
+    }
+    fn opened_with(v: i128) -> Account {
+        return Account { id: 9, balance: v, open: true };
+    }
+    fn deposit(mut self, v: i128, e: i128) -> bool {
+        self.balance = self.balance | v;
+        return self.balance == e;
+    }
+}
+
+struct Ledger { tag: u8; main: Account; history: [i128; 2]; }
+
+fn same(a: i128, b: i128) -> bool {
+    return a == b;
+}
+
+fn balance_is(acc: Account, v: i128) -> bool {
+    return acc.balance == v;
+}
+
+fn replace_balance(mut acc: Account, v: i128) -> bool {
+    acc.balance = v;
+    return acc.balance == v;
+}
+
+fn account_of(id: i32, v: i128) -> Account {
+    return Account { id: id, balance: v, open: false };
+}
+
+fn pair_of(a: i128, b: i128) -> [i128; 2] {
+    return [a, b];
+}
+
+fn element_at(arr: [i128; 3], i: u32) -> bool {
+    if i < 3 {
+        return arr[i] == arr[0];
+    }
+    return false;
+}
+
+fn overwrite_first(mut arr: [i128; 3], v: i128) -> bool {
+    arr[0] = v;
+    return arr[0] == arr[1];
+}
+
+// --- locals ---
+pub fn local_round_trip(x: i128, e: i128) -> bool {
+    let a: i128 = x;
+    let b: i128 = a;
+    return b == e;
+}
+
+pub fn local_low_word(x: i128) -> u64 {
+    let a: i128 = x;
+    return wrapping(a as u64);
+}
+
+pub fn literal_low_word() -> u64 {
+    let a: i128 = -18446744073709551621;
+    return wrapping(a as u64);
+}
+
+pub fn literal_equals(x: i128) -> bool {
+    return x == -18446744073709551621;
+}
+
+pub fn reassign(x: i128, y: i128, e: i128) -> bool {
+    let mut a: i128 = x;
+    a = y;
+    return a == e;
+}
+
+pub fn reassign_in_loop(x: i128, n: i32, e: i128) -> bool {
+    let mut acc: i128 = 0;
+    let mut i: i32 = 0;
+    loop i < n {
+        acc = acc ^ x;
+        acc = ~acc;
+        i = i + 1;
+    }
+    return acc == e;
+}
+
+pub fn discarded(x: i128, y: i128) -> bool {
+    x & y;
+    return x == y;
+}
+
+// --- module constants ---
+pub fn min_constant(x: i128) -> bool {
+    return x == MIN;
+}
+
+pub fn mixed_constant_low() -> u64 {
+    return wrapping(MIXED as u64);
+}
+
+pub fn mixed_constant(x: i128) -> bool {
+    return MIXED == x;
+}
+
+pub fn table_element(i: u32, e: i128) -> bool {
+    if i < 2 {
+        return TABLE[i] == e;
+    }
+    return false;
+}
+
+// --- parameters, first, middle and last, beside `i32` and `i64` ---
+pub fn param_first(x: i128, a: i32, b: i64, e: i128) -> i64 {
+    if x == e {
+        return b - (a as i64);
+    }
+    return 0;
+}
+
+pub fn param_middle(a: i32, x: i128, b: i64, e: i128) -> i64 {
+    if x == e {
+        return b - (a as i64);
+    }
+    return 0;
+}
+
+pub fn param_last(a: i32, b: i64, e: i128, x: i128) -> i64 {
+    if x == e {
+        return b - (a as i64);
+    }
+    return 0;
+}
+
+pub fn param_unnamed(a: i32, _: i128, b: i64) -> i64 {
+    return b - (a as i64);
+}
+
+// --- calls ---
+pub fn call_free(x: i128, e: i128) -> bool {
+    return same(x, e);
+}
+
+pub fn call_with_literal(x: i128) -> bool {
+    return same(-18446744073709551621, x);
+}
+
+pub fn call_method(x: i128, e: i128) -> bool {
+    let acc: Account = Account { id: 1, balance: x, open: true };
+    return acc.holds(e);
+}
+
+pub fn call_associated(x: i128, e: i128) -> bool {
+    let acc: Account = Account::opened_with(x);
+    return acc.balance == e;
+}
+
+pub fn call_mut_method(x: i128, y: i128, e: i128) -> i32 {
+    let acc: Account = Account { id: 1, balance: x, open: true };
+    let inside: bool = acc.deposit(y, e);
+    let kept: bool = acc.balance == x;
+    if inside {
+        if kept {
+            return 1;
+        }
+        return 2;
+    }
+    return 0;
+}
+
+// --- struct fields ---
+pub fn struct_copied_on_entry(x: i128, y: i128) -> i32 {
+    let acc: Account = Account { id: 1, balance: x, open: true };
+    let inside: bool = replace_balance(acc, y);
+    let kept: bool = acc.balance == x;
+    if inside {
+        if kept {
+            return 1;
+        }
+        return 2;
+    }
+    return 0;
+}
+
+pub fn field_round_trip(x: i128, e: i128) -> i32 {
+    let acc: Account = Account { id: 7, balance: x, open: true };
+    if acc.balance == e {
+        if acc.open {
+            return acc.id;
+        }
+    }
+    return 0;
+}
+
+pub fn field_write(x: i128, y: i128, e: i128) -> i32 {
+    let mut acc: Account = Account { id: 7, balance: x, open: true };
+    acc.balance = y;
+    if acc.balance == e {
+        if acc.open {
+            return acc.id;
+        }
+    }
+    return 0;
+}
+
+pub fn struct_copy(x: i128, e: i128) -> bool {
+    let acc: Account = Account { id: 7, balance: x, open: true };
+    let other: Account = acc;
+    return other.balance == e;
+}
+
+pub fn struct_by_value(x: i128, e: i128) -> bool {
+    let acc: Account = Account { id: 7, balance: x, open: true };
+    return balance_is(acc, e);
+}
+
+pub fn struct_returned(x: i128, e: i128) -> i32 {
+    let acc: Account = account_of(5, x);
+    if acc.balance == e {
+        return acc.id;
+    }
+    return 0;
+}
+
+pub fn nested_struct(x: i128, y: i128, e: i128, f: i128) -> u8 {
+    let mut led: Ledger = Ledger { tag: 3, main: Account { id: 1, balance: x, open: true }, history: [x, y] };
+    led.main.balance = y;
+    led.history[1] = x;
+    if led.main.balance == e {
+        if led.history[1] == f {
+            return led.tag;
+        }
+    }
+    return 0;
+}
+
+// --- arrays ---
+pub fn array_literal(x: i128, y: i128, i: u32, e: i128) -> bool {
+    let arr: [i128; 3] = [x, 0, y];
+    if i < 3 {
+        return arr[i] == e;
+    }
+    return false;
+}
+
+pub fn array_write(x: i128, i: u32, e: i128) -> bool {
+    let mut arr: [i128; 3] = [0, 0, 0];
+    if i < 3 {
+        arr[i] = x;
+        return arr[i] == e;
+    }
+    return false;
+}
+
+pub fn array_repeat(x: i128, i: u32, e: i128) -> bool {
+    let arr: [i128; 4] = [x; 4];
+    if i < 4 {
+        return arr[i] == e;
+    }
+    return false;
+}
+
+pub fn array_copy(x: i128, y: i128, e: i128) -> bool {
+    let arr: [i128; 2] = [x, y];
+    let other: [i128; 2] = arr;
+    return other[1] == e;
+}
+
+pub fn array_by_value(x: i128, y: i128, i: u32) -> bool {
+    let arr: [i128; 3] = [x, y, x];
+    return element_at(arr, i);
+}
+
+pub fn array_copied_on_entry(x: i128, y: i128, e: i128) -> bool {
+    let arr: [i128; 3] = [x, y, y];
+    let changed: bool = overwrite_first(arr, y);
+    if changed {
+        return arr[0] == e;
+    }
+    return false;
+}
+
+pub fn array_returned(x: i128, y: i128, e: i128) -> bool {
+    let arr: [i128; 2] = pair_of(x, y);
+    return arr[0] == e;
+}
+
+pub fn array_of_structs(x: i128, y: i128, e: i128) -> i32 {
+    let accs: [Account; 2] = [Account { id: 1, balance: x, open: true }, Account { id: 2, balance: y, open: false }];
+    if accs[1].balance == e {
+        return accs[1].id;
+    }
+    return 0;
+}
+
+// --- comparisons ---
+pub fn eq(a: i128, b: i128) -> bool { return a == b; }
+pub fn ne(a: i128, b: i128) -> bool { return a != b; }
+pub fn lt(a: i128, b: i128) -> bool { return a < b; }
+pub fn le(a: i128, b: i128) -> bool { return a <= b; }
+pub fn gt(a: i128, b: i128) -> bool { return a > b; }
+pub fn ge(a: i128, b: i128) -> bool { return a >= b; }
+
+// --- bitwise operators, observed through both words ---
+pub fn and_is(a: i128, b: i128, e: i128) -> bool { return (a & b) == e; }
+pub fn or_is(a: i128, b: i128, e: i128) -> bool { return (a | b) == e; }
+pub fn xor_is(a: i128, b: i128, e: i128) -> bool { return (a ^ b) == e; }
+pub fn not_is(a: i128, e: i128) -> bool { return ~a == e; }
+pub fn and_low(a: i128, b: i128) -> u64 { return wrapping((a & b) as u64); }
+pub fn or_low(a: i128, b: i128) -> u64 { return wrapping((a | b) as u64); }
+pub fn xor_low(a: i128, b: i128) -> u64 { return wrapping((a ^ b) as u64); }
+pub fn not_low(a: i128) -> u64 { return wrapping(~a as u64); }
+
+// --- conversions ---
+pub fn to_i64(x: i128) -> i64 { return x as i64; }
+pub fn to_u8(x: i128) -> u8 { return x as u8; }
+pub fn from_i32(x: i32, e: i128) -> bool { return x as i128 == e; }
+pub fn from_i64(x: i64, e: i128) -> bool { return x as i128 == e; }
+pub fn from_u64(x: u64, e: i128) -> bool { return x as i128 == e; }
+pub fn from_u128(x: u128, e: i128) -> bool { return x as i128 == e; }
+pub fn to_u128_wrapping(x: i128, e: u128) -> bool { return wrapping(x as u128) == e; }
+pub fn to_i32_wrapping(x: i128) -> i32 { return wrapping(x as i32); }

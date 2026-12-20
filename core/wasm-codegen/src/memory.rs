@@ -380,7 +380,7 @@ fn field_layout_size_align(
 /// accepted the program.
 ///
 /// The field's own type node says what the type actually is, so this recovers it
-/// and asks [`Compiler::val_type_from_type_id`], the same classification a
+/// and asks [`Compiler::wasm_values_from_type_id`], the same classification a
 /// signature gets. That is what keeps the two positions from disagreeing about a
 /// type this classifies. It is not a claim about every written type: a function
 /// type never arrives here, because the layout refuses it at its own arm, and a
@@ -413,7 +413,7 @@ fn classify_unlowerable_field(
     let Some(ty_id) = struct_field_type_id(arena, ctx, &struct_info.name, field_name, &site) else {
         return error;
     };
-    match Compiler::val_type_from_type_id(arena, ty_id, ctx, &site.module_path) {
+    match Compiler::wasm_values_from_type_id(arena, ty_id, ctx, &site.module_path) {
         Err(classified) => classified,
         Ok(_) => error,
     }
@@ -535,12 +535,13 @@ pub(crate) fn element_size(kind: &TypeInfoKind) -> u32 {
         TypeInfoKind::Number(NumberType::I16 | NumberType::U16) => 2,
         TypeInfoKind::Number(NumberType::I32 | NumberType::U32) | TypeInfoKind::Enum(_, _) => 4,
         TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => 8,
+        TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => 16,
         // The scalar widths above are exactly what the two layout wrappers,
         // [`type_byte_size`] and [`natural_alignment_for_type`], delegate here
         // for. Those wrappers are exhaustive over `TypeInfoKind`: they size a
         // struct, a `::`-qualified nominal type and an array themselves, and they
-        // refuse `string`, `()`, the 128-bit integers, and the generic, function
-        // and spec types outright.
+        // refuse `string`, `()`, and the generic, function and spec types
+        // outright.
         // So every kind that can reach this arm was admitted by a layout pass that
         // should have refused it.
         _ => unreachable!(
@@ -549,6 +550,17 @@ pub(crate) fn element_size(kind: &TypeInfoKind) -> u32 {
              layout can be one"
         ),
     }
+}
+
+/// Returns the natural alignment in bytes of a scalar element type.
+///
+/// Every scalar aligns to its own size except a 128-bit integer, which is two
+/// `i64` words accessed one at a time and so aligns to 8: the alignment of its
+/// widest access. That keeps every supported type's alignment within the 8
+/// bytes the cross-crate invariant on [`element_size`] states.
+#[must_use = "returns the element's alignment in bytes"]
+pub(crate) fn scalar_alignment(kind: &TypeInfoKind) -> u32 {
+    element_size(kind).min(8)
 }
 
 /// Computes the byte size for any type, including compound types.
@@ -632,22 +644,18 @@ fn type_byte_size_with_visited(
                 .checked_mul(*length)
                 .expect("Array byte count overflow: element size * length exceeds u32::MAX"))
         }
-        TypeInfoKind::Number(number @ (NumberType::I128 | NumberType::U128)) => {
-            Err(CodegenError::WideIntegerNotLowered {
-                ty: number.as_str(),
-                location: None,
-            })
-        }
         TypeInfoKind::Bool
         | TypeInfoKind::Number(
             NumberType::I8
             | NumberType::I16
             | NumberType::I32
             | NumberType::I64
+            | NumberType::I128
             | NumberType::U8
             | NumberType::U16
             | NumberType::U32
-            | NumberType::U64,
+            | NumberType::U64
+            | NumberType::U128,
         )
         | TypeInfoKind::Enum(_, _) => Ok(element_size(kind)),
         // The kinds with no representation in linear memory are refused here
@@ -725,13 +733,13 @@ pub(crate) fn max_struct_alignment(field_slots: &[StructFieldSlot]) -> u32 {
 
 /// Returns the natural alignment of a single field from its cached layout.
 ///
-/// A scalar field aligns to its element size; a nested struct aligns to the
+/// A scalar field aligns to its [`scalar_alignment`]; a nested struct aligns to the
 /// maximum alignment of its own fields; an array aligns to its element's
 /// alignment. This mirrors [`natural_alignment_for_type`] but reads the
 /// pre-computed slot rather than re-resolving the type by name.
 fn field_slot_alignment(slot: &StructFieldSlot) -> u32 {
     match &slot.layout {
-        CompoundFieldLayout::Scalar => element_size(&slot.type_kind),
+        CompoundFieldLayout::Scalar => scalar_alignment(&slot.type_kind),
         CompoundFieldLayout::NestedStruct { fields, .. } => max_struct_alignment(fields),
         CompoundFieldLayout::NestedArray { elem_align, .. } => *elem_align,
     }
@@ -780,24 +788,20 @@ fn natural_alignment_with_visited(
         TypeInfoKind::Array(elem_type, _) => {
             natural_alignment_with_visited(&elem_type.kind, ctx, module_path, visited)
         }
-        TypeInfoKind::Number(number @ (NumberType::I128 | NumberType::U128)) => {
-            Err(CodegenError::WideIntegerNotLowered {
-                ty: number.as_str(),
-                location: None,
-            })
-        }
         TypeInfoKind::Bool
         | TypeInfoKind::Number(
             NumberType::I8
             | NumberType::I16
             | NumberType::I32
             | NumberType::I64
+            | NumberType::I128
             | NumberType::U8
             | NumberType::U16
             | NumberType::U32
-            | NumberType::U64,
+            | NumberType::U64
+            | NumberType::U128,
         )
-        | TypeInfoKind::Enum(_, _) => Ok(element_size(kind)),
+        | TypeInfoKind::Enum(_, _) => Ok(scalar_alignment(kind)),
         TypeInfoKind::String => Err(CodegenError::UnsupportedConstruct {
             construct: "a `string` value in memory".to_string(),
             rule: "A048",
@@ -862,13 +866,20 @@ pub(crate) fn store_instruction(elem_type: &TypeInfoKind) -> Instruction<'static
             Instruction::I32Store(memarg)
         }
         TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => Instruction::I64Store(memarg),
+        // A 128-bit integer is two words and no single instruction stores it:
+        // every site that stores a scalar asks `Compiler::emit_scalar_store`,
+        // which stores one through `wide::emit_store` instead, and a copy of a
+        // 128-bit array element moves its bytes as a region.
+        TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => unreachable!(
+            "`{elem_type:?}` is stored as two words, never by one store instruction"
+        ),
         // A compound element is copied as a byte region rather than stored, so it
         // never reaches here. Every kind that describes no bytes — `string`, `()`,
         // and the generic, function and spec types — is refused by the two
         // exhaustive layout wrappers, [`type_byte_size`] and
-        // [`natural_alignment_for_type`], and so is a 128-bit integer, which has
-        // no lowering yet. They refuse it while the layout that owns this element
-        // is computed, which happens before any instruction is emitted.
+        // [`natural_alignment_for_type`]. They refuse it while the layout that
+        // owns this element is computed, which happens before any instruction is
+        // emitted.
         _ => unreachable!(
             "`{elem_type:?}` has no store width; the layout wrappers refuse every kind that \
              describes no bytes before emission, so no element that reaches a store can be one"
@@ -897,13 +908,20 @@ pub(crate) fn load_instruction(elem_type: &TypeInfoKind) -> Instruction<'static>
             Instruction::I32Load(memarg)
         }
         TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => Instruction::I64Load(memarg),
+        // A 128-bit integer is two words and no single instruction loads it:
+        // every site that loads a scalar asks `Compiler::emit_scalar_load`,
+        // which loads one through `wide::emit_load` instead, and a copy of a
+        // 128-bit array element moves its bytes as a region.
+        TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => unreachable!(
+            "`{elem_type:?}` is loaded as two words, never by one load instruction"
+        ),
         // A compound element is read through its own pointer rather than loaded,
         // so it never reaches here. Every kind that describes no bytes — `string`,
         // `()`, and the generic, function and spec types — is refused by the two
         // exhaustive layout wrappers, [`type_byte_size`] and
-        // [`natural_alignment_for_type`], and so is a 128-bit integer, which has
-        // no lowering yet. They refuse it while the layout that owns this element
-        // is computed, which happens before any instruction is emitted.
+        // [`natural_alignment_for_type`]. They refuse it while the layout that
+        // owns this element is computed, which happens before any instruction is
+        // emitted.
         _ => unreachable!(
             "`{elem_type:?}` has no load width; the layout wrappers refuse every kind that \
              describes no bytes before emission, so no element that reaches a load can be one"
@@ -916,12 +934,15 @@ pub(crate) fn load_instruction(elem_type: &TypeInfoKind) -> Instruction<'static>
 ///
 /// - Signed (i8, i16): shift-left then arithmetic-shift-right (sign-extend)
 /// - Unsigned (u8, u16): AND with bitmask (zero-extend)
-/// - i32/u32/i64/u64/bool: no-op, returns false
+/// - i32/u32/i64/u64/i128/u128 and every non-integer kind: no-op, returns false
 ///
 /// Returns `true` if narrowing instructions were emitted.
 pub(crate) fn emit_sub_i32_narrowing(func: &mut Function, kind: &TypeInfoKind) -> bool {
-    match kind {
-        TypeInfoKind::Number(NumberType::I8) => {
+    let TypeInfoKind::Number(number) = kind else {
+        return false;
+    };
+    match number {
+        NumberType::I8 => {
             // Sign-extend from 8 bits: (x << 24) >>s 24
             func.instruction(&Instruction::I32Const(24));
             func.instruction(&Instruction::I32Shl);
@@ -929,7 +950,7 @@ pub(crate) fn emit_sub_i32_narrowing(func: &mut Function, kind: &TypeInfoKind) -
             func.instruction(&Instruction::I32ShrS);
             true
         }
-        TypeInfoKind::Number(NumberType::I16) => {
+        NumberType::I16 => {
             // Sign-extend from 16 bits: (x << 16) >>s 16
             func.instruction(&Instruction::I32Const(16));
             func.instruction(&Instruction::I32Shl);
@@ -937,19 +958,24 @@ pub(crate) fn emit_sub_i32_narrowing(func: &mut Function, kind: &TypeInfoKind) -
             func.instruction(&Instruction::I32ShrS);
             true
         }
-        TypeInfoKind::Number(NumberType::U8) => {
+        NumberType::U8 => {
             // Zero-extend from 8 bits: x & 0xFF
             func.instruction(&Instruction::I32Const(0xFF));
             func.instruction(&Instruction::I32And);
             true
         }
-        TypeInfoKind::Number(NumberType::U16) => {
+        NumberType::U16 => {
             // Zero-extend from 16 bits: x & 0xFFFF
             func.instruction(&Instruction::I32Const(0xFFFF));
             func.instruction(&Instruction::I32And);
             true
         }
-        _ => false,
+        NumberType::I32
+        | NumberType::U32
+        | NumberType::I64
+        | NumberType::U64
+        | NumberType::I128
+        | NumberType::U128 => false,
     }
 }
 
@@ -988,14 +1014,22 @@ pub(crate) fn emit_entry_param_normalization(
             func.instruction(&Instruction::LocalSet(param_local));
             true
         }
-        TypeInfoKind::Number(
-            NumberType::I8 | NumberType::I16 | NumberType::U8 | NumberType::U16,
-        ) => {
-            func.instruction(&Instruction::LocalGet(param_local));
-            emit_sub_i32_narrowing(func, kind);
-            func.instruction(&Instruction::LocalSet(param_local));
-            true
-        }
+        TypeInfoKind::Number(number) => match number {
+            NumberType::I8 | NumberType::I16 | NumberType::U8 | NumberType::U16 => {
+                func.instruction(&Instruction::LocalGet(param_local));
+                emit_sub_i32_narrowing(func, kind);
+                func.instruction(&Instruction::LocalSet(param_local));
+                true
+            }
+            // A 128-bit parameter is two full-width `i64` words, so it has no
+            // bit-width truncation either, and its two words are not one local.
+            NumberType::I32
+            | NumberType::U32
+            | NumberType::I64
+            | NumberType::U64
+            | NumberType::I128
+            | NumberType::U128 => false,
+        },
         _ => false,
     }
 }
@@ -1022,18 +1056,27 @@ pub(crate) fn emit_entry_param_normalization(
 ///
 /// Returns `true` if a mask was emitted.
 pub(crate) fn emit_shift_count_mask(func: &mut Function, kind: &TypeInfoKind) -> bool {
-    match kind {
-        TypeInfoKind::Number(NumberType::I8 | NumberType::U8) => {
+    let TypeInfoKind::Number(number) = kind else {
+        return false;
+    };
+    match number {
+        NumberType::I8 | NumberType::U8 => {
             func.instruction(&Instruction::I32Const(7));
             func.instruction(&Instruction::I32And);
             true
         }
-        TypeInfoKind::Number(NumberType::I16 | NumberType::U16) => {
+        NumberType::I16 | NumberType::U16 => {
             func.instruction(&Instruction::I32Const(15));
             func.instruction(&Instruction::I32And);
             true
         }
-        _ => false,
+        // A 128-bit shift is refused before its count is lowered.
+        NumberType::I32
+        | NumberType::U32
+        | NumberType::I64
+        | NumberType::U64
+        | NumberType::I128
+        | NumberType::U128 => false,
     }
 }
 
@@ -1044,13 +1087,16 @@ pub(crate) fn emit_shift_count_mask(func: &mut Function, kind: &TypeInfoKind) ->
 /// - 2-byte types: 1 (2^1 = 2)
 /// - 4-byte types: 2 (2^2 = 4)
 /// - 8-byte types: 3 (2^3 = 8)
+///
+/// A 128-bit integer aligns to 8 like its two `i64` words, which are the only
+/// accesses that read or write one.
 fn natural_alignment(elem_type: &TypeInfoKind) -> u32 {
-    match element_size(elem_type) {
+    match scalar_alignment(elem_type) {
         1 => 0,
         2 => 1,
         4 => 2,
         8 => 3,
-        _ => unreachable!("element_size returns only 1, 2, 4, or 8"),
+        _ => unreachable!("scalar_alignment returns only 1, 2, 4, or 8"),
     }
 }
 
@@ -1680,8 +1726,14 @@ pub(crate) fn emit_array_param_copy(
         elem_type,
         TypeInfoKind::Struct(_, _) | TypeInfoKind::Custom(_) | TypeInfoKind::Array(_, _)
     );
+    // No single load and store moves a 128-bit element, so its bytes move as a
+    // region too.
+    let is_wide_element = matches!(
+        elem_type,
+        TypeInfoKind::Number(NumberType::I128 | NumberType::U128)
+    );
 
-    if slot.length > UNROLL_THRESHOLD || is_compound_element {
+    if slot.length > UNROLL_THRESHOLD || is_compound_element || is_wide_element {
         emit_memcpy_via_locals(
             func,
             MemAddr {
@@ -2699,9 +2751,10 @@ mod tests {
     /// Soundness guard for `inference-analysis`'s A036
     /// (`rules::stack_depth::MAX_SLOT_PADDING = 7`): every supported type must
     /// align within 8 bytes, so codegen never inserts more than 7 padding bytes
-    /// per slot. If a wider-aligned type (i128/f128/v128/SIMD) is ever added,
-    /// this test fails — and `MAX_SLOT_PADDING` must be revisited before A036
-    /// silently under-approximates a real frame.
+    /// per slot. A 128-bit integer is 16 bytes wide and still aligns to 8, as
+    /// its two `i64` words do. If a wider-aligned type (f128/v128/SIMD) is ever
+    /// added, this test fails — and `MAX_SLOT_PADDING` must be revisited before
+    /// A036 silently under-approximates a real frame.
     ///
     /// The `NumberType` coverage is a non-wildcard `match`: adding a variant
     /// breaks compilation here, forcing the new type through this check.
@@ -2762,12 +2815,21 @@ mod tests {
                         element_size(&kind) <= MAX_ALIGN,
                         "{kind:?} has element size exceeding {MAX_ALIGN} bytes",
                     );
+                    assert_eq!(scalar_alignment(&kind), element_size(&kind), "{kind:?}");
                     assert_within(&kind);
                 }
-                // No layout yet: the alignment walk refuses a 128-bit integer.
+                // Two words: sixteen bytes at the alignment of one.
                 NumberType::I128 | NumberType::U128 => {
                     let kind = TypeInfoKind::Number(*nt);
-                    assert!(natural_alignment_for_type(&kind, &ctx, &[]).is_err());
+                    assert_eq!(element_size(&kind), 16, "{kind:?}");
+                    assert_eq!(scalar_alignment(&kind), MAX_ALIGN, "{kind:?}");
+                    assert_eq!(type_byte_size(&kind, &ctx, &[]).unwrap(), 16, "{kind:?}");
+                    assert_eq!(
+                        natural_alignment_for_type(&kind, &ctx, &[]).unwrap(),
+                        MAX_ALIGN,
+                        "{kind:?}"
+                    );
+                    assert_within(&kind);
                 }
             }
         }

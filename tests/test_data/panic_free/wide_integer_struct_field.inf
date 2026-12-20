@@ -1,4 +1,4 @@
-// A struct with an `i128` field: the layout is refused at the field, which
-// has no value type to store into the record with.
+// A struct with an `i128` field: the field is sixteen bytes at alignment
+// eight, stored and loaded as two words.
 struct S { a: i128; b: i32; }
 pub fn f() -> i32 { let s: S = S { a: 1, b: 2 }; return s.b; }

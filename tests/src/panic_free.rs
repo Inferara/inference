@@ -49,10 +49,10 @@
 //!   have.
 //! - `tests/test_data/panic_free/` — one minimal program per construct whose
 //!   verdict this sweep is written to pin, 50 of them; eight are stopped by
-//!   the type checker and twelve by code generation, which refuses a 128-bit
-//!   integer until its lowering exists (#559). Each is a single offence, so
-//!   that the stage it stops at is attributable to the construct it is named
-//!   for.
+//!   the type checker and four by code generation, which refuses 128-bit
+//!   arithmetic, shifts and results until their lowering exists (#559). Each
+//!   is a single offence, so that the stage it stops at is attributable to the
+//!   construct it is named for.
 //!
 //! ## The single-offence constraint
 //!
@@ -101,9 +101,10 @@ mod gate {
     /// analysis rule, and analysis runs first, so no such fixture can reach a
     /// code generation refusal — the backstop behind each rule is pinned by the
     /// negative codegen tests, which skip analysis in order to get to it. The
-    /// 128-bit integers are the exception: they are valid programs that pass
-    /// analysis, and code generation is the stage that refuses them until their
-    /// two-word lowering exists (#559).
+    /// 128-bit integers are the exception: their arithmetic, shifts and results
+    /// are valid programs that pass analysis, and code generation is the stage
+    /// that refuses them, because the two-word lowering does not cover those
+    /// yet (#559).
     #[derive(Debug, Clone, Copy)]
     enum Declared {
         /// The construct has a lowering: the pipeline runs to a module.
@@ -112,10 +113,11 @@ mod gate {
         TypeCheck,
         /// Analysis refuses it, reporting exactly these rule ids and no others.
         Analysis(&'static [&'static str]),
-        /// Code generation refuses a 128-bit integer, naming this type and
-        /// #559, the issue that tracks its lowering, at this `line:column`.
+        /// Code generation refuses a 128-bit construct at this `line:column`
+        /// with a message opening with `refusal` and citing #559, the issue
+        /// that tracks its lowering.
         WideIntegerRefused {
-            ty: &'static str,
+            refusal: &'static str,
             at: &'static str,
         },
     }
@@ -135,10 +137,10 @@ mod gate {
     /// Every `.inf` under `tests/test_data/panic_free/`.
     ///
     /// Most of these name a construct the compiler once had no lowering for and
-    /// has since gained either a lowering or a rule that refuses it. Twelve run
-    /// to a module, eighteen are refused by analysis, twelve are refused by code
-    /// generation for a 128-bit integer in a different position each, and eight
-    /// are stopped by the type checker: one before its rule is reached, the two
+    /// has since gained either a lowering or a rule that refuses it. Twenty run
+    /// to a module, eighteen are refused by analysis, four are refused by code
+    /// generation for a 128-bit construct with no lowering yet, and eight are
+    /// stopped by the type checker: one before its rule is reached, the two
     /// repeated array literal shapes the type checker owns, a module constant whose
     /// initializer is not a constant expression, and the four `as`
     /// conversions the type checker refuses. Each analysis row names the
@@ -391,84 +393,57 @@ mod gate {
         },
         Shape {
             stem: "wide_integer_parameter",
-            declared: WideIntegerRefused {
-                ty: "u128",
-                at: "3:13",
-            },
-            why: "a `u128` parameter has no WebAssembly value type to be passed in, and the \
-                  refusal names the type where the signature writes it",
+            declared: Module,
+            why: "a `u128` parameter is passed as two `i64` parameters, low word first",
         },
         Shape {
             stem: "wide_integer_return",
             declared: WideIntegerRefused {
-                ty: "i128",
+                refusal: "a function returning `i128` cannot be lowered to WebAssembly yet",
                 at: "3:15",
             },
-            why: "an `i128` result has no WebAssembly value type to be returned in, and the \
-                  refusal names the type where the signature writes it",
+            why: "an `i128` result is two words and WebAssembly 1.0 returns at most one value, \
+                  and the refusal names the type where the signature writes it",
         },
         Shape {
             stem: "wide_integer_local",
-            declared: WideIntegerRefused {
-                ty: "i128",
-                at: "2:21",
-            },
-            why: "an `i128` binding has no local of a 128-bit value type to live in, and the \
-                  refusal names the declaration",
+            declared: Module,
+            why: "an `i128` binding lives in two `i64` locals, low word first",
         },
         Shape {
             stem: "wide_integer_literal",
-            declared: WideIntegerRefused {
-                ty: "u128",
-                at: "3:35",
-            },
-            why: "a literal typed `u128` by its position has no single immediate to be \
-                  pushed as, and the refusal names the literal",
+            declared: Module,
+            why: "a literal typed `u128` by its position is pushed as its two words",
         },
         Shape {
             stem: "wide_integer_module_constant",
-            declared: WideIntegerRefused {
-                ty: "u128",
-                at: "4:29",
-            },
-            why: "a `u128` module constant is computed exactly, and it is the read in the \
-                  body that has no value type to produce",
+            declared: Module,
+            why: "a `u128` module constant is computed exactly, and its read in the body \
+                  pushes its two words",
         },
         Shape {
             stem: "wide_integer_struct_field",
-            declared: WideIntegerRefused {
-                ty: "i128",
-                at: "4:21",
-            },
-            why: "a record holding an `i128` field is refused at its layout, placed at the \
-                  declaration whose frame slot asked for it",
+            declared: Module,
+            why: "an `i128` field is sixteen bytes at alignment eight, stored and loaded as \
+                  two words",
         },
         Shape {
             stem: "wide_integer_array_element",
-            declared: WideIntegerRefused {
-                ty: "u128",
-                at: "2:21",
-            },
-            why: "an array of `u128` is refused at its element layout, placed at the \
-                  declaration whose frame slot asked for it",
+            declared: Module,
+            why: "an array of `u128` lays its elements out sixteen bytes apart, each stored \
+                  as two words",
         },
         Shape {
             stem: "wide_integer_cast_to",
-            declared: WideIntegerRefused {
-                ty: "u128",
-                at: "3:43",
-            },
-            why: "a conversion to `u128` produces a value with no WebAssembly value type, \
-                  and the refusal names the conversion",
+            declared: Module,
+            why: "a conversion to `u128` extends its operand to two words by the operand's \
+                  signedness, and the comparison reads both words",
         },
         Shape {
             stem: "wide_integer_cast_from",
-            declared: WideIntegerRefused {
-                ty: "i128",
-                at: "4:28",
-            },
-            why: "a conversion from `i128` to `i64` has a result with a value type, and the \
-                  operand it would read has none",
+            declared: Module,
+            why: "a conversion from `i128` to `i64` checks the value fits and keeps the low \
+                  word",
         },
         Shape {
             stem: "wide_integer_uzumaki",
@@ -480,27 +455,27 @@ mod gate {
         Shape {
             stem: "wide_integer_operand",
             declared: WideIntegerRefused {
-                ty: "u128",
+                refusal: "the operator `*` on `u128` cannot be lowered to WebAssembly yet",
                 at: "3:35",
             },
-            why: "a `u128` product is the outermost value with no WebAssembly value type, so \
-                  it is refused ahead of its two converted operands",
+            why: "128-bit arithmetic has no lowering yet, so a `u128` product is refused at \
+                  the operator, ahead of its two converted operands",
         },
         Shape {
             stem: "wide_integer_negation",
             declared: WideIntegerRefused {
-                ty: "i128",
+                refusal: "the operator `-` on `i128` cannot be lowered to WebAssembly yet",
                 at: "2:35",
             },
-            why: "the negation of an `i128` produces a value with no WebAssembly value type",
+            why: "128-bit arithmetic has no lowering yet, negation included",
         },
         Shape {
             stem: "wide_integer_shift",
             declared: WideIntegerRefused {
-                ty: "u128",
-                at: "2:35",
+                refusal: "the operator `<<` on `u128` cannot be lowered to WebAssembly yet",
+                at: "2:36",
             },
-            why: "a `u128` shifted left produces a value with no WebAssembly value type",
+            why: "128-bit shifts have no lowering yet",
         },
     ];
 
@@ -890,8 +865,8 @@ mod gate {
             );
             match (shape.declared, &outcome) {
                 (Module, Outcome::Module) | (TypeCheck, Outcome::TypeCheckFailed) => {}
-                (WideIntegerRefused { ty, at }, Outcome::CodegenFailed(message)) => {
-                    let expected = format!("{at}: `{ty}` cannot be lowered to WebAssembly yet");
+                (WideIntegerRefused { refusal, at }, Outcome::CodegenFailed(message)) => {
+                    let expected = format!("{at}: {refusal}");
                     if !message.starts_with(&expected) || !message.contains("#559") {
                         failures.push(format!(
                             "{stem}: expected a refusal starting {expected:?} and citing \

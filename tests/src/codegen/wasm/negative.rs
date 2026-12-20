@@ -410,6 +410,21 @@ mod type_checker_backstops {
         );
     }
 
+    /// A 128-bit operand takes the two-word path, which refuses `**` the same
+    /// way rather than as an operator still waiting for its two-word lowering.
+    #[test]
+    fn the_power_operator_is_refused_on_a_128_bit_operand() {
+        for ty in ["u128", "i128"] {
+            cov_mark::check!(wasm_codegen_pow_operator_rejected);
+            assert_codegen_rejects_ignoring_diagnostics(
+                &format!(
+                    "pub fn main() -> i32 {{ let a: {ty} = 2; let b: {ty} = a ** a; return 0; }}"
+                ),
+                "the `**` operator",
+            );
+        }
+    }
+
     /// A field access resolves a byte offset inside a struct layout, so an
     /// accessed expression of any other type has no layout to resolve one in.
     #[test]
@@ -1246,17 +1261,24 @@ mod cast_in_spec_body {
     }
 }
 
-/// A 128-bit integer in a signature, written directly or inside a compound
-/// type, is refused by code generation with the #559 diagnostic rather than
-/// lowered as something narrower. The type checker and analysis accept every
-/// row, so these run analysis, as a real build does: a rule that started owning
-/// one of them would report it in its own words and turn the row red.
+/// A 128-bit integer in an `external fn` signature, or as a function's result,
+/// is refused by code generation — citing #565 and #559 respectively — rather
+/// than lowered as something narrower; as a parameter of an exported function,
+/// directly or inside a compound type, it compiles. The type checker and analysis accept
+/// every row, so these run analysis, as a real build does: a rule that started
+/// owning one of them would report it in its own words and turn the row red.
 mod wide_integers_in_signatures {
     use super::assert_codegen_rejects_with_analysis;
+    use crate::utils::try_codegen;
 
-    /// The head of the refusal for `ty` at `at`.
-    fn refusal(at: &str, ty: &str) -> String {
-        format!("{at}: `{ty}` cannot be lowered to WebAssembly yet")
+    /// The head of the `external fn` refusal for `ty` at `at`.
+    fn extern_refusal(at: &str, ty: &str) -> String {
+        format!("{at}: `{ty}` cannot appear in an `external fn` signature yet")
+    }
+
+    /// The head of the result refusal for `ty` at `at`.
+    fn result_refusal(at: &str, ty: &str) -> String {
+        format!("{at}: a function returning `{ty}` cannot be lowered to WebAssembly yet")
     }
 
     /// An `external fn` bound to a library names its 128-bit parameter or
@@ -1270,21 +1292,21 @@ mod wide_integers_in_signatures {
                     "external fn h(a: {ty}) -> i32; use {{ h }} from lib; \
                      pub fn main() -> i32 {{ return 1; }}"
                 ),
-                &refusal("1:18", ty),
+                &extern_refusal("1:18", ty),
             );
             assert_codegen_rejects_with_analysis(
                 &format!(
                     "external fn h(a: i32) -> {ty}; use {{ h }} from lib; \
                      pub fn main() -> i32 {{ return 1; }}"
                 ),
-                &refusal("1:26", ty),
+                &extern_refusal("1:26", ty),
             );
         }
     }
 
     /// An array of 128-bit integers would cross the boundary as an `i32`
-    /// address, the way every array does, but its element has no value type
-    /// to read through that address with, so the import is refused for the
+    /// address, the way every array does, but how a foreign body reads its
+    /// sixteen-byte elements is not settled, so the import is refused for the
     /// element, at the element's own position.
     #[test]
     fn an_extern_taking_an_array_of_128_bit_integers_is_refused() {
@@ -1294,33 +1316,41 @@ mod wide_integers_in_signatures {
                     "external fn h(a: [{ty}; 2]) -> i32; use {{ h }} from lib; \
                      pub fn main() -> i32 {{ return 1; }}"
                 ),
-                &refusal("1:19", ty),
+                &extern_refusal("1:19", ty),
             );
         }
     }
 
-    /// An exported function with a 128-bit parameter, result or array
-    /// parameter, and with a struct parameter holding a 128-bit field, whose
-    /// layout refusal is reported at the parameter.
+    /// A function returning a 128-bit integer is refused at its return type:
+    /// the result is two words, which WebAssembly 1.0 cannot return.
     #[test]
-    fn an_exported_function_with_a_128_bit_signature_is_refused() {
+    fn a_function_returning_a_128_bit_integer_is_refused() {
         for ty in ["u128", "i128"] {
             assert_codegen_rejects_with_analysis(
-                &format!("pub fn g(a: {ty}) -> i32 {{ return 1; }}"),
-                &refusal("1:13", ty),
-            );
-            assert_codegen_rejects_with_analysis(
                 &format!("pub fn g() -> {ty} {{ return 1; }}"),
-                &refusal("1:15", ty),
+                &result_refusal("1:15", ty),
             );
             assert_codegen_rejects_with_analysis(
-                &format!("pub fn g(a: [{ty}; 2]) -> i32 {{ return 1; }}"),
-                &refusal("1:14", ty),
+                &format!("fn g() -> {ty} {{ return 1; }} pub fn main() -> i32 {{ return 1; }}"),
+                &result_refusal("1:11", ty),
             );
-            assert_codegen_rejects_with_analysis(
-                &format!("struct S {{ v: {ty}; }} pub fn g(s: S) -> i32 {{ return 1; }}"),
-                &refusal("1:32", ty),
-            );
+        }
+    }
+
+    /// An exported function with a 128-bit parameter, an array parameter of
+    /// them, or a struct parameter holding a 128-bit field compiles.
+    #[test]
+    fn an_exported_function_with_a_128_bit_parameter_compiles() {
+        for ty in ["u128", "i128"] {
+            for source in [
+                format!("pub fn g(a: {ty}) -> i32 {{ return 1; }}"),
+                format!("pub fn g(a: [{ty}; 2]) -> i32 {{ return 1; }}"),
+                format!("struct S {{ v: {ty}; }} pub fn g(s: S) -> i32 {{ return 1; }}"),
+            ] {
+                if let Err(message) = try_codegen(&source) {
+                    panic!("`{source}` must compile: {message}");
+                }
+            }
         }
     }
 }

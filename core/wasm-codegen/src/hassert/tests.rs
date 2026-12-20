@@ -8709,6 +8709,29 @@ fn p004_refuses_a_wide_binding_once_at_its_declaration() {
     }
 }
 
+/// An anonymous `@` passed for a 128-bit parameter is refused at the `@`, once,
+/// in a universal and an existential body and as a bare call statement: the
+/// choice it stands for is two words, so a term for it would apply the callee
+/// to one argument fewer than it takes.
+#[test]
+fn p004_refuses_a_wide_anonymous_draw_in_argument_position() {
+    for ty in ["u128", "i128"] {
+        let callee = format!("fn g(a: {ty}, b: i32) -> i32 {{ return b; }}");
+        let cases = [
+            ("spec S { fn f(x: i32) forall { assert(g(@, x) == x); } }", "2:41", "forall"),
+            ("spec S { fn f(x: i32) exists { assert(g(@, x) == x); } }", "2:41", "exists"),
+            ("spec S { fn f(x: i32) forall { g(@, x); } }", "2:34", "a statement"),
+        ];
+        for (spec, at, shape) in cases {
+            assert_eq!(
+                diagnostics_of(&format!("{callee}\n{spec}")),
+                [format!("{at}: {}", wide_term_refusal(ty))],
+                "{ty} in {shape}"
+            );
+        }
+    }
+}
+
 /// The reads that only look into a refused binding — an element, a field, a
 /// conversion out of it — stay silent, so the declaration's refusal is the
 /// only one; a drawn aggregate holding a 128-bit integer gets that refusal,

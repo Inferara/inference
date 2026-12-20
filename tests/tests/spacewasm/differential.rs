@@ -19,7 +19,7 @@ use std::path::Path;
 
 use inference_tests::corpus::{
     SpaceWasmBuild, codegen_for_target_no_analysis, relative_to_test_data,
-    single_file_corpus_sources, spacewasm_build,
+    single_file_corpus_sources, spacewasm_build, top_level_functions_holding_a_128_bit_integer,
 };
 use inference_wasm_codegen::Target;
 
@@ -206,7 +206,9 @@ fn spacewasm_answer(session: &mut SpaceWasmSession, wasm: &[u8], export: &str) -
 /// Per fixture, the export descriptor's names and the names the flight decoder
 /// reads out of the artifact are required to be the same set: two descriptions
 /// of one module — what the compiler says it exported, and what the artifact
-/// exports — have to agree.
+/// exports — have to agree. The one exemption is a function whose signature
+/// holds a 128-bit integer, which the descriptor declines while the module
+/// still exports it (#559).
 ///
 /// The three dispositions that keep a fixture out of the comparison — refused
 /// by the target's envelope, emitting a verification operator, emitting an
@@ -293,7 +295,12 @@ fn the_two_engines_agree_on_every_zero_parameter_export() {
             .filter(|f| f.params.is_empty())
             .map(|f| f.name.as_str())
             .collect();
-        let mut exported: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+        let wide = top_level_functions_holding_a_128_bit_integer(source);
+        let mut exported: Vec<&str> = functions
+            .iter()
+            .map(|f| f.name.as_str())
+            .filter(|name| !wide.iter().any(|w| w == name))
+            .collect();
         exported.sort_unstable();
         assert_eq!(
             described, exported,

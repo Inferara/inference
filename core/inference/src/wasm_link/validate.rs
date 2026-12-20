@@ -149,7 +149,7 @@ impl std::fmt::Display for LowerSignatureError {
 impl std::error::Error for LowerSignatureError {}
 
 /// Lowers an Inference type to its WASM value type, mirroring
-/// `wasm-codegen`'s `val_type_from_type_id`. The unit type `()` lowers to
+/// `wasm-codegen`'s `wasm_values_from_type_id`. The unit type `()` lowers to
 /// `None` (no value); a struct or enum lowers to an `i32`, whether it is named
 /// bare or by a `::`-qualified path. `module_path` is the declaring file's, the
 /// scope a qualified path is resolved from, as it is for codegen. The mirror is

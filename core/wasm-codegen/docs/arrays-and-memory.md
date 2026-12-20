@@ -660,12 +660,15 @@ The helpers in `memory.rs` select WASM instructions based on element type and si
 | `u32` | 4 | `i32.load` | `i32.store` |
 | `i64` | 8 | `i64.load` | `i64.store` |
 | `u64` | 8 | `i64.load` | `i64.store` |
+| `i128` | 16 | two `i64.load`, offsets 0 and 8 | two `i64.store`, offsets 0 and 8 |
+| `u128` | 16 | two `i64.load`, offsets 0 and 8 | two `i64.store`, offsets 0 and 8 |
 
 **Alignment** is set based on element size (log2):
 - 1 byte → align=0 (2^0 = 1)
 - 2 bytes → align=1 (2^1 = 2)
 - 4 bytes → align=2 (2^2 = 4)
 - 8 bytes → align=3 (2^3 = 8)
+- 16 bytes → align=3 as well: a 128-bit integer is two `i64` words, low word at offset 0 and high word at offset 8, each stored and loaded at the alignment of an `i64`
 
 WASM does not enforce alignment; these hints assist runtimes with optimization.
 

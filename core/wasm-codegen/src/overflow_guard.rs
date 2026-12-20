@@ -70,8 +70,7 @@ pub(crate) struct NarrowFit(NumberType);
 /// A conversion that can lose a value, checked against its target's bounds.
 ///
 /// Constructed only from a pair the type checker classified as narrowing, so
-/// at least one of the target's bounds is one the source type can cross, and
-/// only through [`CastFit::new`], so its source has a machine width.
+/// at least one of the target's bounds is one the source type can cross.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct CastFit {
     from: NumberType,
@@ -79,12 +78,10 @@ pub(crate) struct CastFit {
 }
 
 impl CastFit {
-    /// The row for a narrowing conversion from `from` to `to`, or `None` when
-    /// `from` is a 128-bit integer: it lives in no single machine width a
-    /// bound could be compared at, and code generation refuses such an
-    /// operand before any guard is emitted for it.
-    fn new(from: NumberType, to: NumberType) -> Option<Self> {
-        machine_width(from).map(|_| Self { from, to })
+    /// Whether the source is a 128-bit integer, whose two words are compared
+    /// one at a time rather than as one value.
+    fn reads_wide_source(self) -> bool {
+        self.from.bits() == 128
     }
 
     /// The target's minimum, when the source type holds a value below it.
@@ -100,25 +97,71 @@ impl CastFit {
     }
 
     /// The width the source is compared at: the machine width its values
-    /// live in, which for the narrow types is the canonical promoted i32.
+    /// live in, which for the narrow types is the canonical promoted i32 and
+    /// for a 128-bit integer that of its two `i64` words.
     fn width(self) -> GuardWidth {
-        machine_width(self.from).expect("a conversion row is built only by `CastFit::new`")
+        machine_width(self.from)
+    }
+
+    /// How a conversion from a 128-bit source tests its operand's two words.
+    ///
+    /// # Panics
+    ///
+    /// When the source is not a 128-bit integer.
+    fn wide_test(self) -> WideFitTest {
+        assert!(self.reads_wide_source(), "{self:?} reads one word, not two");
+        let low = |bound: &ConstInt| bound.to_i128().and_then(|bound| i64::try_from(bound).ok());
+        let range = self.to.range();
+        if self.to.bits() == 128 {
+            WideFitTest::TopBitSet
+        } else if !self.from.is_signed() || !self.to.is_signed() {
+            WideFitTest::HighWordSet {
+                low_max: low(range.end()),
+            }
+        } else if self.to.bits() < 64 {
+            WideFitTest::NotSignExtended {
+                low_bounds: Some((
+                    low(range.start()).expect("a narrower signed minimum is an i64 value"),
+                    low(range.end()).expect("a narrower signed maximum is an i64 value"),
+                )),
+            }
+        } else {
+            WideFitTest::NotSignExtended { low_bounds: None }
+        }
     }
 }
 
-/// The machine width `number`'s values live in — the canonical promoted i32
-/// for the narrow types — or `None` for a 128-bit integer, which lives in two
-/// `i64` words and has no guard rows.
-fn machine_width(number: NumberType) -> Option<GuardWidth> {
+/// The test a conversion from a 128-bit source makes of its two words, the
+/// low one `lo` and the high one `hi`; it traps when the test holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WideFitTest {
+    /// To the other 128-bit type: the value is out of range exactly when its
+    /// top bit is set, which is `hi <s 0` — a negative `i128` for `u128`, a
+    /// `u128` above `i128::MAX` for `i128`.
+    TopBitSet,
+    /// To a type of 64 bits or fewer, from `u128` or to an unsigned target:
+    /// `hi != 0`, or `lo >u low_max`. There is no `low_max` for `u64`, whose
+    /// maximum is every low word.
+    HighWordSet { low_max: Option<i64> },
+    /// From `i128` to a signed target: the value fits in an `i64` only if
+    /// `hi == lo >>s 63`, and then only if `lo`, read signed, is within
+    /// `low_bounds`. There are no `low_bounds` for `i64`, which every such
+    /// value is within.
+    NotSignExtended { low_bounds: Option<(i64, i64)> },
+}
+
+/// The machine width `number`'s values live in: the canonical promoted i32
+/// for the narrow types, and for a 128-bit integer the width of each of the
+/// two `i64` words it lives in.
+fn machine_width(number: NumberType) -> GuardWidth {
     match number {
-        NumberType::I64 | NumberType::U64 => Some(GuardWidth::I64),
+        NumberType::I64 | NumberType::U64 | NumberType::I128 | NumberType::U128 => GuardWidth::I64,
         NumberType::I8
         | NumberType::I16
         | NumberType::I32
         | NumberType::U8
         | NumberType::U16
-        | NumberType::U32 => Some(GuardWidth::I32),
-        NumberType::I128 | NumberType::U128 => None,
+        | NumberType::U32 => GuardWidth::I32,
     }
 }
 
@@ -177,9 +220,10 @@ pub(crate) enum ModeSource {
 /// guards: an operator whose effective mode is wrapping, and an operator the
 /// type does not have — unsigned negation, which the type checker rejects, so
 /// no unsigned row exists. That question is `NumberType::has_operator`, the one
-/// the classifier asks as well. The third lowers not at all: an operator
-/// reading a 128-bit integer has no row, because code generation refuses the
-/// operand before it could emit the operator or its guard.
+/// the classifier asks as well. The third lowers not at all: an arithmetic
+/// operator on a 128-bit integer has no row, because code generation refuses
+/// the operator before it could emit it or its guard. A conversion from or to
+/// a 128-bit integer does have one.
 #[must_use = "the classification is the answer; this emits nothing on its own"]
 pub(crate) fn guard_kind(governed: GovernedOperator, mode: ArithMode) -> Option<GuardKind> {
     if mode != ArithMode::Checked {
@@ -200,7 +244,10 @@ pub(crate) fn guard_kind(governed: GovernedOperator, mode: ArithMode) -> Option<
         // A conversion reads one type and must fit another, so it is the one
         // row keyed by both. The classifier yields it only for a conversion
         // that can lose a value.
-        GuardedOp::Cast => CastFit::new(source, target).map(GuardKind::CastFit),
+        GuardedOp::Cast => Some(GuardKind::CastFit(CastFit {
+            from: source,
+            to: target,
+        })),
         GuardedOp::Add => row(GuardKind::SignedAdd, Some(GuardKind::UnsignedAdd)),
         GuardedOp::Sub => row(GuardKind::SignedSub, Some(GuardKind::UnsignedSub)),
         GuardedOp::Mul => row(GuardKind::SignedMul, Some(GuardKind::UnsignedMul)),
@@ -230,8 +277,9 @@ fn arithmetic_row(
         NumberType::U32 => (GuardWidth::I32, unsigned),
         NumberType::I64 => (GuardWidth::I64, Some(signed)),
         NumberType::U64 => (GuardWidth::I64, unsigned),
-        // No row exists at 128 bits: code generation refuses a 128-bit operand
-        // before it would emit the operator, so no guard is asked of one.
+        // No row exists at 128 bits: code generation refuses arithmetic on a
+        // 128-bit operand before it would emit the operator, so no guard is
+        // asked of one.
         NumberType::I128 | NumberType::U128 => return None,
     };
     row.map(|row| row(width))
@@ -733,6 +781,10 @@ fn emit_narrow_fit(func: &mut Function, depth: &mut u32, fit: NarrowFit, scratch
 /// target holds never exceeds it. A narrowing conversion crosses at least one,
 /// and when it crosses both the two tests are combined into one condition.
 fn emit_cast_fit(func: &mut Function, depth: &mut u32, fit: CastFit, scratch: GuardScratch) {
+    if fit.reads_wide_source() {
+        emit_wide_cast_fit(func, depth, fit, scratch);
+        return;
+    }
     let width = fit.width();
     let signed = fit.from.is_signed();
     let below = fit.crossed_min().map(|min| {
@@ -774,6 +826,55 @@ fn emit_cast_fit(func: &mut Function, depth: &mut u32, fit: CastFit, scratch: Gu
     }
     emit_trap_if(func, depth);
     func.instruction(&Instruction::LocalGet(scratch.a));
+}
+
+/// `[lo, hi] -> [lo, hi]`, trapping when the 128-bit operand is outside the
+/// conversion's target.
+///
+/// The words are saved — the low one in `a`, the high one in `b` — and read
+/// back by the conversion's [`WideFitTest`]. Each comparison is a canonical
+/// 0/1, so `i32.or` is their disjunction.
+fn emit_wide_cast_fit(func: &mut Function, depth: &mut u32, fit: CastFit, scratch: GuardScratch) {
+    func.instruction(&Instruction::LocalSet(scratch.b));
+    func.instruction(&Instruction::LocalSet(scratch.a));
+    match fit.wide_test() {
+        WideFitTest::TopBitSet => {
+            func.instruction(&Instruction::LocalGet(scratch.b));
+            func.instruction(&Instruction::I64Const(0));
+            func.instruction(&Instruction::I64LtS);
+        }
+        WideFitTest::HighWordSet { low_max } => {
+            func.instruction(&Instruction::LocalGet(scratch.b));
+            func.instruction(&Instruction::I64Const(0));
+            func.instruction(&Instruction::I64Ne);
+            if let Some(max) = low_max {
+                func.instruction(&Instruction::LocalGet(scratch.a));
+                func.instruction(&Instruction::I64Const(max));
+                func.instruction(&Instruction::I64GtU);
+                func.instruction(&Instruction::I32Or);
+            }
+        }
+        WideFitTest::NotSignExtended { low_bounds } => {
+            func.instruction(&Instruction::LocalGet(scratch.b));
+            func.instruction(&Instruction::LocalGet(scratch.a));
+            func.instruction(&Instruction::I64Const(63));
+            func.instruction(&Instruction::I64ShrS);
+            func.instruction(&Instruction::I64Ne);
+            if let Some((min, max)) = low_bounds {
+                func.instruction(&Instruction::LocalGet(scratch.a));
+                func.instruction(&Instruction::I64Const(min));
+                func.instruction(&Instruction::I64LtS);
+                func.instruction(&Instruction::I32Or);
+                func.instruction(&Instruction::LocalGet(scratch.a));
+                func.instruction(&Instruction::I64Const(max));
+                func.instruction(&Instruction::I64GtS);
+                func.instruction(&Instruction::I32Or);
+            }
+        }
+    }
+    emit_trap_if(func, depth);
+    func.instruction(&Instruction::LocalGet(scratch.a));
+    func.instruction(&Instruction::LocalGet(scratch.b));
 }
 
 /// The constant `bound` at `width`.
@@ -830,6 +931,7 @@ mod tests {
     use super::*;
     use inference_ast::nodes::{OperatorKind, UnaryOperatorKind};
     use inference_type_checker::type_info::CastKind;
+    use rustc_hash::FxHashSet;
 
     /// The four arithmetic operators, which read and produce one type.
     const ARITHMETIC: [GuardedOp; 4] = [
@@ -960,8 +1062,8 @@ mod tests {
     /// would be a rule speaking about a guard the bytes do not carry.
     ///
     /// The 128-bit types have every operator their narrower kin have and no row
-    /// for any of them: code generation refuses a 128-bit operand before it
-    /// would emit the operator, so no guard is asked of one (#559).
+    /// for any of them: code generation refuses arithmetic on a 128-bit operand
+    /// before it would emit the operator, so no guard is asked of one (#559).
     #[test]
     fn a_guard_exists_exactly_where_the_type_has_the_operator() {
         for &number in NumberType::ALL {
@@ -983,9 +1085,9 @@ mod tests {
     }
 
     /// Every narrowing conversion, checked, is a conversion row keyed by both of
-    /// its types — the source it compares and the target it compares against.
-    /// The classifier yields no lossless conversion, so there is no row for one
-    /// to be asked about.
+    /// its types — the source it compares and the target it compares against —
+    /// a conversion from a 128-bit type included. The classifier yields no
+    /// lossless conversion, so there is no row for one to be asked about.
     #[test]
     fn every_narrowing_conversion_is_a_conversion_row() {
         let conversions = narrowing_conversions();
@@ -996,21 +1098,18 @@ mod tests {
         );
         let mut from_wide = 0;
         for governed in conversions {
-            let want = if governed.source.bits() == 128 {
+            if governed.source.bits() == 128 {
                 from_wide += 1;
-                None
-            } else {
-                Some(GuardKind::CastFit(CastFit {
-                    from: governed.source,
-                    to: governed.target,
-                }))
-            };
+            }
+            let want = Some(GuardKind::CastFit(CastFit {
+                from: governed.source,
+                to: governed.target,
+            }));
             assert_eq!(guard_kind(governed, ArithMode::Checked), want, "{governed:?}");
         }
         assert_eq!(
             from_wide, 18,
-            "every conversion from a 128-bit type narrows, nine targets each, and none has a \
-             row: code generation refuses the operand first"
+            "every conversion from a 128-bit type narrows, nine targets each"
         );
     }
 
@@ -1040,6 +1139,95 @@ mod tests {
         for governed in narrowing_conversions() {
             let (min, max) = crossed(governed.source, governed.target);
             assert!(min.is_some() || max.is_some(), "{governed:?} crosses no bound");
+        }
+    }
+
+    /// What a checked conversion with a 128-bit side is guarded by, per pair.
+    #[derive(Debug, PartialEq, Eq)]
+    enum WideSideGuard {
+        /// The conversion cannot lose a value.
+        None,
+        /// The narrow source is compared as one value, like any narrow pair.
+        OneWord,
+        /// The 128-bit source is compared word by word.
+        TwoWords(WideFitTest),
+    }
+
+    /// Every ordered pair of distinct types with a 128-bit side, checked,
+    /// written out with the guard it gets, so a change to which of the three
+    /// two-word tests a pair takes, or to which bounds it compares, has to be
+    /// restated here.
+    #[test]
+    fn every_conversion_with_a_128_bit_side_gets_its_written_guard() {
+        use NumberType::{I8, I16, I32, I64, I128, U8, U16, U32, U64, U128};
+        use WideFitTest::{HighWordSet, NotSignExtended, TopBitSet};
+        use WideSideGuard::{None as Lossless, OneWord, TwoWords};
+        let high = |low_max| TwoWords(HighWordSet { low_max });
+        let sign = |low_bounds| TwoWords(NotSignExtended { low_bounds });
+        let table = [
+            (U128, I128, TwoWords(TopBitSet)),
+            (U128, U64, high(None)),
+            (U128, U32, high(Some(i64::from(u32::MAX)))),
+            (U128, U16, high(Some(i64::from(u16::MAX)))),
+            (U128, U8, high(Some(i64::from(u8::MAX)))),
+            (U128, I64, high(Some(i64::MAX))),
+            (U128, I32, high(Some(i64::from(i32::MAX)))),
+            (U128, I16, high(Some(i64::from(i16::MAX)))),
+            (U128, I8, high(Some(i64::from(i8::MAX)))),
+            (I128, U128, TwoWords(TopBitSet)),
+            (I128, U64, high(None)),
+            (I128, U32, high(Some(i64::from(u32::MAX)))),
+            (I128, U16, high(Some(i64::from(u16::MAX)))),
+            (I128, U8, high(Some(i64::from(u8::MAX)))),
+            (I128, I64, sign(None)),
+            (I128, I32, sign(Some((i64::from(i32::MIN), i64::from(i32::MAX))))),
+            (I128, I16, sign(Some((i64::from(i16::MIN), i64::from(i16::MAX))))),
+            (I128, I8, sign(Some((i64::from(i8::MIN), i64::from(i8::MAX))))),
+            (U64, U128, Lossless),
+            (U32, U128, Lossless),
+            (U16, U128, Lossless),
+            (U8, U128, Lossless),
+            (I64, U128, OneWord),
+            (I32, U128, OneWord),
+            (I16, U128, OneWord),
+            (I8, U128, OneWord),
+            (U64, I128, Lossless),
+            (U32, I128, Lossless),
+            (U16, I128, Lossless),
+            (U8, I128, Lossless),
+            (I64, I128, Lossless),
+            (I32, I128, Lossless),
+            (I16, I128, Lossless),
+            (I8, I128, Lossless),
+        ];
+        let mut pairs = FxHashSet::default();
+        for &from in NumberType::ALL {
+            for &to in NumberType::ALL {
+                if from != to && (from.bits() == 128 || to.bits() == 128) {
+                    pairs.insert((from, to));
+                }
+            }
+        }
+        assert_eq!(table.len(), pairs.len(), "the table names every pair once");
+        for (from, to, want) in table {
+            assert!(pairs.remove(&(from, to)), "{from:?} -> {to:?} is listed twice");
+            let governed = GovernedOperator {
+                op: GuardedOp::Cast,
+                source: from,
+                target: to,
+            };
+            let got = if NumberType::cast_kind(from, to) == CastKind::Narrowing {
+                match guard_kind(governed, ArithMode::Checked) {
+                    Some(GuardKind::CastFit(fit)) if fit.reads_wide_source() => {
+                        TwoWords(fit.wide_test())
+                    }
+                    Some(GuardKind::CastFit(_)) => OneWord,
+                    other => panic!("{from:?} -> {to:?} classified as {other:?}"),
+                }
+            } else {
+                Lossless
+            };
+            assert_eq!(got, want, "{from:?} -> {to:?}");
         }
     }
 
@@ -1104,9 +1292,11 @@ mod tests {
     #[test]
     fn every_row_takes_its_scratch_from_the_width_it_computes_at() {
         for (governed, kind) in every_checked_row() {
-            let want = machine_width(governed.source)
-                .expect("the catalogue has no row for a 128-bit source");
-            assert_eq!(kind.scratch_width(), want, "{governed:?}");
+            assert_eq!(
+                kind.scratch_width(),
+                machine_width(governed.source),
+                "{governed:?}"
+            );
         }
     }
 
@@ -1258,7 +1448,8 @@ mod tests {
     }
 
     /// A module whose single exported function feeds `kind` the operands it
-    /// claims to consume and returns the value it leaves.
+    /// claims to consume and returns the value it leaves — both words of it,
+    /// for a conversion from a 128-bit source.
     ///
     /// The pool is declared at the base the reservation would give it in a
     /// function with no other locals, so the guard writes the slots it was
@@ -1272,11 +1463,13 @@ mod tests {
             GuardWidth::I32 => ValType::I32,
             GuardWidth::I64 => ValType::I64,
         };
-        let arity = if kind.replaces_the_operation() { 2 } else { 1 };
+        let wide = matches!(kind, GuardKind::CastFit(fit) if fit.reads_wide_source());
+        let arity = if kind.replaces_the_operation() || wide { 2 } else { 1 };
         let params = vec![valtype; arity];
+        let results = if wide { params.clone() } else { vec![valtype] };
 
         let mut types = TypeSection::new();
-        types.ty().function(params.clone(), [valtype]);
+        types.ty().function(params.clone(), results);
         let mut functions = FunctionSection::new();
         functions.function(0);
         let mut exports = ExportSection::new();

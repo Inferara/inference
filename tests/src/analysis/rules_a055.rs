@@ -1110,6 +1110,34 @@ pub fn nothing() {
 pub fn wide_result(a: u64) -> u64 {
     return a;
 }
+
+pub struct Vault {
+    tag: u8;
+    total: u128;
+    parts: [i128; 2];
+
+    pub fn holds(self, a: u128, b: i32) -> bool {
+        return self.total == a;
+    }
+}
+
+pub fn doubled(a: u128, b: i32, c: i128) -> bool {
+    return a == a;
+}
+
+pub fn wide_compound(v: Vault, xs: [u128; 2], _: i128, grid: [[i128; 2]; 2]) -> i32 {
+    return 0;
+}
+
+pub fn make_vault(a: u128) -> Vault {
+    let v: Vault = Vault { tag: 1, total: a, parts: [0, 0] };
+    return v;
+}
+
+pub fn make_wide_array(a: i128) -> [i128; 2] {
+    let r: [i128; 2] = [a, a];
+    return r;
+}
 ";
         let entry = r"
 use lib::geom;
@@ -1211,6 +1239,7 @@ pub fn there(t: Thing, n: i64) -> Thing {
     fn a055_counts_the_words_code_generation_emits() {
         let mut programs = 0;
         let mut functions = 0;
+        let mut wide_programs = 0;
         let mut census = BTreeSet::new();
         for (label, ctx) in corpus_programs() {
             // The rule runs on every program that type-checks — in the editor,
@@ -1221,8 +1250,19 @@ pub fn there(t: Thing, n: i64) -> Thing {
             };
             functions += assert_agrees(&label, &ctx, &wasm);
             programs += 1;
-            census.extend(shapes(&ctx));
+            let program_shapes = shapes(&ctx);
+            if program_shapes.iter().any(|shape| shape.contains("128-bit")) {
+                wide_programs += 1;
+            }
+            census.extend(program_shapes);
         }
+        // A program code generation refuses is skipped above, as 128-bit ones
+        // all were before their lowering: the two plumbing families and the
+        // `panic_free` parameter shape must now be among those compared.
+        assert!(
+            wide_programs >= 3,
+            "only {wide_programs} corpus programs with a 128-bit signature were compared"
+        );
         assert!(
             programs >= CORPUS_PROGRAM_FLOOR,
             "only {programs} corpus programs built for the target"
@@ -1268,9 +1308,40 @@ pub fn there(t: Thing, n: i64) -> Thing {
             "qualified enum result",
             "array of 32-bit or narrower result",
             "array of 64-bit result",
+            "128-bit parameter",
+            "array of 128-bit parameter",
+            "array of 128-bit result",
         ] {
             assert!(census.contains(shape), "no compared signature has a {shape}: {census:?}");
         }
+    }
+
+    /// A 128-bit parameter is the four words of its two `i64` values in the
+    /// module code generation emits, not only in A055's count: the matrix's
+    /// functions and a signature exactly at the limit, compared by number.
+    /// A 128-bit result is refused by code generation, so no module has one to
+    /// compare yet.
+    #[test]
+    fn a055_counts_a_128_bit_parameter_as_the_four_words_emitted() {
+        let (_, single) = matrix().into_iter().next().expect("the single-file matrix");
+        let wasm = spacewasm_module(&single).expect("the matrix builds for the SpaceWasm target");
+        let emitted = emitted("the single-file matrix", &wasm);
+        for (function, words) in [
+            ("doubled", 4 + 1 + 4),
+            ("wide_compound", 1 + 1 + 4 + 1),
+            ("Vault.holds", 1 + 4 + 1),
+            ("make_vault", 1 + 4),
+            ("make_wide_array", 1 + 4),
+        ] {
+            assert_eq!(emitted.get(function), Some(&words), "{function}: {emitted:?}");
+        }
+        assert_agrees("the single-file matrix", &single, &wasm);
+
+        let at_limit = format!("pub fn f({}, a: u32, b: u32, c: u32) {{ }}", params("p", "u128", 63));
+        let ctx = type_check(try_build_ast(at_limit).expect("parses")).expect("type-checks");
+        let wasm = spacewasm_module(&ctx).expect("63 `u128` and 3 `u32` build");
+        assert_agrees("63 `u128` and 3 `u32`", &ctx, &wasm);
+        assert_eq!(counted(&ctx).get("f"), Some(&255), "exactly the limit");
     }
 
     /// Over the limit the checker refuses the module instead of measuring it,
@@ -1298,6 +1369,13 @@ pub fn there(t: Thing, n: i64) -> Thing {
                  return a;\n}}"
             ),
             format!("pub enum E {{ A, B }}\npub fn f({}) {{ }}", params("p", "E", 300)),
+            format!("pub fn f({}) {{ }}", params("p", "u128", 64)),
+            format!("pub fn f({}, last: i128) {{ }}", params("p", "u32", 252)),
+            format!(
+                "pub struct S {{\n    x: i32;\n    pub fn f(self, {}, w: u128, z: u32) -> i32 {{ \
+                 return self.x; }}\n}}",
+                params("p", "i64", 125)
+            ),
         ];
         for source in &sources {
             let arena = try_build_ast(source.clone()).expect("the shape parses");

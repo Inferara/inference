@@ -2525,10 +2525,24 @@ impl<'a> SpecFnTranslator<'a> {
 
     /// Translates a call's arguments, with `@` in argument position taking a
     /// fresh slot (universal) or an existential binder (existential).
+    ///
+    /// A 128-bit argument is refused before that choice, in every mode: it is
+    /// two machine words, so a term standing for it would leave the
+    /// application one argument short of the function it names. [`Self::term`]
+    /// refuses every other 128-bit argument the same way.
     fn arg_terms(&mut self, args: &[(Option<IdentId>, ExprId)], mode: Mode) -> Vec<HTerm> {
         args.iter()
             .map(|(_, arg)| {
-                if matches!(self.arena[*arg].kind, Expr::Uzumaki) {
+                if let Some(number) = self.number_type_of(*arg).and_then(wide_number)
+                    && matches!(self.arena[*arg].kind, Expr::Uzumaki)
+                {
+                    self.error(
+                        PCode::P004,
+                        self.arena[*arg].location,
+                        wide_integer_term_message(number),
+                    );
+                    zero_sentinel()
+                } else if matches!(self.arena[*arg].kind, Expr::Uzumaki) {
                     self.uzumaki_argument(*arg, mode)
                 } else {
                     self.term(*arg, mode)

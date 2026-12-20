@@ -228,6 +228,7 @@ draw, mapping the raw draw onto the type's value set:
 | enum, N ≥ 1 variants | `rem_u N` | tags `0..N-1` |
 | enum, 0 variants | none (uninhabited; `rem_u 0` would trap) | — |
 | `i32`, `u32`, `i64`, `u64` | none | full 32/64-bit width |
+| `i128`, `u128` | none; the value is two full-width `i64` draws, low word first | full 128-bit width |
 
 This reuses the same mask / `shl`+`shr_s` shapes used to normalize sub-i32
 arithmetic results at their producing instruction (binops, unary negation,
@@ -332,6 +333,7 @@ Inference types map to WebAssembly types:
 | `i16`, `u16`   | i32       |                                            |
 | `i32`, `u32`   | i32       |                                            |
 | `i64`, `u64`   | i64       |                                            |
+| `i128`, `u128` | 2 x i64   | Low word first: `[lo, hi]` on the stack, two locals, two parameters; a function returning one is not lowered yet (#559) |
 | `[T; N]`       | i32       | Pointer to shadow-stack frame              |
 | `struct S`     | i32       | Pointer to shadow-stack frame              |
 | `enum E`       | i32       | Zero-based variant tag; no heap allocation |
@@ -457,6 +459,7 @@ Detailed design documents live in `docs/`:
 
 - `lib.rs` - Public API, multi-file AST traversal in canonical arena order, two-stage index pre-scan across all files (imports → top-level functions → methods), root-only export policy (`should_export`), file-qualified spec name emission (`qualified_spec_name` with `_` join for non-entry specs), `SpecNameCollision` backstop, proof-mode `name`-section symbol-collision backstop (`check_name_section_symbols`) — refuses two non-spec functions that render one `FnKey::name_section_symbol()` only when a `T_app`/`HA_app_ok` obligation actually applies that shared symbol, so a coincidental collision no obligation names is left alone; the Stellar admissibility gate over the export descriptor (`check_stellar_exports`), which refuses, among its rules, two parameters that claim one `stellar` CLI flag
 - `compiler.rs` - WASM instruction emission, module assembly, and array frame layout computation
+- `wide.rs` - The two-word lowering of `u128` and `i128`: the `[lo, hi]` stack contract, the `WideScratch` locals a body holding a 128-bit sequence reserves, and the word-wise sequences for constants, loads and stores, `==`/`!=`, ordering, `&`/`|`/`^`/`~`, and extension to and truncation from 128 bits
 - `memory.rs` - Shadow stack infrastructure: `FrameLayout`, `ArraySlot`, `StructSlot`, `StructFieldSlot`, `CompoundFieldLayout`, `compute_struct_field_layout`, `type_byte_size`, `natural_alignment_for_type`, `emit_ptr_offset_addr`, prologue/epilogue emission, load/store instruction selection, `emit_struct_param_copy`, `RegionEmit` and the region fill/copy lowering (`emit_memcpy_via_locals`, `emit_memcpy_via_stack`) that avoids bulk-memory instructions unless the build permits them
 - `errors.rs` - `CodegenError` enum for function call lowering failures, spec-name validation, and proof-mode `hassert` translation failures (`UntranslatableSpec`, `HspecTreeTooDeep`)
 - `output.rs` - `CodegenOutput` containing WASM bytes, metadata, and (proof mode only) the per-spec `hassert` obligation map (`hspecs()`); also carries the source-level signature of every exported function (`export_signatures()`, `ExportSignature`, `AbiParam`, `AbiType`, `AbiReturn`) — a pure observation absent from the emitted bytes, read by the Stellar admissibility gate below and by `inference-stellar-abi`'s Val-ABI rewrite
