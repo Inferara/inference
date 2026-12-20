@@ -385,20 +385,36 @@ const INFC_OVERRIDE_ENV: &str = "INFERENCE_TEST_INFC";
 /// Derives the cargo profile directory that holds uplifted package binaries
 /// from the path of the running test executable.
 ///
-/// Cargo builds integration tests into `<profile-dir>/deps/` and uplifts each
-/// package's binaries into `<profile-dir>` itself, so dropping the file name
-/// and a trailing `deps` component names the directory a sibling package's
-/// binary was written to. Deriving it from the running executable encodes no
-/// layout knowledge of its own, so it holds equally for `target/<profile>`, for
-/// `target/<triple>/<profile>` under `--target`, for a redirected
-/// `CARGO_TARGET_DIR`, and for the private target directory a coverage run
-/// builds into.
+/// Cargo uplifts each package's binaries into `<profile-dir>` itself and runs
+/// an integration test from one of two places below it, depending on its
+/// version:
+///
+/// - `<profile-dir>/deps/<test>`, the layout through cargo 1.99;
+/// - `<profile-dir>/build/<package>/<hash>/out/<test>`, the per-unit layout
+///   cargo 1.100 builds into.
+///
+/// Dropping the file name and whichever of those tails is present names the
+/// directory a sibling package's binary was written to. A directory that ends
+/// in neither is taken to be the profile directory itself. Deriving it from the
+/// running executable keeps this run's profile and target triple, so it holds
+/// equally for `target/<profile>`, for `target/<triple>/<profile>` under
+/// `--target`, for a redirected `CARGO_TARGET_DIR`, and for the private target
+/// directory a coverage run builds into.
 fn cargo_profile_dir(test_exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut profile_dir = test_exe.parent()?.to_path_buf();
-    if profile_dir.file_name() == Some(std::ffi::OsStr::new("deps")) {
-        profile_dir.pop();
+    let exe_dir = test_exe.parent()?;
+    let named = |dir: &std::path::Path, name: &str| dir.file_name() == Some(std::ffi::OsStr::new(name));
+
+    if named(exe_dir, "deps") {
+        return exe_dir.parent().map(std::path::Path::to_path_buf);
     }
-    Some(profile_dir)
+    if named(exe_dir, "out")
+        && let Some(build_dir) = exe_dir.ancestors().nth(3)
+        && named(build_dir, "build")
+        && let Some(profile_dir) = build_dir.parent()
+    {
+        return Some(profile_dir.to_path_buf());
+    }
+    Some(exe_dir.to_path_buf())
 }
 
 /// The `infc` location probed for a test executable at `test_exe`, when
@@ -587,6 +603,84 @@ fn profile_dir_resolves_the_target_triple_layout() {
         ])),
         Some(joined(&["target", "x86_64-pc-windows-gnu", "debug"]))
     );
+}
+
+/// Cargo 1.100 runs a test from its own unit directory,
+/// `build/<package>/<hash>/out`; the profile directory is four levels up, not
+/// the executable's parent.
+#[test]
+fn profile_dir_drops_a_per_unit_build_directory() {
+    assert_eq!(
+        cargo_profile_dir(&joined(&[
+            "target",
+            "debug",
+            "build",
+            "infs",
+            "2c5d0df001421627",
+            "out",
+            "cli_integration-2c5d0df001421627"
+        ])),
+        Some(joined(&["target", "debug"]))
+    );
+}
+
+/// The per-unit layout keeps the target triple and the release profile of a
+/// cross-compiled run, as the `deps` layout does.
+#[test]
+fn profile_dir_resolves_the_per_unit_layout_under_a_target_triple() {
+    assert_eq!(
+        cargo_profile_dir(&joined(&[
+            "target",
+            "x86_64-pc-windows-gnu",
+            "release",
+            "build",
+            "infs",
+            "2c5d0df001421627",
+            "out",
+            "cli_integration-2c5d0df001421627.exe"
+        ])),
+        Some(joined(&["target", "x86_64-pc-windows-gnu", "release"]))
+    );
+}
+
+/// Only the whole `build/<package>/<hash>/out` tail is dropped: an `out`
+/// directory that is not three levels under a `build` directory, and a path too
+/// short to hold the tail, are profile directories themselves.
+#[test]
+fn profile_dir_keeps_an_out_directory_outside_the_per_unit_layout() {
+    for segments in [
+        &["target", "debug", "out", "harness"][..],
+        &["target", "debug", "builds", "infs", "2c5d", "out", "harness"],
+        &["target", "debug", "build", "infs", "out", "harness"],
+        &["build", "out", "harness"],
+        &["out", "harness"],
+    ] {
+        let test_exe = joined(segments);
+        assert_eq!(
+            cargo_profile_dir(&test_exe),
+            test_exe.parent().map(std::path::Path::to_path_buf),
+            "{segments:?}"
+        );
+    }
+}
+
+/// The probe resolves `infc` beside the uplifted binaries under the per-unit
+/// layout, which is where the Linux leg of CI failed to find it.
+#[test]
+fn infc_candidate_leaves_the_per_unit_build_directory() {
+    let test_exe = joined(&[
+        "target",
+        "debug",
+        "build",
+        "infs",
+        "2c5d0df001421627",
+        "out",
+        "cli_integration-2c5d0df001421627",
+    ]);
+    let expected =
+        joined(&["target", "debug"]).join(format!("infc{}", std::env::consts::EXE_SUFFIX));
+
+    assert_eq!(infc_candidate_for(&test_exe), Some(expected));
 }
 
 /// The probe follows the test binary into its own profile directory, keeping
