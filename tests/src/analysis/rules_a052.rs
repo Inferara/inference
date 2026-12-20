@@ -119,9 +119,10 @@ mod analysis_rules_tests {
     #[test]
     fn a_product_too_large_for_the_folds_own_arithmetic_is_still_an_overflow() {
         // The widest product the language can write. Both operands are `u64`s,
-        // so both are inside their own type, and their product is above the
-        // `i128` the fold computes in — which makes it an overflow of `u64` by
-        // an enormous margin rather than an operation the rule cannot measure.
+        // so both are inside their own type, and their product is above every
+        // `i128` but still inside the 128-bit magnitude the fold computes in —
+        // which makes it an overflow of `u64` by an enormous margin that the
+        // rule measures exactly, rather than an operation it cannot measure.
         // The message has to name that product, so it is pinned whole.
         let max = "18446744073709551615";
         let messages = a052_messages(&binary("u64", max, "*", max));
@@ -142,16 +143,17 @@ mod analysis_rules_tests {
 
     #[test]
     fn the_widest_products_are_measured_on_both_sides_of_the_folds_own_range() {
-        // `2^64` exactly: one past `u64` and well inside `i128`, so it travels
-        // the ordinary path and must fire like every other overflow.
+        // `2^64` exactly: one past `u64` and well inside the fold's 128-bit
+        // range, so it travels the ordinary path and must fire like every other
+        // overflow.
         assert_eq!(
             count_a052(&binary("u64", "9223372036854775808", "*", "2")),
             1,
             "u64 2^64"
         );
-        // The largest product a signed width can reach is `2^126`, which `i128`
-        // holds with a bit to spare — the reason `u64` is the only width whose
-        // product can leave it.
+        // The largest product a signed width can reach is `2^126`, which even
+        // an `i128` holds with a bit to spare; only a `u64` product can pass
+        // `i128::MAX`, and the fold's `2^128 - 1` bound holds that too.
         assert_eq!(
             count_a052(&binary(
                 "i64",
@@ -528,9 +530,9 @@ mod analysis_rules_tests {
             a052_folds(overflowing),
             vec![(
                 "wrapping(A as u8) + B".to_string(),
-                FoldedOperands::Binary(44, 212),
+                FoldedOperands::Binary(44.into(), 212.into()),
                 NumberType::U8,
-                ExactValue::Narrow(256)
+                ExactValue::Exact(256.into())
             )]
         );
         assert_eq!(rule_ids(overflowing), vec!["A052"]);
@@ -543,9 +545,9 @@ mod analysis_rules_tests {
             a052_folds(signed),
             vec![(
                 "wrapping(A as i8) - B".to_string(),
-                FoldedOperands::Binary(-56, 100),
+                FoldedOperands::Binary((-56).into(), 100.into()),
                 NumberType::I8,
-                ExactValue::Narrow(-156)
+                ExactValue::Exact((-156).into())
             )]
         );
     }
@@ -562,9 +564,9 @@ mod analysis_rules_tests {
             a052_folds(narrower),
             vec![(
                 "A as u8 + B".to_string(),
-                FoldedOperands::Binary(200, 100),
+                FoldedOperands::Binary(200.into(), 100.into()),
                 NumberType::U8,
-                ExactValue::Narrow(300)
+                ExactValue::Exact(300.into())
             )]
         );
         // Lossless widening: the same constants that overflow at `i32` fit at
@@ -581,9 +583,9 @@ mod analysis_rules_tests {
             a052_folds(wide_overflows),
             vec![(
                 "A as i64 + B".to_string(),
-                FoldedOperands::Binary(4_294_967_295, i128::from(i64::MAX)),
+                FoldedOperands::Binary(4_294_967_295_u32.into(), i64::MAX.into()),
                 NumberType::I64,
-                ExactValue::Narrow(i128::from(i64::MAX) + 4_294_967_295)
+                ExactValue::Exact((i128::from(i64::MAX) + 4_294_967_295).into())
             )]
         );
         let negated = "pub fn f() -> i8 { const A: i64 = -128; return -(A as i8); }";

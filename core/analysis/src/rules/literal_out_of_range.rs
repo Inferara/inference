@@ -133,6 +133,7 @@ fn validate_literal_range(
 #[cfg(test)]
 mod tests {
     use inference_ast::nodes::Location;
+    use inference_type_checker::ConstInt;
     use inference_type_checker::type_info::{NumberType, TypeInfoKind};
 
     use super::validate_literal_range;
@@ -153,7 +154,7 @@ mod tests {
         for number in NumberType::ALL {
             let range = number.range();
             let kind = TypeInfoKind::Number(*number);
-            let verdict = |value: i128| {
+            let verdict = |value: ConstInt| {
                 let mut errors = Vec::new();
                 validate_literal_range(
                     &value.to_string(),
@@ -166,13 +167,14 @@ mod tests {
                 errors
             };
             let name = number.as_str();
+            let one = ConstInt::from(1);
             assert!(verdict(*range.start()).is_empty(), "`{name}` minimum");
             assert!(verdict(*range.end()).is_empty(), "`{name}` maximum");
             assert!(
-                !verdict(*range.start() - 1).is_empty(),
+                !verdict(range.start().checked_sub(one).unwrap()).is_empty(),
                 "`{name}` below its minimum"
             );
-            let above = verdict(*range.end() + 1);
+            let above = verdict(range.end().checked_add(one).unwrap());
             assert_eq!(above.len(), 1, "`{name}` above its maximum");
             let rendered = above[0].diagnostic.to_string();
             assert!(

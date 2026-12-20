@@ -6,15 +6,16 @@
 //! is rejected statically, in every profile and mode, at zero runtime cost.
 //!
 //! A negative literal such as `arr[-42]` lowers to a single `NumberLiteral`
-//! whose raw text keeps the leading `-`, so parsing the value as `i128` catches
+//! whose raw text keeps the leading `-`, so parsing the value as a `ConstInt` catches
 //! negative constant indices directly. Spaced forms like `arr[- 42]` lower to a
 //! `PrefixUnary` and are out of scope here — A046 rejects that spelling outright,
 //! so the only way to write a negative constant index is the glued one this rule
-//! sees. A literal too large to fit in `i128` is treated as out of bounds,
+//! sees. A literal too large to fit in a `ConstInt` is treated as out of bounds,
 //! mirroring `literal_out_of_range`'s parse-failure handling.
 
 use inference_ast::ids::NodeId;
 use inference_ast::nodes::Expr;
+use inference_type_checker::ConstInt;
 use inference_type_checker::type_info::TypeInfoKind;
 
 use crate::{
@@ -40,10 +41,9 @@ crate::rule! {
                         && let Some(array_ti) = ctx.get_node_typeinfo(NodeId::Expr(*array))
                         && let TypeInfoKind::Array(_, length) = array_ti.kind
                     {
-                        let out_of_bounds = match value.parse::<i128>() {
-                            Ok(parsed) => parsed < 0 || parsed >= i128::from(length),
-                            Err(_) => true,
-                        };
+                        let out_of_bounds = ConstInt::parse(value).is_none_or(|parsed| {
+                            parsed.is_negative() || parsed >= ConstInt::from(length)
+                        });
                         if out_of_bounds {
                             errors.push(LabeledDiagnostic::new(
                                 module_path.clone(),

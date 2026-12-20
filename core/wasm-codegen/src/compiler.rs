@@ -4572,10 +4572,18 @@ impl Compiler {
     #[allow(clippy::cast_possible_truncation)]
     fn scalar_const_instruction(value: &ConstValue) -> Instruction<'static> {
         match value {
-            ConstValue::Int { value, number } => match number {
-                NumberType::I64 | NumberType::U64 => Instruction::I64Const(*value as i64),
-                _ => Instruction::I32Const(*value as i64 as i32),
-            },
+            ConstValue::Int { value, number } => {
+                let (low, _) = value.twos_complement_halves();
+                match number {
+                    NumberType::I64 | NumberType::U64 => Instruction::I64Const(low.cast_signed()),
+                    NumberType::I8
+                    | NumberType::I16
+                    | NumberType::I32
+                    | NumberType::U8
+                    | NumberType::U16
+                    | NumberType::U32 => Instruction::I32Const((low as u32).cast_signed()),
+                }
+            }
             ConstValue::Bool(value) => Instruction::I32Const(i32::from(*value)),
             ConstValue::Enum { tag } => Instruction::I32Const(tag.cast_signed()),
             ConstValue::Array(_) | ConstValue::Repeat { .. } | ConstValue::Struct(_) => {

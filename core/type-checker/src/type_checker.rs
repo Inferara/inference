@@ -55,6 +55,7 @@ use inference_ast::nodes::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
+    const_int::ConstInt,
     definition_graph::{self, DefNode, GraphOutcome},
     errors::{
         DedupKind, MIXED_PROVIDER_NOTE, RegistrationKind, TypeCheckError, TypeMismatchContext,
@@ -3043,7 +3044,7 @@ impl TypeChecker {
                 if matches!(op, OperatorKind::Div | OperatorKind::Mod) {
                     let right_expr = &ctx.arena()[right].kind;
                     if let Expr::NumberLiteral { value } = right_expr
-                        && value.parse::<i128>().ok() == Some(0)
+                        && ConstInt::parse(value).is_some_and(ConstInt::is_zero)
                     {
                         self.push_error(TypeCheckError::DivisionByZero {
                             location: ctx.arena()[right].location,

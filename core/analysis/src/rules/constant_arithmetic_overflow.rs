@@ -65,11 +65,10 @@
 //! parameters, and nothing folds. That overflow is the guard's to catch at run
 //! time.
 
-use std::ops::RangeInclusive;
-
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{BlockId, ExprId, NodeId};
 use inference_ast::nodes::{ArithMode, Def, Expr, GuardedOp, Stmt};
+use inference_type_checker::ConstInt;
 use inference_type_checker::type_info::{NumberType, TypeInfoKind};
 use inference_type_checker::typed_context::TypedContext;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -165,7 +164,7 @@ fn body_constants(arena: &AstArena, body_id: BlockId) -> FxHashMap<String, ExprI
 /// find in the file. Rendering only the folded form would show an expression
 /// nobody wrote.
 struct Folded {
-    value: i128,
+    value: ConstInt,
     source: String,
 }
 
@@ -178,6 +177,10 @@ struct Operation {
     /// The result in the mathematical integers, which is the point: it is exact
     /// whatever the width, and the range question comes afterwards.
     exact: ExactValue,
+    /// The result the machine's wrapping operator leaves, computed on
+    /// two's-complement bits rather than reduced from `exact`, which need not
+    /// be a value [`ConstInt`] holds.
+    wrapped: ConstInt,
 }
 
 /// A checked conversion whose operand folded to a value outside its target,
@@ -187,10 +190,10 @@ pub(super) struct TrappingConversion {
     pub(super) expression: String,
     /// The operand as the source spells it.
     pub(super) operand_source: String,
-    pub(super) value: i128,
+    pub(super) value: ConstInt,
     pub(super) from: NumberType,
     pub(super) to: NumberType,
-    pub(super) wrapped: i128,
+    pub(super) wrapped: ConstInt,
 }
 
 /// A governed operator whose result leaves its type, with both answers.
@@ -200,7 +203,7 @@ struct Overflow {
     operands: FoldedOperands,
     source: String,
     exact: ExactValue,
-    wrapped: i128,
+    wrapped: ConstInt,
 }
 
 /// Folds constant arithmetic within one function body.
@@ -234,8 +237,7 @@ impl<'a> Folder<'a> {
     /// reaches it.
     fn overflowing_operation(&mut self, expr_id: ExprId) -> Option<Overflow> {
         let operation = self.operation(expr_id, ArithMode::Checked)?;
-        let range = operation.number.range();
-        if value_in_range(&range, operation.exact).is_some() {
+        if value_in_range(operation.number, operation.exact).is_some() {
             return None;
         }
         Some(Overflow {
@@ -244,7 +246,7 @@ impl<'a> Folder<'a> {
             operands: operation.operands,
             source: operation.source,
             exact: operation.exact,
-            wrapped: wrap_exact_into(&range, operation.exact),
+            wrapped: operation.wrapped,
         })
     }
 
@@ -272,7 +274,7 @@ impl<'a> Folder<'a> {
             value: operand.value,
             from: governed.source,
             to,
-            wrapped: to.wrap(operand.value),
+            wrapped: operand.value.wrap_into(to),
         })
     }
 
@@ -287,32 +289,34 @@ impl<'a> Folder<'a> {
                 let (left, right) = (*left, *right);
                 let left = self.fold(left, mode)?;
                 let right = self.fold(right, mode)?;
-                let exact = match op {
-                    GuardedOp::Add => left.value.checked_add(right.value).map(ExactValue::Narrow),
-                    GuardedOp::Sub => left.value.checked_sub(right.value).map(ExactValue::Narrow),
-                    GuardedOp::Mul => Some(exact_product(left.value, right.value)),
+                let (a, b) = (left.value, right.value);
+                let (exact, wrapped) = match op {
+                    GuardedOp::Add => (a.checked_add(b), a.wrapping_add_at(b, number)),
+                    GuardedOp::Sub => (a.checked_sub(b), a.wrapping_sub_at(b, number)),
+                    GuardedOp::Mul => (a.checked_mul(b), a.wrapping_mul_at(b, number)),
                     // The operator was read off this same node, so reaching here
                     // would mean a binary expression writing a unary operator or
                     // a conversion.
-                    GuardedOp::Neg | GuardedOp::Cast => None,
-                }?;
+                    GuardedOp::Neg | GuardedOp::Cast => return None,
+                };
                 Some(Operation {
                     op,
                     number,
-                    operands: FoldedOperands::Binary(left.value, right.value),
+                    operands: FoldedOperands::Binary(a, b),
                     source: format!("{} {} {}", left.source, op.spelling(), right.source),
-                    exact,
+                    exact: exact.map_or(ExactValue::Beyond128, ExactValue::Exact),
+                    wrapped,
                 })
             }
             Expr::PrefixUnary { expr, .. } => {
                 let operand = self.fold(*expr, mode)?;
-                let exact = ExactValue::Narrow(operand.value.checked_neg()?);
                 Some(Operation {
                     op,
                     number,
                     operands: FoldedOperands::Unary(operand.value),
                     source: format!("{}{}", op.spelling(), operand.source),
-                    exact,
+                    exact: ExactValue::Exact(-operand.value),
+                    wrapped: operand.value.wrapping_neg_at(number),
                 })
             }
             // A conversion is governed but is not arithmetic: its operand is
@@ -341,7 +345,7 @@ impl<'a> Folder<'a> {
                     return None;
                 }
                 Some(Folded {
-                    value: value.parse().ok()?,
+                    value: ConstInt::parse(value)?,
                     source: value.clone(),
                 })
             }
@@ -393,12 +397,9 @@ impl<'a> Folder<'a> {
             }
             Expr::Binary { .. } | Expr::PrefixUnary { .. } => {
                 let operation = self.operation(expr_id, mode)?;
-                let range = operation.number.range();
-                let value = match value_in_range(&range, operation.exact) {
+                let value = match value_in_range(operation.number, operation.exact) {
                     Some(value) => value,
-                    None if mode == ArithMode::Wrapping => {
-                        wrap_exact_into(&range, operation.exact)
-                    }
+                    None if mode == ArithMode::Wrapping => operation.wrapped,
                     None => return None,
                 };
                 Some(Folded {
@@ -418,12 +419,12 @@ impl<'a> Folder<'a> {
 /// and the conversion is `wrapping(...)`, and nothing when it does not and the
 /// conversion is checked — there is no value for an enclosing expression to
 /// use, and the conversion is A059's finding.
-fn converted(value: i128, to: NumberType, mode: ArithMode) -> Option<i128> {
+fn converted(value: ConstInt, to: NumberType, mode: ArithMode) -> Option<ConstInt> {
     if to.range().contains(&value) {
         return Some(value);
     }
     match mode {
-        ArithMode::Wrapping => Some(to.wrap(value)),
+        ArithMode::Wrapping => Some(value.wrap_into(to)),
         ArithMode::Checked => None,
     }
 }
@@ -436,73 +437,15 @@ fn conversion_source(operand: &str, to: NumberType) -> String {
     format!("{operand} as {}", to.as_str())
 }
 
-/// The exact product of two folded operands.
+/// `exact` when `number`'s range holds it, which is this rule's one question
+/// about a result.
 ///
-/// A product `i128` cannot hold is not an operation this rule cannot measure: it
-/// is proof of one that overflows every width there is. Both operands are inside
-/// a machine width, so a product that large needs both magnitudes above `2^63`,
-/// and `u64` is the only width that reaches there — which also means both
-/// operands are non-negative, so the `u128` below holds the product exactly and
-/// the message can name it. The same bound is why nothing is lost on the way:
-/// two values under `2^64` have a product under `2^128`, so the multiplication
-/// has nothing to saturate at and there is no sign for the magnitudes to drop.
-fn exact_product(left: i128, right: i128) -> ExactValue {
-    match left.checked_mul(right) {
-        Some(product) => ExactValue::Narrow(product),
-        None => ExactValue::Wide(left.unsigned_abs().saturating_mul(right.unsigned_abs())),
-    }
-}
-
-/// `exact` when `range` holds it, which is this rule's one question about a
-/// result.
-///
-/// A wide result is above `i128::MAX` and the widest range here ends at
-/// `2^64 - 1`, so no range holds one: it is an overflow wherever it is measured,
-/// and there is no value for an enclosing checked operation to fold with.
-fn value_in_range(range: &RangeInclusive<i128>, exact: ExactValue) -> Option<i128> {
+/// A result beyond the 128-bit range is outside every range there is: it is an
+/// overflow wherever it is measured, and there is no value for an enclosing
+/// checked operation to fold with.
+fn value_in_range(number: NumberType, exact: ExactValue) -> Option<ConstInt> {
     match exact {
-        ExactValue::Narrow(value) => range.contains(&value).then_some(value),
-        ExactValue::Wide(_) => None,
+        ExactValue::Exact(value) => number.range().contains(&value).then_some(value),
+        ExactValue::Beyond128 => None,
     }
-}
-
-/// `exact` reduced into `range` the way the machine's own operator reduces it.
-///
-/// A wide result is reduced modulo the range's span first, which leaves a
-/// non-negative value below `2^64` for [`wrap_into`]: reducing modulo the span
-/// twice is reducing once, so the answer is the representative every other
-/// result gets, and the conversion that follows is exact rather than a
-/// narrowing, which is what lets it be written as an addition that cannot
-/// overflow.
-fn wrap_exact_into(range: &RangeInclusive<i128>, exact: ExactValue) -> i128 {
-    match exact {
-        ExactValue::Narrow(value) => wrap_into(range, value),
-        ExactValue::Wide(value) => {
-            let modulus = range.end().abs_diff(*range.start()) + 1;
-            wrap_into(range, 0_i128.wrapping_add_unsigned(value % modulus))
-        }
-    }
-}
-
-/// `value` reduced into `range` the way the machine's own operator reduces it:
-/// modulo the number of values the width has, counted from its minimum.
-///
-/// One formula for both signednesses — an unsigned width counts from zero and a
-/// signed one from its negative minimum, and the arithmetic is the same once the
-/// minimum is subtracted out.
-///
-/// Total, and returning `i128` rather than an `Option` says so: a fallible
-/// signature here would make a width this function cannot reduce look possible,
-/// and the caller would have to decide what to do with a `None` that means
-/// nothing. `range` is one of the eight machine widths, so its span is at most
-/// `2^64` and its minimum at least `-2^63`; `value` arrives from
-/// [`wrap_exact_into`] as either a `checked_*` result over two operands each
-/// already inside such a range, whose magnitude is at most `2^126`, or a
-/// remainder below `2^64`. Every intermediate below therefore stays inside
-/// `i128`, and the modulus is positive, so the remainder cannot divide by zero
-/// either.
-fn wrap_into(range: &RangeInclusive<i128>, value: i128) -> i128 {
-    let min = *range.start();
-    let modulus = range.end() - min + 1;
-    (value - min).rem_euclid(modulus) + min
 }

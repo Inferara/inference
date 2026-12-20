@@ -106,6 +106,7 @@ use inference_ast::arena::AstArena;
 
 use crate::{errors::TypeCheckError, type_checker::TypeChecker, typed_context::TypedContext};
 
+mod const_int;
 mod definition_graph;
 pub mod errors;
 mod extern_index;
@@ -115,6 +116,7 @@ mod type_checker;
 pub mod type_info;
 pub mod typed_context;
 
+pub use const_int::ConstInt;
 pub use extern_index::ExternIndex;
 pub use symbol_table::{
     BindingMutability, EnumInfo, ExternKind, ExternOrigin, HOST_SEGMENT, StructFieldInfo,

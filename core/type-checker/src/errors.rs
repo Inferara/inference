@@ -90,6 +90,7 @@ use std::fmt::{self, Display, Formatter};
 use inference_ast::nodes::{ArithMode, Location, OperatorKind, UnaryOperatorKind};
 use thiserror::Error;
 
+use crate::const_int::ConstInt;
 use crate::type_info::{CastKind, NumberType, TypeInfo, TypeInfoKind};
 
 /// The note a [`TypeCheckError::InvalidCast`] carries, with its leading line
@@ -449,10 +450,11 @@ pub enum ConstEvalFailure {
     /// A literal whose value does not fit the type it is written at.
     LiteralOutOfRange { literal: String, number: NumberType },
     /// A checked `+`, `-`, `*` or unary `-` whose exact result does not fit its
-    /// type. `op` is the operator as written.
+    /// type. `op` is the operator as written; `exact` is `None` when the exact
+    /// result is beyond the 128-bit range.
     Overflow {
         op: &'static str,
-        exact: i128,
+        exact: Option<ConstInt>,
         number: NumberType,
     },
     /// A `/` or `%` whose divisor is zero.
@@ -463,14 +465,14 @@ pub enum ConstEvalFailure {
     /// A `<<` or `>>` whose count is not below the operand's bit width.
     ShiftCountOutOfRange {
         op: &'static str,
-        count: i128,
+        count: ConstInt,
         number: NumberType,
     },
     /// An index past the end of the constant array it reads.
-    IndexOutOfBounds { index: i128, length: u32 },
+    IndexOutOfBounds { index: ConstInt, length: u32 },
     /// A checked narrowing `as` whose operand's value does not fit the target
     /// type `to`.
-    CastOutOfRange { value: i128, to: NumberType },
+    CastOutOfRange { value: ConstInt, to: NumberType },
 }
 
 impl Display for ConstEvalFailure {
@@ -488,6 +490,10 @@ impl Display for ConstEvalFailure {
             }
             ConstEvalFailure::Overflow { op, exact, number } => {
                 let range = number.range();
+                let exact = match exact {
+                    Some(exact) => exact.to_string(),
+                    None => String::from("a value beyond the 128-bit range"),
+                };
                 write!(
                     f,
                     "`{op}` produces {exact}, which does not fit `{}` ({}..={}); write \
@@ -524,7 +530,7 @@ impl Display for ConstEvalFailure {
                     range.start(),
                     range.end(),
                     to.bits(),
-                    to.wrap(*value),
+                    value.wrap_into(*to),
                     ty = to.as_str()
                 )
             }
@@ -2247,7 +2253,7 @@ mod tests {
                  mean",
             ),
         ] {
-            let failure = ConstEvalFailure::CastOutOfRange { value, to };
+            let failure = ConstEvalFailure::CastOutOfRange { value: value.into(), to };
             assert_eq!(failure.to_string(), expected);
             let err = TypeCheckError::ConstEvaluationFailed {
                 name: String::from("B"),
@@ -2257,6 +2263,43 @@ mod tests {
             assert_eq!(
                 err.to_string(),
                 format!("1:5: `const B` cannot be computed: {expected}")
+            );
+        }
+    }
+
+    /// An overflow whose exact result has a figure quotes it; one whose exact
+    /// result is beyond the 128-bit range says so instead of quoting a number.
+    /// No width the language has today reaches the second arm, so its wording
+    /// is pinned here.
+    #[test]
+    fn display_const_evaluation_overflow_with_and_without_an_exact_result() {
+        for (exact, expected) in [
+            (
+                Some(ConstInt::from(256)),
+                "`+` produces 256, which does not fit `u8` (0..=255); write `wrapping(...)` \
+                 around it if the two's-complement wrap is the value you mean",
+            ),
+            (
+                None,
+                "`+` produces a value beyond the 128-bit range, which does not fit `u8` \
+                 (0..=255); write `wrapping(...)` around it if the two's-complement wrap is the \
+                 value you mean",
+            ),
+        ] {
+            let failure = ConstEvalFailure::Overflow {
+                op: "+",
+                exact,
+                number: NumberType::U8,
+            };
+            assert_eq!(failure.to_string(), expected);
+            let err = TypeCheckError::ConstEvaluationFailed {
+                name: String::from("C"),
+                reason: failure,
+                location: test_location(),
+            };
+            assert_eq!(
+                err.to_string(),
+                format!("1:5: `const C` cannot be computed: {expected}")
             );
         }
     }

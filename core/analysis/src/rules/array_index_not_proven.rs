@@ -47,7 +47,7 @@ use rustc_hash::FxHashSet;
 
 use crate::{
     errors::{AnalysisDiagnostic, LabeledDiagnostic},
-    range::{self, BodyRanges, IndexReach, Interval},
+    range::{self, BodyRanges, IndexReach, Interval, TrackedNumber},
     walker,
 };
 
@@ -166,7 +166,7 @@ fn for_each_verdict(ctx: &TypedContext, f: &mut dyn FnMut(&[String], &CoveredAcc
 struct CoveredAccess {
     node: ExprId,
     index: ExprId,
-    number: NumberType,
+    number: TrackedNumber,
     length: u32,
 }
 
@@ -205,13 +205,22 @@ fn covered_access(ctx: &TypedContext, node: ExprId) -> Option<CoveredAccess> {
     let TypeInfoKind::Number(number) = ctx.get_node_typeinfo(NodeId::Expr(*index))?.kind else {
         return None;
     };
-    if matches!(number, NumberType::I64 | NumberType::U64) {
-        return None;
+    // Exhaustive on purpose: a new integer type has to be placed here, either
+    // with the widths A019 rejects or with the ones this rule covers.
+    match number {
+        NumberType::I64 | NumberType::U64 => return None,
+        NumberType::I8
+        | NumberType::I16
+        | NumberType::I32
+        | NumberType::U8
+        | NumberType::U16
+        | NumberType::U32 => {}
     }
     Some(CoveredAccess {
         node,
         index: *index,
-        number,
+        number: TrackedNumber::new(number)
+            .expect("every index type A019 lets through fits an Interval"),
         length,
     })
 }
@@ -236,7 +245,7 @@ fn verdict(ranges: &BodyRanges, access: &CoveredAccess) -> Verdict {
 fn unproven(arena: &AstArena, access: &CoveredAccess, range: Interval) -> AnalysisDiagnostic {
     AnalysisDiagnostic::ArrayIndexNotProvenInBounds {
         index: local_name(arena, access.index),
-        number: access.number,
+        number: access.number.number(),
         length: access.length,
         lo: range.lo,
         hi: range.hi,

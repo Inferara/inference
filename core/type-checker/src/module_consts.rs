@@ -58,6 +58,7 @@ use inference_ast::ids::{DefId, ExprId, NodeId};
 use inference_ast::nodes::{ArithMode, Def, Expr, Location, OperatorKind, UnaryOperatorKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::const_int::ConstInt;
 use crate::errors::{ConstEvalFailure, TypeCheckError};
 use crate::type_info::{NumberType, TypeInfoKind};
 use crate::typed_context::TypedContext;
@@ -71,7 +72,7 @@ use crate::typed_context::TypedContext;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConstValue {
     /// An integer at the type it was computed at.
-    Int { value: i128, number: NumberType },
+    Int { value: ConstInt, number: NumberType },
     /// A `bool`.
     Bool(bool),
     /// An enum variant, as the zero-based tag code generation emits for it.
@@ -180,7 +181,8 @@ impl ConstValue {
         match self {
             ConstValue::Int { value, number } => {
                 let width = (number.bits() / 8) as usize;
-                out[..width].copy_from_slice(&value.to_le_bytes()[..width]);
+                let bits = value.twos_complement().to_le_bytes();
+                out[..width].copy_from_slice(&bits[..width]);
             }
             ConstValue::Bool(value) => out[0] = u8::from(*value),
             ConstValue::Enum { tag } => out[..4].copy_from_slice(&tag.to_le_bytes()),
@@ -479,8 +481,8 @@ impl Evaluator<'_> {
             }
             Expr::NumberLiteral { value } => {
                 let number = self.number_of(expr)?;
-                match value.parse::<i128>() {
-                    Ok(parsed) if number.range().contains(&parsed) => Ok(ConstValue::Int {
+                match ConstInt::parse(value) {
+                    Some(parsed) if number.range().contains(&parsed) => Ok(ConstValue::Int {
                         value: parsed,
                         number,
                     }),
@@ -556,7 +558,8 @@ impl Evaluator<'_> {
                     return Err(Stop);
                 };
                 let length = base.element_count().ok_or(Stop)?;
-                match u32::try_from(index).ok().and_then(|i| base.element(i)) {
+                let element = index.to_u128().and_then(|i| u32::try_from(i).ok());
+                match element.and_then(|i| base.element(i)) {
                     Some(element) => Ok(element.clone()),
                     None => Err(self.fail(
                         frame,
@@ -591,10 +594,11 @@ impl Evaluator<'_> {
             (UnaryOperatorKind::Not, ConstValue::Bool(value)) => Ok(ConstValue::Bool(!value)),
             // Negation at an unsigned type is a type error, reported there.
             (UnaryOperatorKind::Neg, ConstValue::Int { value, number }) if number.is_signed() => {
-                self.governed(expr, "-", -value, number, frame)
+                let wrapped = value.wrapping_neg_at(number);
+                self.governed(expr, "-", Some(-value), wrapped, number, frame)
             }
             (UnaryOperatorKind::BitNot, ConstValue::Int { value, number }) => Ok(ConstValue::Int {
-                value: number.wrap(!value),
+                value: ConstInt::from_twos_complement(!value.twos_complement(), number),
                 number,
             }),
             _ => Err(Stop),
@@ -626,7 +630,7 @@ impl Evaluator<'_> {
         }
         match frame.mode {
             ArithMode::Wrapping => Ok(ConstValue::Int {
-                value: to.wrap(value),
+                value: value.wrap_into(to),
                 number: to,
             }),
             ArithMode::Checked => {
@@ -636,17 +640,21 @@ impl Evaluator<'_> {
     }
 
     /// The result of one of the operators an arithmetic mode governs: the exact
-    /// value when it fits, its wrap under `wrapping`, and a refusal under
-    /// `checked`, where the program would trap.
+    /// value when it fits, the `wrapped` one under `wrapping`, and a refusal
+    /// under `checked`, where the program would trap.
+    ///
+    /// `exact` is `None` when the exact result is beyond the 128-bit range,
+    /// which no type holds.
     fn governed(
         &mut self,
         expr: ExprId,
         op: &'static str,
-        exact: i128,
+        exact: Option<ConstInt>,
+        wrapped: ConstInt,
         number: NumberType,
         frame: &Frame<'_>,
     ) -> Result<ConstValue, Stop> {
-        if number.range().contains(&exact) {
+        if let Some(exact) = exact.filter(|exact| number.range().contains(exact)) {
             return Ok(ConstValue::Int {
                 value: exact,
                 number,
@@ -654,7 +662,7 @@ impl Evaluator<'_> {
         }
         match frame.mode {
             ArithMode::Wrapping => Ok(ConstValue::Int {
-                value: number.wrap(exact),
+                value: wrapped,
                 number,
             }),
             ArithMode::Checked => Err(self.fail(
@@ -723,18 +731,28 @@ impl Evaluator<'_> {
         if let Some(result) = comparison(a.cmp(&b)) {
             return Ok(ConstValue::Bool(result));
         }
-        let int = |value: i128| ConstValue::Int { value, number };
+        let int = |value: ConstInt| ConstValue::Int { value, number };
+        let bits = |value: u128| int(ConstInt::from_twos_complement(value, number));
         match op {
-            OperatorKind::Add => self.governed(expr, "+", a + b, number, frame),
-            OperatorKind::Sub => self.governed(expr, "-", a - b, number, frame),
-            OperatorKind::Mul => self.governed(expr, "*", a * b, number, frame),
+            OperatorKind::Add => {
+                let wrapped = a.wrapping_add_at(b, number);
+                self.governed(expr, "+", a.checked_add(b), wrapped, number, frame)
+            }
+            OperatorKind::Sub => {
+                let wrapped = a.wrapping_sub_at(b, number);
+                self.governed(expr, "-", a.checked_sub(b), wrapped, number, frame)
+            }
+            OperatorKind::Mul => {
+                let wrapped = a.wrapping_mul_at(b, number);
+                self.governed(expr, "*", a.checked_mul(b), wrapped, number, frame)
+            }
             OperatorKind::Div | OperatorKind::Mod => {
                 let symbol = if matches!(op, OperatorKind::Div) {
                     "/"
                 } else {
                     "%"
                 };
-                if b == 0 {
+                if b.is_zero() {
                     // A literal zero divisor is already a type error.
                     if matches!(&self.ctx.arena()[right].kind, Expr::NumberLiteral { .. }) {
                         return Err(Stop);
@@ -746,30 +764,31 @@ impl Evaluator<'_> {
                     ));
                 }
                 if matches!(op, OperatorKind::Mod) {
-                    // Rust's `%` truncates toward zero, as `rem_s` does, and
+                    // The remainder truncates toward zero, as `rem_s` does, and
                     // `MIN % -1` is 0 at every width.
-                    return Ok(int(a % b));
+                    return a.rem_trunc(b).map(int).ok_or(Stop);
                 }
-                let quotient = a / b;
+                let quotient = a.div_trunc(b).ok_or(Stop)?;
                 if number.range().contains(&quotient) {
                     Ok(int(quotient))
                 } else {
                     Err(self.fail(frame, ConstEvalFailure::DivisionOverflow { number }, expr))
                 }
             }
-            // Two in-range operands give an in-range result for each of these at
-            // either signedness, so no wrap is needed.
-            OperatorKind::BitAnd => Ok(int(a & b)),
-            OperatorKind::BitOr => Ok(int(a | b)),
-            OperatorKind::BitXor => Ok(int(a ^ b)),
+            // On two's-complement bits, as the machine computes them; two
+            // in-range operands give an in-range result at either signedness.
+            OperatorKind::BitAnd => Ok(bits(a.twos_complement() & b.twos_complement())),
+            OperatorKind::BitOr => Ok(bits(a.twos_complement() | b.twos_complement())),
+            OperatorKind::BitXor => Ok(bits(a.twos_complement() ^ b.twos_complement())),
             OperatorKind::Shl | OperatorKind::Shr => {
                 let symbol = if matches!(op, OperatorKind::Shl) {
                     "<<"
                 } else {
                     ">>"
                 };
-                let bits = number.bits();
-                let Some(count) = u32::try_from(b).ok().filter(|count| *count < bits) else {
+                let width = number.bits();
+                let count = b.to_u128().and_then(|count| u32::try_from(count).ok());
+                let Some(count) = count.filter(|count| *count < width) else {
                     return Err(self.fail(
                         frame,
                         ConstEvalFailure::ShiftCountOutOfRange {
@@ -781,12 +800,9 @@ impl Evaluator<'_> {
                     ));
                 };
                 if matches!(op, OperatorKind::Shl) {
-                    Ok(int(number.wrap(a << count)))
+                    Ok(int(a.wrapping_shl_at(count, number)))
                 } else {
-                    // An in-range signed value shifts arithmetically and an
-                    // unsigned one, being non-negative, logically: both are
-                    // `i128`'s `>>` on the exact value.
-                    Ok(int(a >> count))
+                    Ok(int(a.shr_at(count, number)))
                 }
             }
             // `**` is refused by the type checker wherever it appears.
@@ -807,21 +823,21 @@ mod tests {
             (
                 "a".into(),
                 ConstValue::Int {
-                    value: 1,
+                    value: ConstInt::from(1),
                     number: NumberType::U8,
                 },
             ),
             (
                 "b".into(),
                 ConstValue::Int {
-                    value: -2,
+                    value: ConstInt::from(-2),
                     number: NumberType::I32,
                 },
             ),
             (
                 "c".into(),
                 ConstValue::Int {
-                    value: 3,
+                    value: ConstInt::from(3),
                     number: NumberType::U16,
                 },
             ),
@@ -837,7 +853,7 @@ mod tests {
     fn a_repeated_array_serializes_every_element() {
         let value = ConstValue::Repeat {
             value: Box::new(ConstValue::Int {
-                value: 7,
+                value: ConstInt::from(7),
                 number: NumberType::I16,
             }),
             count: 3,
@@ -847,7 +863,7 @@ mod tests {
         assert_eq!(
             value.element(2),
             Some(&ConstValue::Int {
-                value: 7,
+                value: ConstInt::from(7),
                 number: NumberType::I16
             })
         );
@@ -863,7 +879,7 @@ mod tests {
             (
                 "x".into(),
                 ConstValue::Int {
-                    value: 1,
+                    value: ConstInt::from(1),
                     number: NumberType::I64,
                 },
             ),

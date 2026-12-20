@@ -41,6 +41,7 @@
 
 pub(crate) use inference_ast::nodes::GuardedOp;
 use inference_ast::nodes::ArithMode;
+use inference_type_checker::ConstInt;
 use inference_type_checker::type_info::{GovernedOperator, NumberType, TypeInfoKind};
 use wasm_encoder::{BlockType as WasmBlockType, Function, Instruction, ValType};
 
@@ -78,13 +79,13 @@ pub(crate) struct CastFit {
 
 impl CastFit {
     /// The target's minimum, when the source type holds a value below it.
-    fn crossed_min(self) -> Option<i128> {
+    fn crossed_min(self) -> Option<ConstInt> {
         let (from, to) = (self.from.range(), self.to.range());
         (from.start() < to.start()).then_some(*to.start())
     }
 
     /// The target's maximum, when the source type holds a value above it.
-    fn crossed_max(self) -> Option<i128> {
+    fn crossed_max(self) -> Option<ConstInt> {
         let (from, to) = (self.from.range(), self.to.range());
         (from.end() > to.end()).then_some(*to.end())
     }
@@ -764,13 +765,18 @@ fn emit_cast_fit(func: &mut Function, depth: &mut u32, fit: CastFit, scratch: Gu
 /// it are `u32::MAX` and `u64::MAX`, and no source of that width exceeds them —
 /// so the constant is the bound itself, whichever signedness the comparison
 /// reads it at.
-fn emit_bound(func: &mut Function, width: GuardWidth, bound: i128) {
+fn emit_bound(func: &mut Function, width: GuardWidth, bound: ConstInt) {
+    let bound = bound.to_i128();
     func.instruction(&match width {
         GuardWidth::I32 => Instruction::I32Const(
-            i32::try_from(bound).expect("a crossed bound at i32 width is an i32 value"),
+            bound
+                .and_then(|bound| i32::try_from(bound).ok())
+                .expect("a crossed bound at i32 width is an i32 value"),
         ),
         GuardWidth::I64 => Instruction::I64Const(
-            i64::try_from(bound).expect("a crossed bound at i64 width is an i64 value"),
+            bound
+                .and_then(|bound| i64::try_from(bound).ok())
+                .expect("a crossed bound at i64 width is an i64 value"),
         ),
     });
 }
@@ -970,7 +976,8 @@ mod tests {
         use NumberType::{I8, I16, I32, I64, U8, U16, U32, U64};
         let crossed = |from, to| {
             let fit = CastFit { from, to };
-            (fit.crossed_min(), fit.crossed_max())
+            let as_i128 = |bound: Option<ConstInt>| bound.map(|bound| bound.to_i128().unwrap());
+            (as_i128(fit.crossed_min()), as_i128(fit.crossed_max()))
         };
         assert_eq!(crossed(I32, U8), (Some(0), Some(255)));
         assert_eq!(crossed(I32, I8), (Some(-128), Some(127)));

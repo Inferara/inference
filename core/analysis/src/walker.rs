@@ -7,7 +7,7 @@
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{BlockId, DefId, ExprId, NodeId, StmtId};
 use inference_ast::nodes::{ArithMode, BlockKind, Def, Expr, GuardedOp, Stmt, UnaryOperatorKind};
-use inference_type_checker::StructInfo;
+use inference_type_checker::{ConstInt, StructInfo};
 use inference_type_checker::type_info::{NumberType, TypeInfoKind};
 use inference_type_checker::typed_context::TypedContext;
 
@@ -198,14 +198,11 @@ pub(crate) fn governed_operator(ctx: &TypedContext, expr_id: ExprId) -> Option<G
 /// it here rather than restating the comparison, so the one that steps aside
 /// cannot start stepping aside for a shape the other has stopped covering.
 ///
-/// A literal too large for `i128` is out of range at every width, which is the
-/// same reading the range comparison would give if the number could be held to
-/// make it.
+/// A literal too large for [`ConstInt`] is out of range at every width, which is
+/// the same reading the range comparison would give if the number could be held
+/// to make it.
 pub(crate) fn literal_leaves_range(value: &str, number: NumberType) -> bool {
-    match value.parse::<i128>() {
-        Ok(parsed) => !number.range().contains(&parsed),
-        Err(_) => true,
-    }
+    ConstInt::parse(value).is_none_or(|parsed| !number.range().contains(&parsed))
 }
 
 /// Whether any operator an arithmetic-mode annotation could govern is written

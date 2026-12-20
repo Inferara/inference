@@ -33,6 +33,8 @@ use inference_ast::ids::TypeId;
 use inference_ast::nodes::{Expr, GuardedOp, SimpleTypeKind, TypeNode};
 use rustc_hash::FxHashMap;
 
+use crate::const_int::ConstInt;
+
 #[derive(Debug, Eq, PartialEq, Clone, Copy, Hash)]
 pub enum NumberType {
     I8,
@@ -116,20 +118,19 @@ impl NumberType {
     /// them once carried a copy of these bounds, so a width read one way in one
     /// place and another way in the next was a single typo away.
     ///
-    /// `i128` is the arithmetic they share: it holds every value of every width
-    /// here, and the products and sums of any two of them, so a fold can
-    /// compute exactly and ask this afterwards.
+    /// [`ConstInt`] is the arithmetic they share: it holds every value of
+    /// every width here, so a fold can compute exactly and ask this afterwards.
     #[must_use = "returns the range without modifying self"]
-    pub fn range(&self) -> RangeInclusive<i128> {
+    pub fn range(&self) -> RangeInclusive<ConstInt> {
         match self {
-            NumberType::I8 => i128::from(i8::MIN)..=i128::from(i8::MAX),
-            NumberType::I16 => i128::from(i16::MIN)..=i128::from(i16::MAX),
-            NumberType::I32 => i128::from(i32::MIN)..=i128::from(i32::MAX),
-            NumberType::I64 => i128::from(i64::MIN)..=i128::from(i64::MAX),
-            NumberType::U8 => i128::from(u8::MIN)..=i128::from(u8::MAX),
-            NumberType::U16 => i128::from(u16::MIN)..=i128::from(u16::MAX),
-            NumberType::U32 => i128::from(u32::MIN)..=i128::from(u32::MAX),
-            NumberType::U64 => i128::from(u64::MIN)..=i128::from(u64::MAX),
+            NumberType::I8 => ConstInt::from(i8::MIN)..=ConstInt::from(i8::MAX),
+            NumberType::I16 => ConstInt::from(i16::MIN)..=ConstInt::from(i16::MAX),
+            NumberType::I32 => ConstInt::from(i32::MIN)..=ConstInt::from(i32::MAX),
+            NumberType::I64 => ConstInt::from(i64::MIN)..=ConstInt::from(i64::MAX),
+            NumberType::U8 => ConstInt::from(u8::MIN)..=ConstInt::from(u8::MAX),
+            NumberType::U16 => ConstInt::from(u16::MIN)..=ConstInt::from(u16::MAX),
+            NumberType::U32 => ConstInt::from(u32::MIN)..=ConstInt::from(u32::MAX),
+            NumberType::U64 => ConstInt::from(u64::MIN)..=ConstInt::from(u64::MAX),
         }
     }
 
@@ -142,20 +143,6 @@ impl NumberType {
             NumberType::I16 | NumberType::U16 => 16,
             NumberType::I32 | NumberType::U32 => 32,
             NumberType::I64 | NumberType::U64 => 64,
-        }
-    }
-
-    /// `value` reduced to this type's range by two's-complement wrapping, as
-    /// the machine instruction leaves it: the low [`Self::bits`] bits, read at
-    /// this type's signedness.
-    #[must_use = "returns the wrapped value without side effects"]
-    pub fn wrap(&self, value: i128) -> i128 {
-        let modulus = 1i128 << self.bits();
-        let reduced = value.rem_euclid(modulus);
-        if self.is_signed() && reduced >= modulus / 2 {
-            reduced - modulus
-        } else {
-            reduced
         }
     }
 
@@ -689,18 +676,20 @@ fn extract_array_size_from_arena(arena: &AstArena, size_expr_id: inference_ast::
 #[cfg(test)]
 mod tests {
     use super::NumberType;
+    use crate::const_int::ConstInt;
 
     #[test]
     fn wrap_reduces_into_every_width() {
-        assert_eq!(NumberType::I8.wrap(128), -128);
-        assert_eq!(NumberType::I8.wrap(-129), 127);
-        assert_eq!(NumberType::U8.wrap(256), 0);
-        assert_eq!(NumberType::U32.wrap(-1), i128::from(u32::MAX));
+        let wrap = |number: NumberType, value: i128| ConstInt::from(value).wrap_into(number);
+        assert_eq!(wrap(NumberType::I8, 128), ConstInt::from(-128));
+        assert_eq!(wrap(NumberType::I8, -129), ConstInt::from(127));
+        assert_eq!(wrap(NumberType::U8, 256), ConstInt::from(0));
+        assert_eq!(wrap(NumberType::U32, -1), ConstInt::from(u32::MAX));
         assert_eq!(
-            NumberType::I64.wrap(i128::from(i64::MAX) + 1),
-            i128::from(i64::MIN)
+            wrap(NumberType::I64, i128::from(i64::MAX) + 1),
+            ConstInt::from(i64::MIN)
         );
-        assert_eq!(NumberType::U64.wrap(-1), i128::from(u64::MAX));
+        assert_eq!(wrap(NumberType::U64, -1), ConstInt::from(u64::MAX));
     }
 
     /// [`NumberType::range`] is the machine range of the type it names.
@@ -730,12 +719,13 @@ mod tests {
             let range = number.range();
             assert_eq!(
                 (*range.start(), *range.end()),
-                (min, max),
+                (ConstInt::from(min), ConstInt::from(max)),
                 "range of `{}`",
                 number.as_str()
             );
-            assert!(!range.contains(&(min - 1)), "`{}` below", number.as_str());
-            assert!(!range.contains(&(max + 1)), "`{}` above", number.as_str());
+            let (below, above) = (ConstInt::from(min - 1), ConstInt::from(max + 1));
+            assert!(!range.contains(&below), "`{}` below", number.as_str());
+            assert!(!range.contains(&above), "`{}` above", number.as_str());
         }
     }
 }

@@ -266,7 +266,7 @@ use inference_ast::nodes::{
 use inference_fn_key::{FnKey, merged_name};
 use inference_hassert::{HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HTerm};
 use inference_type_checker::module_consts::ConstValue;
-use inference_type_checker::{ExternIndex, ExternKind};
+use inference_type_checker::{ConstInt, ExternIndex, ExternKind};
 use inference_type_checker::type_info::{CastKind, NumberType, TypeInfo, TypeInfoKind};
 use inference_type_checker::typed_context::TypedContext;
 use rustc_hash::FxHashMap;
@@ -2179,7 +2179,8 @@ impl<'a> SpecFnTranslator<'a> {
                     let Some(k) = self.fold_const_index(index) else {
                         return Some((value, reached, taken));
                     };
-                    let Some(element) = u32::try_from(k).ok().and_then(|p| value.element(p)) else {
+                    let position = k.to_u128().and_then(|p| u32::try_from(p).ok());
+                    let Some(element) = position.and_then(|p| value.element(p)) else {
                         let _ = self.reject_out_of_bounds(index, k, len as usize);
                         return None;
                     };
@@ -3846,7 +3847,8 @@ impl<'a> SpecFnTranslator<'a> {
                 let len = children.len();
                 match self.fold_const_index(index) {
                     Some(k) => {
-                        let position = usize::try_from(k).ok().filter(|p| *p < len);
+                        let position = k.to_u128().and_then(|p| usize::try_from(p).ok());
+                        let position = position.filter(|p| *p < len);
                         let Some(position) = position else {
                             return self.reject_out_of_bounds(index, k, len);
                         };
@@ -3862,7 +3864,12 @@ impl<'a> SpecFnTranslator<'a> {
     /// direct-literal index, at the folded-constant path `A037`'s pattern
     /// cannot see — and the no-analysis code generation paths make this the
     /// only guard for either spelling.
-    fn reject_out_of_bounds(&mut self, index: ExprId, k: i128, len: usize) -> Option<ChainValue> {
+    fn reject_out_of_bounds(
+        &mut self,
+        index: ExprId,
+        k: ConstInt,
+        len: usize,
+    ) -> Option<ChainValue> {
         self.error(
             PCode::P014,
             self.arena[index].location,
@@ -4528,8 +4535,8 @@ impl<'a> SpecFnTranslator<'a> {
     /// The result is the number the source names, read at its recorded type's
     /// signedness — not the bit pattern the term language carries it at, under
     /// which an unsigned index would fold to a negative number no reader could
-    /// find in the program. `i128` holds every width at either reading, so no
-    /// intermediate result wraps unseen.
+    /// find in the program. [`ConstInt`] holds every width at either reading,
+    /// so no intermediate result wraps unseen.
     ///
     /// An operation whose result leaves the width the source computes it at
     /// stays unfolded, as does one with no total reading (division by zero, and
@@ -4538,7 +4545,7 @@ impl<'a> SpecFnTranslator<'a> {
     /// answer there: the index becomes a closed term the assertion language
     /// evaluates at the source's own width, wrapping exactly where the source
     /// wraps.
-    fn fold_const_index(&self, index: ExprId) -> Option<i128> {
+    fn fold_const_index(&self, index: ExprId) -> Option<ConstInt> {
         // The grouping forms fold through: an index is evaluated at the source's
         // own machine width whichever spelling encloses it, so a `wrapping(…)`
         // around a constant index names the same element a bare one does. The
@@ -4571,8 +4578,8 @@ impl<'a> SpecFnTranslator<'a> {
                     OperatorKind::Add => left.checked_add(right),
                     OperatorKind::Sub => left.checked_sub(right),
                     OperatorKind::Mul => left.checked_mul(right),
-                    OperatorKind::Div => left.checked_div(right),
-                    OperatorKind::Mod => left.checked_rem(right),
+                    OperatorKind::Div => left.div_trunc(right),
+                    OperatorKind::Mod => left.rem_trunc(right),
                     _ => None,
                 }?;
                 self.at_source_width(index, folded)
@@ -4582,7 +4589,7 @@ impl<'a> SpecFnTranslator<'a> {
                 op: UnaryOperatorKind::Neg,
             } => {
                 let value = self.fold_const_index(*expr)?;
-                self.at_source_width(index, value.checked_neg()?)
+                self.at_source_width(index, -value)
             }
             _ => None,
         }
@@ -4591,7 +4598,7 @@ impl<'a> SpecFnTranslator<'a> {
     /// A folded value, kept only when the width the source computes it at can
     /// name it — an expression the checker left untyped names nothing, so it
     /// does not fold either.
-    fn at_source_width(&self, expr: ExprId, value: i128) -> Option<i128> {
+    fn at_source_width(&self, expr: ExprId, value: ConstInt) -> Option<ConstInt> {
         let Some(TypeInfoKind::Number(width)) =
             self.ctx.get_node_typeinfo(node_expr(expr)).map(|t| t.kind)
         else {
@@ -5291,10 +5298,18 @@ fn relop(ty: HNumType, op: HRelop, l: HTerm, r: HTerm) -> HTerm {
 #[allow(clippy::cast_possible_truncation)]
 fn const_scalar_term(value: &ConstValue) -> HTerm {
     HTerm::Const(match value {
-        ConstValue::Int { value, number } => match number {
-            NumberType::I64 | NumberType::U64 => HConst::I64(*value as i64),
-            _ => HConst::I32(*value as i64 as i32),
-        },
+        ConstValue::Int { value, number } => {
+            let (low, _) = value.twos_complement_halves();
+            match number {
+                NumberType::I64 | NumberType::U64 => HConst::I64(low.cast_signed()),
+                NumberType::I8
+                | NumberType::I16
+                | NumberType::I32
+                | NumberType::U8
+                | NumberType::U16
+                | NumberType::U32 => HConst::I32((low as u32).cast_signed()),
+            }
+        }
         ConstValue::Bool(value) => HConst::I32(i32::from(*value)),
         ConstValue::Enum { tag } => HConst::I32(tag.cast_signed()),
         ConstValue::Array(_) | ConstValue::Repeat { .. } | ConstValue::Struct(_) => {
@@ -5413,16 +5428,16 @@ fn number_const(width: NumberType, value: &str) -> HConst {
 /// encoding carries it, which for an unsigned width is a different number with
 /// the same bit pattern — the constant to compute with, never the one to name
 /// back to the author.
-fn number_value(width: NumberType, value: &str) -> i128 {
+fn number_value(width: NumberType, value: &str) -> ConstInt {
     match width {
         NumberType::I8 | NumberType::I16 | NumberType::I32 => {
-            i128::from(parse_at::<i32>(value, width))
+            ConstInt::from(parse_at::<i32>(value, width))
         }
-        NumberType::U8 => i128::from(parse_at::<u8>(value, width)),
-        NumberType::U16 => i128::from(parse_at::<u16>(value, width)),
-        NumberType::U32 => i128::from(parse_at::<u32>(value, width)),
-        NumberType::I64 => i128::from(parse_at::<i64>(value, width)),
-        NumberType::U64 => i128::from(parse_at::<u64>(value, width)),
+        NumberType::U8 => ConstInt::from(parse_at::<u8>(value, width)),
+        NumberType::U16 => ConstInt::from(parse_at::<u16>(value, width)),
+        NumberType::U32 => ConstInt::from(parse_at::<u32>(value, width)),
+        NumberType::I64 => ConstInt::from(parse_at::<i64>(value, width)),
+        NumberType::U64 => ConstInt::from(parse_at::<u64>(value, width)),
     }
 }
 
@@ -5432,7 +5447,7 @@ fn number_value(width: NumberType, value: &str) -> i128 {
 ///
 /// The bounds are the type's own, so a value this pass folds and a literal the
 /// analysis rules measure are held against one table.
-fn width_names(width: NumberType, value: i128) -> bool {
+fn width_names(width: NumberType, value: ConstInt) -> bool {
     width.range().contains(&value)
 }
 
@@ -5886,12 +5901,12 @@ fn exist_agg_value(
 /// A stored constant read back as the number its type names. An unsigned
 /// constant rides in the term language at its signed bit pattern, so reading it
 /// as the source spelled it undoes that reinterpretation.
-fn const_value(constant: HConst, unsigned: bool) -> i128 {
+fn const_value(constant: HConst, unsigned: bool) -> ConstInt {
     match (constant, unsigned) {
-        (HConst::I32(v), false) => i128::from(v),
-        (HConst::I32(v), true) => i128::from(v.cast_unsigned()),
-        (HConst::I64(v), false) => i128::from(v),
-        (HConst::I64(v), true) => i128::from(v.cast_unsigned()),
+        (HConst::I32(v), false) => ConstInt::from(v),
+        (HConst::I32(v), true) => ConstInt::from(v.cast_unsigned()),
+        (HConst::I64(v), false) => ConstInt::from(v),
+        (HConst::I64(v), true) => ConstInt::from(v.cast_unsigned()),
     }
 }
 
@@ -6185,42 +6200,52 @@ mod tests {
     #[test]
     fn a_literal_reads_one_way_as_a_term_and_another_as_a_number() {
         assert_eq!(number_const(NumberType::U32, "4294967295"), HConst::I32(-1));
-        assert_eq!(number_value(NumberType::U32, "4294967295"), 4_294_967_295);
+        assert_eq!(
+            number_value(NumberType::U32, "4294967295").to_i128(),
+            Some(4_294_967_295)
+        );
         assert_eq!(
             number_const(NumberType::U32, "2147483648"),
             HConst::I32(i32::MIN)
         );
-        assert_eq!(number_value(NumberType::U32, "2147483648"), 2_147_483_648);
+        assert_eq!(
+            number_value(NumberType::U32, "2147483648").to_i128(),
+            Some(2_147_483_648)
+        );
         assert_eq!(
             number_const(NumberType::U64, "18446744073709551615"),
             HConst::I64(-1)
         );
         assert_eq!(
-            number_value(NumberType::U64, "18446744073709551615"),
-            i128::from(u64::MAX)
+            number_value(NumberType::U64, "18446744073709551615").to_i128(),
+            Some(i128::from(u64::MAX))
         );
         // Signed widths and the small unsigned widths read alike both ways.
         assert_eq!(
-            number_value(NumberType::I32, "-2147483648"),
-            i128::from(i32::MIN)
+            number_value(NumberType::I32, "-2147483648").to_i128(),
+            Some(i128::from(i32::MIN))
         );
         assert_eq!(
-            number_value(NumberType::I64, "-9223372036854775808"),
-            i128::from(i64::MIN)
+            number_value(NumberType::I64, "-9223372036854775808").to_i128(),
+            Some(i128::from(i64::MIN))
         );
-        assert_eq!(number_value(NumberType::U8, "255"), 255);
-        assert_eq!(number_value(NumberType::U16, "65535"), 65535);
+        assert_eq!(number_value(NumberType::U8, "255").to_i128(), Some(255));
+        assert_eq!(
+            number_value(NumberType::U16, "65535").to_i128(),
+            Some(65535)
+        );
     }
 
     /// The same reinterpretation in reverse, for a constant already stored as a
     /// term: it reads back at the signedness of the type that named it.
     #[test]
     fn a_stored_constant_reads_back_at_its_declared_signedness() {
-        assert_eq!(const_value(HConst::I32(-1), true), i128::from(u32::MAX));
-        assert_eq!(const_value(HConst::I32(-1), false), -1);
-        assert_eq!(const_value(HConst::I64(-1), true), i128::from(u64::MAX));
-        assert_eq!(const_value(HConst::I64(-1), false), -1);
-        assert_eq!(const_value(HConst::I32(255), true), 255);
+        let read = |constant, unsigned| const_value(constant, unsigned).to_i128();
+        assert_eq!(read(HConst::I32(-1), true), Some(i128::from(u32::MAX)));
+        assert_eq!(read(HConst::I32(-1), false), Some(-1));
+        assert_eq!(read(HConst::I64(-1), true), Some(i128::from(u64::MAX)));
+        assert_eq!(read(HConst::I64(-1), false), Some(-1));
+        assert_eq!(read(HConst::I32(255), true), Some(255));
     }
 
     /// Each width's parse is an invariant too: the literal-range rule accepted
@@ -6294,12 +6319,13 @@ mod tests {
             let name = number.as_str();
             assert!(width_names(*number, *range.start()), "`{name}` minimum");
             assert!(width_names(*number, *range.end()), "`{name}` maximum");
+            let one = ConstInt::from(1);
             assert!(
-                !width_names(*number, *range.start() - 1),
+                !width_names(*number, range.start().checked_sub(one).unwrap()),
                 "`{name}` below its minimum"
             );
             assert!(
-                !width_names(*number, *range.end() + 1),
+                !width_names(*number, range.end().checked_add(one).unwrap()),
                 "`{name}` above its maximum"
             );
         }

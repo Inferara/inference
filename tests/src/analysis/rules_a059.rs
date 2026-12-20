@@ -69,10 +69,10 @@ mod analysis_rules_tests {
                 } => Some(Finding {
                     expression: expression.clone(),
                     operand_source: operand_source.clone(),
-                    value: *value,
+                    value: value.to_i128().expect("a folded value fits i128"),
                     from: *from,
                     to: *to,
-                    wrapped: *wrapped,
+                    wrapped: wrapped.to_i128().expect("a wrapped value fits i128"),
                     located: source
                         [location.offset_start as usize..location.offset_end as usize]
                         .to_string(),
