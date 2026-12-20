@@ -868,6 +868,32 @@ impl Compiler {
         }
     }
 
+    /// Records the refusal of a 128-bit integer at `location` and reports
+    /// whether `number` is one; every narrower type answers `false`.
+    ///
+    /// A 128-bit integer has no single WebAssembly value type, and the two-word
+    /// lowering it needs does not exist yet, so a site that would lower one
+    /// asks this before it emits anything.
+    fn refuse_wide_integer(&mut self, number: NumberType, location: Location) -> bool {
+        match number {
+            NumberType::I128 | NumberType::U128 => {
+                self.poison(CodegenError::WideIntegerNotLowered {
+                    ty: number.as_str(),
+                    location: Some(location),
+                });
+                true
+            }
+            NumberType::I8
+            | NumberType::I16
+            | NumberType::I32
+            | NumberType::I64
+            | NumberType::U8
+            | NumberType::U16
+            | NumberType::U32
+            | NumberType::U64 => false,
+        }
+    }
+
     /// Records a refusal raised where the lowering recursion cannot return one.
     ///
     /// The first error wins: once set, every lowering entry point returns without
@@ -1011,6 +1037,12 @@ impl Compiler {
                 rule,
                 location: Some(location),
             },
+            CodegenError::WideIntegerNotLowered { ty, location: None } => {
+                CodegenError::WideIntegerNotLowered {
+                    ty,
+                    location: Some(location),
+                }
+            }
             other => other,
         }
     }
@@ -1697,6 +1729,12 @@ impl Compiler {
                 }
             }
             TypeNode::Simple(SimpleTypeKind::I64 | SimpleTypeKind::U64) => Ok(Some(ValType::I64)),
+            TypeNode::Simple(kind @ (SimpleTypeKind::I128 | SimpleTypeKind::U128)) => {
+                Err(CodegenError::WideIntegerNotLowered {
+                    ty: kind.as_str(),
+                    location: Some(arena[ty_id].location),
+                })
+            }
             TypeNode::Generic { base, params } => {
                 Err(Self::refuse_type_application(arena, ty_id, *base, params))
             }
@@ -1910,6 +1948,11 @@ impl Compiler {
                 NumberType::U32 => AbiType::U32,
                 NumberType::I64 => AbiType::I64,
                 NumberType::U64 => AbiType::U64,
+                // No description of the two-word lowering exists yet, and
+                // `val_type_from_type_id` refuses the type before any export
+                // reaches this; declining is the fail-closed answer for a
+                // caller that asks anyway.
+                NumberType::I128 | NumberType::U128 => return None,
             }),
             TypeInfoKind::Array(element, len) => Some(AbiType::Array {
                 elem: Box::new(Self::abi_type_from_kind(&element.kind, ctx, module_path)?),
@@ -2216,7 +2259,9 @@ impl Compiler {
                         &TypeInfo::from_type_id(arena, *ty).kind,
                         ctx,
                         module_path,
-                    )? {
+                    )
+                    .map_err(|e| Self::at(e, arg.location))?
+                    {
                         self.compound_params.insert(arg_name);
                         self.has_memory = true;
                     }
@@ -2402,7 +2447,7 @@ impl Compiler {
             &mut local_idx,
             choice_plan,
             choice_suffix_base,
-        );
+        )?;
 
         // The layout gate must read the very scope call lowering will read, so
         // the input borrows `self`; the result lands in `self.frame_layout`
@@ -2874,20 +2919,29 @@ impl Compiler {
         local_idx: &mut u32,
         choice_plan: Option<&ChoicePlan>,
         choice_suffix_base: u32,
-    ) {
+    ) -> Result<(), CodegenError> {
+        let mut refusal = None;
         Self::walk_statements(arena, block_id, &mut |arena, stmt_id| {
+            if refusal.is_some() {
+                return;
+            }
             match &arena[stmt_id].kind {
                 Stmt::ConstDef(const_def_id) => {
                     if let Def::Constant { name, .. } = &arena[*const_def_id].kind {
                         let const_name = arena[*name].name.clone();
-                        let val_type = match ctx
+                        let kind = ctx
                             .get_node_typeinfo(NodeId::Def(*const_def_id))
                             .expect("Constant definition must have a type info")
-                            .kind
-                        {
-                            TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => ValType::I64,
-                            // Explicit: enums are i32 tags; keep visible if the catch-all changes.
-                            _ => ValType::I32,
+                            .kind;
+                        let val_type = match Self::binding_local_type(&kind) {
+                            Ok(val_type) => val_type,
+                            Err(ty) => {
+                                refusal = Some(CodegenError::WideIntegerNotLowered {
+                                    ty,
+                                    location: Some(arena[*const_def_id].location),
+                                });
+                                return;
+                            }
                         };
                         let prev = locals_map.insert(const_name.clone(), (*local_idx, val_type));
                         assert!(
@@ -2901,14 +2955,19 @@ impl Compiler {
                 }
                 Stmt::VarDef { name, value, .. } => {
                     let var_name = arena[*name].name.clone();
-                    let val_type = match ctx
+                    let kind = ctx
                         .get_node_typeinfo(NodeId::Stmt(stmt_id))
                         .expect("Variable definition must have type info")
-                        .kind
-                    {
-                        TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => ValType::I64,
-                        // Explicit: enums are i32 tags; keep visible if the catch-all changes.
-                        _ => ValType::I32,
+                        .kind;
+                    let val_type = match Self::binding_local_type(&kind) {
+                        Ok(val_type) => val_type,
+                        Err(ty) => {
+                            refusal = Some(CodegenError::WideIntegerNotLowered {
+                                ty,
+                                location: Some(arena[stmt_id].location),
+                            });
+                            return;
+                        }
                     };
                     // A named scalar choice aliases its appended choice
                     // parameter; no fresh local is allocated and the index
@@ -2945,6 +3004,30 @@ impl Compiler {
                 _ => {}
             }
         });
+        refusal.map_or(Ok(()), Err)
+    }
+
+    /// The WebAssembly local a `let` or `const` binding of `kind` is held in,
+    /// or the name of the 128-bit integer type that has no such local.
+    ///
+    /// Every kind but a 64-bit or 128-bit integer is held in an `i32` local:
+    /// the narrower integers and `bool` as their value, an enum as its tag, and
+    /// a struct or an array as the address of its frame slot.
+    fn binding_local_type(kind: &TypeInfoKind) -> Result<ValType, &'static str> {
+        match kind {
+            TypeInfoKind::Number(number) => match number {
+                NumberType::I64 | NumberType::U64 => Ok(ValType::I64),
+                NumberType::I128 | NumberType::U128 => Err(number.as_str()),
+                NumberType::I8
+                | NumberType::I16
+                | NumberType::I32
+                | NumberType::U8
+                | NumberType::U16
+                | NumberType::U32 => Ok(ValType::I32),
+            },
+            // Explicit: enums are i32 tags; keep visible if the catch-all changes.
+            _ => Ok(ValType::I32),
+        }
     }
 
     /// Applies `visit` to every expression a statement of `block_id` holds
@@ -4005,7 +4088,8 @@ impl Compiler {
                         struct_offsets,
                         current_offset,
                         module_path,
-                    )?;
+                    )
+                    .map_err(|error| Self::at(error, arena[stmt_id].location))?;
                 }
                 Stmt::ConstDef(const_def_id) => {
                     if let Def::Constant { name, .. } = &arena[*const_def_id].kind {
@@ -4021,7 +4105,8 @@ impl Compiler {
                             struct_offsets,
                             current_offset,
                             module_path,
-                        )?;
+                        )
+                        .map_err(|error| Self::at(error, arena[*const_def_id].location))?;
                     }
                 }
                 other => match Self::nested_blocks(other) {
@@ -4560,8 +4645,14 @@ impl Compiler {
             self.func().instruction(&Instruction::I32Const(address));
         } else {
             cov_mark::hit!(wasm_codegen_module_const_scalar_read);
-            let instruction = Self::scalar_const_instruction(value);
-            self.func().instruction(&instruction);
+            match Self::scalar_const_instruction(value) {
+                Ok(instruction) => {
+                    self.func().instruction(&instruction);
+                }
+                // `lower_expression`'s 128-bit gate refuses the read before
+                // dispatching here; the arm exists because the match is exhaustive.
+                Err(ty) => self.poison(CodegenError::WideIntegerNotLowered { ty, location }),
+            }
         }
     }
 
@@ -4569,23 +4660,29 @@ impl Compiler {
     /// bits of its two's-complement representation, which is sign-extended for
     /// a signed sub-word type and zero-extended for an unsigned one because the
     /// value is in its type's range.
+    ///
+    /// A 128-bit constant is no single immediate; its type's name comes back
+    /// as the error, for the caller to refuse.
     #[allow(clippy::cast_possible_truncation)]
-    fn scalar_const_instruction(value: &ConstValue) -> Instruction<'static> {
+    fn scalar_const_instruction(value: &ConstValue) -> Result<Instruction<'static>, &'static str> {
         match value {
             ConstValue::Int { value, number } => {
                 let (low, _) = value.twos_complement_halves();
                 match number {
-                    NumberType::I64 | NumberType::U64 => Instruction::I64Const(low.cast_signed()),
+                    NumberType::I64 | NumberType::U64 => {
+                        Ok(Instruction::I64Const(low.cast_signed()))
+                    }
                     NumberType::I8
                     | NumberType::I16
                     | NumberType::I32
                     | NumberType::U8
                     | NumberType::U16
-                    | NumberType::U32 => Instruction::I32Const((low as u32).cast_signed()),
+                    | NumberType::U32 => Ok(Instruction::I32Const((low as u32).cast_signed())),
+                    NumberType::I128 | NumberType::U128 => Err(number.as_str()),
                 }
             }
-            ConstValue::Bool(value) => Instruction::I32Const(i32::from(*value)),
-            ConstValue::Enum { tag } => Instruction::I32Const(tag.cast_signed()),
+            ConstValue::Bool(value) => Ok(Instruction::I32Const(i32::from(*value))),
+            ConstValue::Enum { tag } => Ok(Instruction::I32Const(tag.cast_signed())),
             ConstValue::Array(_) | ConstValue::Repeat { .. } | ConstValue::Struct(_) => {
                 unreachable!("a compound constant is read through its address")
             }
@@ -4759,6 +4856,16 @@ impl Compiler {
         enclosing_var_name: Option<&str>,
     ) {
         if self.poisoned.is_some() {
+            return;
+        }
+        // A 128-bit value has no single WebAssembly value type, so no
+        // expression producing one is lowered, whatever its shape.
+        if let Some(TypeInfo {
+            kind: TypeInfoKind::Number(number),
+            ..
+        }) = ctx.get_node_typeinfo(NodeId::Expr(expr_id))
+            && self.refuse_wide_integer(number, arena[expr_id].location)
+        {
             return;
         }
         let expr_kind = arena[expr_id].kind.clone();
@@ -5068,6 +5175,12 @@ impl Compiler {
                     TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => {
                         cov_mark::hit!(wasm_codegen_emit_uzumaki_i64);
                         self.emit_uzumaki(UZUMAKI_I64_OPCODE);
+                    }
+                    // The expression-level 128-bit gate above refuses the draw
+                    // first; the arm exists because the match is exhaustive.
+                    TypeInfoKind::Number(number @ (NumberType::I128 | NumberType::U128)) => {
+                        self.refuse_wide_integer(*number, arena[expr_id].location);
+                        return;
                     }
                     TypeInfoKind::Array(elem_type, length) => {
                         cov_mark::hit!(wasm_codegen_emit_array_uzumaki);
@@ -6490,7 +6603,11 @@ impl Compiler {
         matches!(
             kind,
             TypeInfoKind::Number(
-                NumberType::U8 | NumberType::U16 | NumberType::U32 | NumberType::U64
+                NumberType::U8
+                    | NumberType::U16
+                    | NumberType::U32
+                    | NumberType::U64
+                    | NumberType::U128
             )
         )
     }
@@ -7576,6 +7693,10 @@ impl Compiler {
             ),
         };
         let (from, to) = (number_at(operand), number_at(expr_id));
+        let location = arena[expr_id].location;
+        if self.refuse_wide_integer(from, location) || self.refuse_wide_integer(to, location) {
+            return;
+        }
         let (from_kind, to_kind) = (TypeInfoKind::Number(from), TypeInfoKind::Number(to));
 
         self.lower_expression(arena, operand, ctx, None);
@@ -7762,6 +7883,11 @@ impl Compiler {
                 };
                 self.func()
                     .instruction(&Instruction::I64Const(val.cast_signed()));
+            }
+            // `lower_expression`'s 128-bit gate refuses the literal before
+            // dispatching here; the arm exists because the match is exhaustive.
+            TypeInfoKind::Number(number @ (NumberType::I128 | NumberType::U128)) => {
+                self.refuse_wide_integer(number, arena[expr_id].location);
             }
             ref other => {
                 cov_mark::hit!(wasm_codegen_number_literal_rejected);
@@ -11855,5 +11981,69 @@ fn f(p: S, q: S) -> i32 {{
             .exports
             .push(("orphan".to_string(), ExportKind::Func, 0));
         drop(compiler.export_signatures());
+    }
+
+    /// The export description declines a 128-bit integer, alone or as an array
+    /// element, and describes every narrower one: no description of the
+    /// two-word lowering exists yet (#559).
+    #[test]
+    fn abi_type_from_kind_declines_only_the_wide_integers() {
+        let (ctx, _) = typed_body_of_f("fn f() {}");
+        for &number in NumberType::ALL {
+            let kind = TypeInfoKind::Number(number);
+            let element = TypeInfo {
+                kind: kind.clone(),
+                type_params: vec![],
+            };
+            let array = TypeInfoKind::Array(Box::new(element), 2);
+            let described = Compiler::abi_type_from_kind(&kind, &ctx, &[]);
+            let array_described = Compiler::abi_type_from_kind(&array, &ctx, &[]);
+            if number.bits() == 128 {
+                assert_eq!(described, None, "{number:?}");
+                assert_eq!(array_described, None, "[{number:?}; 2]");
+            } else {
+                assert!(described.is_some(), "{number:?}");
+                assert!(array_described.is_some(), "[{number:?}; 2]");
+            }
+        }
+    }
+
+    /// A `let` or `const` of a 128-bit type has no WebAssembly local, and the
+    /// refusal names the type; every other integer has one at its machine width.
+    #[test]
+    fn a_binding_of_a_wide_integer_has_no_local() {
+        for &number in NumberType::ALL {
+            let local = Compiler::binding_local_type(&TypeInfoKind::Number(number));
+            let want = match number.bits() {
+                128 => Err(number.as_str()),
+                64 => Ok(ValType::I64),
+                _ => Ok(ValType::I32),
+            };
+            assert_eq!(local, want, "{number:?}");
+        }
+    }
+
+    /// A scalar module constant of a 128-bit type is no single immediate, at
+    /// either end of its range.
+    #[test]
+    fn a_wide_scalar_constant_is_no_single_immediate() {
+        for number in [NumberType::I128, NumberType::U128] {
+            for value in [*number.range().start(), *number.range().end()] {
+                let constant = ConstValue::Int { value, number };
+                assert_eq!(
+                    Compiler::scalar_const_instruction(&constant).err(),
+                    Some(number.as_str()),
+                    "{value} at {number:?}"
+                );
+            }
+        }
+        let narrow = ConstValue::Int {
+            value: u64::MAX.into(),
+            number: NumberType::U64,
+        };
+        assert!(matches!(
+            Compiler::scalar_const_instruction(&narrow),
+            Ok(Instruction::I64Const(-1))
+        ));
     }
 }

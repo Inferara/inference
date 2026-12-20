@@ -17,7 +17,9 @@ use crate::utils::build_ast;
 use inference_type_checker::TypeCheckerBuilder;
 use inference_type_checker::typed_context::TypedContext;
 
-const WIDTHS: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
+const WIDTHS: [&str; 10] = [
+    "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+];
 
 fn type_check(source: &str) -> anyhow::Result<TypedContext> {
     let arena = build_ast(source.to_string());

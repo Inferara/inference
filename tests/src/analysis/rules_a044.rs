@@ -387,4 +387,49 @@ mod analysis_rules_tests {
         );
         assert_eq!(diag.rule_id(), "A044");
     }
+
+    /// At both 128-bit types, a count of 128 is the first one out of range in
+    /// either direction, 127 is the last one in, and the message states the
+    /// 128-bit count range.
+    #[test]
+    fn a044_128_bit_shift_counts_at_the_width_boundary() {
+        for ty in ["u128", "i128"] {
+            for op in ["<<", ">>"] {
+                let shift = |count: &str| {
+                    format!("fn f(x: {ty}) -> {ty} {{ return x {op} {count}; }}")
+                };
+                assert_eq!(count_a044(&shift("128")), 1, "{ty} {op} 128");
+                assert_eq!(count_a044(&shift("200")), 1, "{ty} {op} 200");
+                assert_eq!(count_a044(&shift("-1")), 1, "{ty} {op} -1");
+                assert_eq!(count_a044(&shift("127")), 0, "{ty} {op} 127");
+                assert_eq!(count_a044(&shift("64")), 0, "{ty} {op} 64");
+                assert_eq!(count_a044(&shift("0")), 0, "{ty} {op} 0");
+                let diag = a044_diag(&shift("128"));
+                assert!(
+                    matches!(
+                        &diag,
+                        AnalysisDiagnostic::ShiftCountOutOfRange { value, type_name, max, .. }
+                            if value == "128" && type_name == ty && *max == 127
+                    ),
+                    "expected A044 with value 128, type {ty}, max 127, got: {diag}"
+                );
+                assert!(diag.to_string().contains("0..=127"), "{diag}");
+            }
+        }
+    }
+
+    /// The count that is out of range at 64 bits is in range at 128: the width
+    /// is the operand's, and a widening `as` changes it.
+    #[test]
+    fn a044_widening_to_128_bits_moves_the_boundary() {
+        assert_eq!(count_a044("fn f(x: u64) -> u64 { return x << 64; }"), 1);
+        assert_eq!(
+            count_a044("fn f(x: u64) -> u128 { return (x as u128) << 64; }"),
+            0
+        );
+        assert_eq!(
+            count_a044("fn f(x: u64) -> u128 { return (x as u128) << 128; }"),
+            1
+        );
+    }
 }

@@ -1245,3 +1245,82 @@ mod cast_in_spec_body {
         assert_eq!(message.lines().count(), 1, "one diagnostic, no trailing P002: {message}");
     }
 }
+
+/// A 128-bit integer in a signature, written directly or inside a compound
+/// type, is refused by code generation with the #559 diagnostic rather than
+/// lowered as something narrower. The type checker and analysis accept every
+/// row, so these run analysis, as a real build does: a rule that started owning
+/// one of them would report it in its own words and turn the row red.
+mod wide_integers_in_signatures {
+    use super::assert_codegen_rejects_with_analysis;
+
+    /// The head of the refusal for `ty` at `at`.
+    fn refusal(at: &str, ty: &str) -> String {
+        format!("{at}: `{ty}` cannot be lowered to WebAssembly yet")
+    }
+
+    /// An `external fn` bound to a library names its 128-bit parameter or
+    /// result where it is written, for both types; the import is refused
+    /// though nothing calls it, since it is emitted all the same.
+    #[test]
+    fn an_extern_with_a_128_bit_parameter_or_result_is_refused() {
+        for ty in ["u128", "i128"] {
+            assert_codegen_rejects_with_analysis(
+                &format!(
+                    "external fn h(a: {ty}) -> i32; use {{ h }} from lib; \
+                     pub fn main() -> i32 {{ return 1; }}"
+                ),
+                &refusal("1:18", ty),
+            );
+            assert_codegen_rejects_with_analysis(
+                &format!(
+                    "external fn h(a: i32) -> {ty}; use {{ h }} from lib; \
+                     pub fn main() -> i32 {{ return 1; }}"
+                ),
+                &refusal("1:26", ty),
+            );
+        }
+    }
+
+    /// An array of 128-bit integers would cross the boundary as an `i32`
+    /// address, the way every array does, but its element has no value type
+    /// to read through that address with, so the import is refused for the
+    /// element, at the element's own position.
+    #[test]
+    fn an_extern_taking_an_array_of_128_bit_integers_is_refused() {
+        for ty in ["u128", "i128"] {
+            assert_codegen_rejects_with_analysis(
+                &format!(
+                    "external fn h(a: [{ty}; 2]) -> i32; use {{ h }} from lib; \
+                     pub fn main() -> i32 {{ return 1; }}"
+                ),
+                &refusal("1:19", ty),
+            );
+        }
+    }
+
+    /// An exported function with a 128-bit parameter, result or array
+    /// parameter, and with a struct parameter holding a 128-bit field, whose
+    /// layout refusal is reported at the parameter.
+    #[test]
+    fn an_exported_function_with_a_128_bit_signature_is_refused() {
+        for ty in ["u128", "i128"] {
+            assert_codegen_rejects_with_analysis(
+                &format!("pub fn g(a: {ty}) -> i32 {{ return 1; }}"),
+                &refusal("1:13", ty),
+            );
+            assert_codegen_rejects_with_analysis(
+                &format!("pub fn g() -> {ty} {{ return 1; }}"),
+                &refusal("1:15", ty),
+            );
+            assert_codegen_rejects_with_analysis(
+                &format!("pub fn g(a: [{ty}; 2]) -> i32 {{ return 1; }}"),
+                &refusal("1:14", ty),
+            );
+            assert_codegen_rejects_with_analysis(
+                &format!("struct S {{ v: {ty}; }} pub fn g(s: S) -> i32 {{ return 1; }}"),
+                &refusal("1:32", ty),
+            );
+        }
+    }
+}

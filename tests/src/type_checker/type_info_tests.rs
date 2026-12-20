@@ -60,10 +60,12 @@ mod type_info_predicates {
             NumberType::I16,
             NumberType::I32,
             NumberType::I64,
+            NumberType::I128,
             NumberType::U8,
             NumberType::U16,
             NumberType::U32,
             NumberType::U64,
+            NumberType::U128,
         ];
 
         for kind in numeric_kinds {
@@ -417,10 +419,12 @@ mod display {
             (NumberType::I16, "i16"),
             (NumberType::I32, "i32"),
             (NumberType::I64, "i64"),
+            (NumberType::I128, "i128"),
             (NumberType::U8, "u8"),
             (NumberType::U16, "u16"),
             (NumberType::U32, "u32"),
             (NumberType::U64, "u64"),
+            (NumberType::U128, "u128"),
         ];
 
         for (kind, expected) in cases {
@@ -613,15 +617,17 @@ mod number_type_methods {
 
     #[test]
     fn test_all_contains_all_variants() {
-        assert_eq!(NumberType::ALL.len(), 8);
+        assert_eq!(NumberType::ALL.len(), 10);
         assert!(NumberType::ALL.contains(&NumberType::I8));
         assert!(NumberType::ALL.contains(&NumberType::I16));
         assert!(NumberType::ALL.contains(&NumberType::I32));
         assert!(NumberType::ALL.contains(&NumberType::I64));
+        assert!(NumberType::ALL.contains(&NumberType::I128));
         assert!(NumberType::ALL.contains(&NumberType::U8));
         assert!(NumberType::ALL.contains(&NumberType::U16));
         assert!(NumberType::ALL.contains(&NumberType::U32));
         assert!(NumberType::ALL.contains(&NumberType::U64));
+        assert!(NumberType::ALL.contains(&NumberType::U128));
     }
 
     #[test]
@@ -630,10 +636,12 @@ mod number_type_methods {
         assert_eq!(NumberType::I16.as_str(), "i16");
         assert_eq!(NumberType::I32.as_str(), "i32");
         assert_eq!(NumberType::I64.as_str(), "i64");
+        assert_eq!(NumberType::I128.as_str(), "i128");
         assert_eq!(NumberType::U8.as_str(), "u8");
         assert_eq!(NumberType::U16.as_str(), "u16");
         assert_eq!(NumberType::U32.as_str(), "u32");
         assert_eq!(NumberType::U64.as_str(), "u64");
+        assert_eq!(NumberType::U128.as_str(), "u128");
     }
 
     #[test]
@@ -651,10 +659,12 @@ mod number_type_methods {
         assert_eq!("i16".parse::<NumberType>(), Ok(NumberType::I16));
         assert_eq!("i32".parse::<NumberType>(), Ok(NumberType::I32));
         assert_eq!("i64".parse::<NumberType>(), Ok(NumberType::I64));
+        assert_eq!("i128".parse::<NumberType>(), Ok(NumberType::I128));
         assert_eq!("u8".parse::<NumberType>(), Ok(NumberType::U8));
         assert_eq!("u16".parse::<NumberType>(), Ok(NumberType::U16));
         assert_eq!("u32".parse::<NumberType>(), Ok(NumberType::U32));
         assert_eq!("u64".parse::<NumberType>(), Ok(NumberType::U64));
+        assert_eq!("u128".parse::<NumberType>(), Ok(NumberType::U128));
     }
 
     #[test]
@@ -667,13 +677,18 @@ mod number_type_methods {
         assert!("U16".parse::<NumberType>().is_err());
         assert!("U32".parse::<NumberType>().is_err());
         assert!("U64".parse::<NumberType>().is_err());
+        assert!("I128".parse::<NumberType>().is_err());
+        assert!("U128".parse::<NumberType>().is_err());
     }
 
     #[test]
     fn test_from_str_invalid() {
         assert!("invalid".parse::<NumberType>().is_err());
         assert!("f32".parse::<NumberType>().is_err());
-        assert!("i128".parse::<NumberType>().is_err());
+        assert!("i256".parse::<NumberType>().is_err());
+        assert!("u256".parse::<NumberType>().is_err());
+        assert!("i12".parse::<NumberType>().is_err());
+        assert!("u1280".parse::<NumberType>().is_err());
         assert!("".parse::<NumberType>().is_err());
     }
 }
@@ -804,6 +819,8 @@ mod type_info_kind_builtin_methods {
             TypeInfoKind::String,
             TypeInfoKind::Number(NumberType::I32),
             TypeInfoKind::Number(NumberType::U64),
+            TypeInfoKind::Number(NumberType::I128),
+            TypeInfoKind::Number(NumberType::U128),
         ];
 
         for kind in builtins {
@@ -836,10 +853,12 @@ mod type_info_from_ast {
             "i16" => SimpleTypeKind::I16,
             "i32" => SimpleTypeKind::I32,
             "i64" => SimpleTypeKind::I64,
+            "i128" => SimpleTypeKind::I128,
             "u8" => SimpleTypeKind::U8,
             "u16" => SimpleTypeKind::U16,
             "u32" => SimpleTypeKind::U32,
             "u64" => SimpleTypeKind::U64,
+            "u128" => SimpleTypeKind::U128,
             _ => panic!("Unknown simple type kind: {}", name),
         };
         arena.types.alloc(TypeData {
@@ -904,10 +923,12 @@ mod type_info_from_ast {
             ("i16", NumberType::I16),
             ("i32", NumberType::I32),
             ("i64", NumberType::I64),
+            ("i128", NumberType::I128),
             ("u8", NumberType::U8),
             ("u16", NumberType::U16),
             ("u32", NumberType::U32),
             ("u64", NumberType::U64),
+            ("u128", NumberType::U128),
         ];
 
         for (name, expected) in cases {
@@ -1154,6 +1175,7 @@ mod is_signed_methods {
         assert!(NumberType::I16.is_signed(), "i16 should be signed");
         assert!(NumberType::I32.is_signed(), "i32 should be signed");
         assert!(NumberType::I64.is_signed(), "i64 should be signed");
+        assert!(NumberType::I128.is_signed(), "i128 should be signed");
     }
 
     #[test]
@@ -1162,6 +1184,7 @@ mod is_signed_methods {
         assert!(!NumberType::U16.is_signed(), "u16 should not be signed");
         assert!(!NumberType::U32.is_signed(), "u32 should not be signed");
         assert!(!NumberType::U64.is_signed(), "u64 should not be signed");
+        assert!(!NumberType::U128.is_signed(), "u128 should not be signed");
     }
 
     #[test]
@@ -1171,13 +1194,20 @@ mod is_signed_methods {
             NumberType::I16,
             NumberType::I32,
             NumberType::I64,
+            NumberType::I128,
         ];
         let unsigned_types = [
             NumberType::U8,
             NumberType::U16,
             NumberType::U32,
             NumberType::U64,
+            NumberType::U128,
         ];
+        assert_eq!(
+            signed_types.len() + unsigned_types.len(),
+            NumberType::ALL.len(),
+            "every integer type is listed on one side"
+        );
 
         for nt in signed_types {
             assert!(nt.is_signed(), "{:?} should be signed", nt);
@@ -1205,6 +1235,10 @@ mod is_signed_methods {
             },
             TypeInfo {
                 kind: TypeInfoKind::Number(NumberType::I64),
+                type_params: vec![],
+            },
+            TypeInfo {
+                kind: TypeInfoKind::Number(NumberType::I128),
                 type_params: vec![],
             },
         ];
@@ -1235,6 +1269,10 @@ mod is_signed_methods {
             },
             TypeInfo {
                 kind: TypeInfoKind::Number(NumberType::U64),
+                type_params: vec![],
+            },
+            TypeInfo {
+                kind: TypeInfoKind::Number(NumberType::U128),
                 type_params: vec![],
             },
         ];
@@ -1320,10 +1358,12 @@ mod type_info_with_type_params {
             "i16" => SimpleTypeKind::I16,
             "i32" => SimpleTypeKind::I32,
             "i64" => SimpleTypeKind::I64,
+            "i128" => SimpleTypeKind::I128,
             "u8" => SimpleTypeKind::U8,
             "u16" => SimpleTypeKind::U16,
             "u32" => SimpleTypeKind::U32,
             "u64" => SimpleTypeKind::U64,
+            "u128" => SimpleTypeKind::U128,
             _ => panic!("Unknown simple type kind: {}", name),
         };
         arena.types.alloc(TypeData {

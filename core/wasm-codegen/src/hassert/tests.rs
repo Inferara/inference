@@ -7754,7 +7754,8 @@ fn p017_on_a_conversion_under_checked_names_the_annotation() {
 
 // ----- 21. `as` conversions -------------------------------------------------
 
-/// The eight integer types a conversion is written between.
+/// The eight integer types a translated conversion is written between; a
+/// conversion with a 128-bit side is refused with P004 instead.
 const INTEGER_TYPES: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
 
 /// The values `ty` holds, as an inclusive range of mathematical integers.
@@ -8665,6 +8666,156 @@ fn p017_accepts_a_wrapping_conversion_without_changing_its_obligation() {
                 sole_obligation(&unmarked, "S"),
                 "{kind} {from} as {to}"
             );
+        }
+    }
+}
+
+/// The P004 a 128-bit integer gets in a specification term (#559), naming the
+/// type and the issue rather than the term surface, which counts the integers
+/// among what a term can be.
+fn wide_term_refusal(ty: &str) -> String {
+    format!(
+        "error[P004]: type `{ty}` cannot appear in a specification term yet: a 128-bit integer \
+         is two machine words, and the proof translation does not represent one as a term — \
+         tracked under issue #559"
+    )
+}
+
+/// The diagnostics of `source`, which must have some.
+fn diagnostics_of(source: &str) -> Vec<String> {
+    let ctx = type_check(source);
+    let (_, diagnostics) = translate(&ctx);
+    assert!(!diagnostics.is_empty(), "expected diagnostics for: {source}");
+    diagnostics
+}
+
+/// A 128-bit binding is refused once, where it is declared, however many
+/// times the body reads it: the reads name a binding already refused.
+#[test]
+fn p004_refuses_a_wide_binding_once_at_its_declaration() {
+    for ty in ["u128", "i128"] {
+        let as_parameter = diagnostics_of(&format!(
+            "spec S {{ fn f(x: {ty}) forall {{ assert(x == x); assert(x != x); }} }}"
+        ));
+        assert_eq!(
+            as_parameter,
+            [format!("1:15: {}", wide_term_refusal(ty))],
+            "a parameter read four times"
+        );
+        let as_draw = diagnostics_of(&format!(
+            "spec S {{ fn f() forall {{ let v: {ty} = @; assert(v == v); }} }}"
+        ));
+        assert_eq!(as_draw, [format!("1:40: {}", wide_term_refusal(ty))], "a drawn local");
+    }
+}
+
+/// The reads that only look into a refused binding — an element, a field, a
+/// conversion out of it — stay silent, so the declaration's refusal is the
+/// only one; a drawn aggregate holding a 128-bit integer gets that refusal,
+/// not the compound-shape one.
+#[test]
+fn p004_refuses_a_wide_binding_once_whatever_reads_it() {
+    let cases = [
+        ("spec S { fn f(v: [u128; 2]) forall { assert(v[0] == v[1]); } }", "1:15", "u128"),
+        (
+            "struct P { a: i128; }\nspec S { fn f(p: P) forall { assert(p.a == p.a); } }",
+            "2:15",
+            "i128",
+        ),
+        ("spec S { fn f(x: u128) forall { assert((x as u64) == 0); } }", "1:15", "u128"),
+        (
+            "spec S { fn f() forall { let v: [i128; 2] = @; assert(v[0] == v[1]); } }",
+            "1:45",
+            "i128",
+        ),
+    ];
+    for (source, at, ty) in cases {
+        assert_eq!(
+            diagnostics_of(source),
+            [format!("{at}: {}", wide_term_refusal(ty))],
+            "{source}"
+        );
+    }
+}
+
+/// A struct parameter with a 128-bit field is refused for that field, once,
+/// even when the body reads only a field the translation could represent.
+#[test]
+fn p004_refuses_a_struct_parameter_holding_a_wide_field() {
+    let diagnostics = diagnostics_of(
+        "struct P { a: u128; b: i32; }\nspec S { fn f(p: P) forall { assert(p.b == 1); } }",
+    );
+    assert_eq!(diagnostics, [format!("2:15: {}", wide_term_refusal("u128"))]);
+}
+
+/// A conversion into or out of a 128-bit type is refused at the conversion,
+/// in both directions, at each conversion written.
+#[test]
+fn p004_refuses_a_conversion_with_a_wide_side() {
+    let widened = diagnostics_of(
+        "spec S { fn f() forall { let a: u64 = @; let b: u128 = a as u128; assert(a == a); } }",
+    );
+    assert_eq!(widened, [format!("1:56: {}", wide_term_refusal("u128"))]);
+    let both = diagnostics_of(
+        "spec S { fn f() forall { let a: u64 = @; assert((a as u128) == (a as u128)); } }",
+    );
+    assert_eq!(
+        both,
+        [
+            format!("1:50: {}", wide_term_refusal("u128")),
+            format!("1:65: {}", wide_term_refusal("u128")),
+        ]
+    );
+    let signed = diagnostics_of(
+        "spec S { fn f() forall { let a: i64 = @; assert((a as i128) > (a as i128)); } }",
+    );
+    assert_eq!(signed.len(), 2, "{signed:?}");
+    assert!(signed.iter().all(|d| d.ends_with(&wide_term_refusal("i128"))), "{signed:?}");
+}
+
+/// A literal typed at a 128-bit width is a wide term of its own.
+#[test]
+fn p004_refuses_a_literal_typed_at_a_wide_width() {
+    let diagnostics = diagnostics_of(
+        "spec S { fn f() forall { let a: u64 = @; assert(a == 5); let b: i128 = 5; } }",
+    );
+    assert_eq!(diagnostics, [format!("1:72: {}", wide_term_refusal("i128"))]);
+}
+
+/// A module constant of a 128-bit type has no declaration inside the body, so
+/// it is refused at each read, scalar or element.
+#[test]
+fn p004_refuses_each_read_of_a_wide_module_constant() {
+    let scalar = diagnostics_of(
+        "const K: u128 = 5;\nspec S { fn f() forall { let a: u64 = @; assert(K == K); } }",
+    );
+    assert_eq!(
+        scalar,
+        [
+            format!("2:49: {}", wide_term_refusal("u128")),
+            format!("2:54: {}", wide_term_refusal("u128")),
+        ]
+    );
+    let element = diagnostics_of(
+        "const K: [i128; 2] = [5, -6];\n\
+         spec S { fn f() forall { let a: u64 = @; assert(K[0] == K[1]); } }",
+    );
+    assert_eq!(element.len(), 2, "{element:?}");
+    assert!(element.iter().all(|d| d.ends_with(&wide_term_refusal("i128"))), "{element:?}");
+}
+
+/// The refusal is the wide one, never the surface description, which would
+/// tell the author an integer is a term.
+#[test]
+fn p004_wide_refusal_never_falls_back_to_the_surface_description() {
+    for source in [
+        "spec S { fn f(x: u128) forall { assert(x == x); } }",
+        "struct P { a: i128; }\nspec S { fn f(p: P) forall { assert(p.a == p.a); } }",
+        "spec S { fn f(v: [u128; 2]) forall { assert(v[0] == v[1]); } }",
+    ] {
+        for diagnostic in diagnostics_of(source) {
+            assert!(diagnostic.contains("#559"), "{source}: {diagnostic}");
+            assert!(!diagnostic.contains("a term is a bool"), "{source}: {diagnostic}");
         }
     }
 }

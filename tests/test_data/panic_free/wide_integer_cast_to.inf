@@ -1,0 +1,3 @@
+// A conversion to `u128` whose result is compared with another: the
+// conversion produces a value with no WebAssembly value type.
+pub fn f(x: u64, y: u32) -> bool { return x as u128 == y as u128; }

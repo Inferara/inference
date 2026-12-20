@@ -1,0 +1,2 @@
+// An array of `u128`: its element has no value type to store with.
+pub fn f() -> i32 { let a: [u128; 2] = [1, 2]; return 0; }

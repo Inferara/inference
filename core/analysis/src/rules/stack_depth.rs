@@ -98,14 +98,15 @@ use inference_compiler_interface::FRAME_ALIGNMENT;
 /// Worst-case alignment padding charged per compound slot.
 ///
 /// Every supported array element and struct field has a natural alignment of at
-/// most 8 bytes (`i64`/`u64`), so codegen inserts at most 7 padding bytes before
-/// any one slot. Charging this maximum to every slot guarantees the estimate is
-/// never below codegen's real layout.
+/// most 8 bytes (`i64`/`u64`, and `i128`/`u128`, which are two 8-byte words and
+/// align as one), so codegen inserts at most 7 padding bytes before any one
+/// slot. Charging this maximum to every slot guarantees the estimate is never
+/// below codegen's real layout.
 ///
 /// This `≤ 8` alignment invariant is now defended on both sides. On the codegen
 /// side the test `every_supported_type_aligns_within_max_slot_padding` in
 /// `core/wasm-codegen/src/memory.rs` fails for a future 16-byte-aligned type
-/// (i128/v128). On the analysis side the exhaustive `NumberType` matches in
+/// (such as `v128`). On the analysis side the exhaustive `NumberType` matches in
 /// [`exact_byte_size_visited`] and [`alignment_of`] fail to compile when a new
 /// numeric variant is added, forcing this constant to be revisited.
 const MAX_SLOT_PADDING: u32 = 7;
@@ -623,6 +624,7 @@ fn exact_byte_size_visited(
             NumberType::I16 | NumberType::U16 => 2,
             NumberType::I32 | NumberType::U32 => 4,
             NumberType::I64 | NumberType::U64 => 8,
+            NumberType::I128 | NumberType::U128 => 16,
         },
         TypeInfoKind::Enum(_, _) => 4,
         TypeInfoKind::Array(elem, length) => {
@@ -691,7 +693,7 @@ fn alignment_of(
             NumberType::I8 | NumberType::U8 => 1,
             NumberType::I16 | NumberType::U16 => 2,
             NumberType::I32 | NumberType::U32 => 4,
-            NumberType::I64 | NumberType::U64 => 8,
+            NumberType::I64 | NumberType::U64 | NumberType::I128 | NumberType::U128 => 8,
         },
         TypeInfoKind::Enum(_, _) => 4,
         TypeInfoKind::Array(elem, _) => alignment_of(ctx, &elem.kind, module_path, visited),

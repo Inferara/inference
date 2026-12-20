@@ -283,10 +283,12 @@ describe("Grammar: Primitive types", () => {
     "i16",
     "i32",
     "i64",
+    "i128",
     "u8",
     "u16",
     "u32",
     "u64",
+    "u128",
     "bool",
   ];
   for (const prim of primitives) {

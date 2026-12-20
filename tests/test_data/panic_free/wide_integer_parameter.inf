@@ -1,0 +1,3 @@
+// A `u128` parameter: the signature has no WebAssembly value type to give it,
+// so code generation refuses it rather than lowering it as something narrower.
+pub fn f(x: u128) -> i32 { return 0; }

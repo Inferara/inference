@@ -1,0 +1,5 @@
+// `@` at `u128` in a `forall` body. A compile build strips the specification,
+// so it runs to a module; a proof build refuses the binding in the obligation
+// translation, and the sweep runs both.
+spec S { fn f() forall { let v: u128 = @; assert(v >= 0); } }
+pub fn g() -> i32 { return 0; }

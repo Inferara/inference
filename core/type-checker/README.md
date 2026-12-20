@@ -84,8 +84,8 @@ Primitive types are represented in the AST using `Type::Simple(SimpleTypeKind)`,
 
 ```rust
 // Numeric types
-i8, i16, i32, i64     // Signed integers
-u8, u16, u32, u64     // Unsigned integers
+i8, i16, i32, i64, i128     // Signed integers
+u8, u16, u32, u64, u128     // Unsigned integers
 
 // Other primitives
 bool                   // Boolean
@@ -356,7 +356,7 @@ Test organization:
 
 **Type System Features**:
 - Full support for primitive types using efficient `SimpleTypeKind` enum representation
-- Primitive types (bool, the unit type `()`, i8-i64, u8-u64) without heap allocation
+- Primitive types (bool, the unit type `()`, i8-i128, u8-u128) without heap allocation
 - Array types with fixed sizes and element type checking
 - Struct types with field visibility and member access validation
 - Enum types with variant access validation

@@ -2,9 +2,9 @@
 ///
 /// - A055: `ParamWordsExceeded` — at the `spacewasm` target, the signature code
 ///   generation emits for a function may declare at most 255 four-byte
-///   parameter words: two for `i64` and `u64`, one for every other parameter
-///   type, one for a `self` receiver, and one for the hidden pointer a struct or
-///   array result is written through.
+///   parameter words: two for `i64` and `u64`, four for `i128` and `u128`, one
+///   for every other parameter type, one for a `self` receiver, and one for the
+///   hidden pointer a struct or array result is written through.
 ///
 /// Three groups. The verdicts: every lowering shape at, just under and just over
 /// the limit, and where the finding is reported. The gating: which targets and
@@ -139,6 +139,53 @@ mod analysis_rules_tests {
             assert_eq!(words_found, words(vec![group(ty, 128, 2)]));
             assert_eq!(words_found.total(), 256);
         }
+    }
+
+    /// A 128-bit scalar is counted as the two `i64` values it will be passed
+    /// as, four words, although code generation refuses it for now (#559): 63
+    /// of them and three words more is exactly the limit, 64 of them is one
+    /// over, and a 128-bit array is still one word.
+    #[test]
+    fn a055_128_bit_scalars_are_four_words() {
+        for ty in ["i128", "u128"] {
+            let under = format!("pub fn f({}) {{ }}", params("p", ty, 63));
+            assert!(spacewasm_findings(&under).is_empty(), "63 `{ty}` are 252 words");
+            let at = format!("pub fn f({}, a: i64, b: u32) {{ }}", params("p", ty, 63));
+            assert!(
+                spacewasm_findings(&at).is_empty(),
+                "63 `{ty}`, an `i64` and a `u32` are 255"
+            );
+            let one_over = format!("pub fn f({}, a: i64, b: i64) {{ }}", params("p", ty, 63));
+            let (_, words_found) = only_finding(&one_over);
+            assert_eq!(words_found, words(vec![group(ty, 63, 4), group("i64", 2, 2)]));
+            assert_eq!(words_found.total(), 256);
+            let over = format!("pub fn f({}) {{ }}", params("p", ty, 64));
+            let (_, words_found) = only_finding(&over);
+            assert_eq!(words_found, words(vec![group(ty, 64, 4)]));
+            assert_eq!(words_found.total(), 256);
+            let array = format!("pub fn f({}) {{ }}", params("p", &format!("[{ty}; 2]"), 255));
+            assert!(spacewasm_findings(&array).is_empty(), "255 `[{ty}; 2]` are 255 words");
+        }
+        let mixed = format!(
+            "pub fn f({}, {}) {{ }}",
+            params("a", "u128", 32),
+            params("b", "i128", 32)
+        );
+        let (_, words_found) = only_finding(&mixed);
+        assert_eq!(
+            words_found,
+            words(vec![group("u128", 32, 4), group("i128", 32, 4)])
+        );
+        assert_eq!(words_found.total(), 256);
+    }
+
+    /// The limit is the `spacewasm` target's alone: the same 64 `u128`
+    /// parameters are no finding at the default target.
+    #[test]
+    fn a055_128_bit_parameters_are_measured_only_at_spacewasm() {
+        let source = format!("pub fn f({}) {{ }}", params("p", "u128", 64));
+        assert!(a055_at(&type_check(&source), TargetName::Wasm32).is_empty());
+        assert_eq!(spacewasm_findings(&source).len(), 1);
     }
 
     /// A struct, an array at any nesting and of any element width, and an enum
@@ -886,6 +933,7 @@ mod param_words_differential_tests {
         let imported = if module_path.is_empty() { "" } else { " in an imported file" };
         match &arena[ty].kind {
             TypeNode::Simple(SimpleTypeKind::I64 | SimpleTypeKind::U64) => "64-bit".to_string(),
+            TypeNode::Simple(SimpleTypeKind::I128 | SimpleTypeKind::U128) => "128-bit".to_string(),
             TypeNode::Simple(SimpleTypeKind::Unit) => "unit".to_string(),
             TypeNode::Simple(_) => "32-bit or narrower".to_string(),
             TypeNode::Array { .. } => {

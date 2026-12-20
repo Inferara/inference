@@ -525,7 +525,7 @@ pub(crate) struct FrameLayout {
 /// Every supported type's natural alignment is at most 8 bytes. The analysis
 /// crate's A036 (`inference-analysis`, `rules::stack_depth::MAX_SLOT_PADDING`)
 /// relies on this to bound per-slot frame padding at 7 bytes; a wider type
-/// (e.g. i128/v128) would break that soundness invariant. Adding one here must
+/// (e.g. v128) would break that soundness invariant. Adding one here must
 /// also update `MAX_SLOT_PADDING` and the guard test
 /// `every_supported_type_aligns_within_max_slot_padding` in this module.
 #[must_use = "returns element size in bytes"]
@@ -539,7 +539,8 @@ pub(crate) fn element_size(kind: &TypeInfoKind) -> u32 {
         // [`type_byte_size`] and [`natural_alignment_for_type`], delegate here
         // for. Those wrappers are exhaustive over `TypeInfoKind`: they size a
         // struct, a `::`-qualified nominal type and an array themselves, and they
-        // refuse `string`, `()`, and the generic, function and spec types outright.
+        // refuse `string`, `()`, the 128-bit integers, and the generic, function
+        // and spec types outright.
         // So every kind that can reach this arm was admitted by a layout pass that
         // should have refused it.
         _ => unreachable!(
@@ -631,9 +632,24 @@ fn type_byte_size_with_visited(
                 .checked_mul(*length)
                 .expect("Array byte count overflow: element size * length exceeds u32::MAX"))
         }
-        TypeInfoKind::Bool | TypeInfoKind::Number(_) | TypeInfoKind::Enum(_, _) => {
-            Ok(element_size(kind))
+        TypeInfoKind::Number(number @ (NumberType::I128 | NumberType::U128)) => {
+            Err(CodegenError::WideIntegerNotLowered {
+                ty: number.as_str(),
+                location: None,
+            })
         }
+        TypeInfoKind::Bool
+        | TypeInfoKind::Number(
+            NumberType::I8
+            | NumberType::I16
+            | NumberType::I32
+            | NumberType::I64
+            | NumberType::U8
+            | NumberType::U16
+            | NumberType::U32
+            | NumberType::U64,
+        )
+        | TypeInfoKind::Enum(_, _) => Ok(element_size(kind)),
         // The kinds with no representation in linear memory are refused here
         // rather than at the leaf, because this is the boundary every layout path
         // crosses: a local's frame slot, a struct field, an array element and an
@@ -764,9 +780,24 @@ fn natural_alignment_with_visited(
         TypeInfoKind::Array(elem_type, _) => {
             natural_alignment_with_visited(&elem_type.kind, ctx, module_path, visited)
         }
-        TypeInfoKind::Bool | TypeInfoKind::Number(_) | TypeInfoKind::Enum(_, _) => {
-            Ok(element_size(kind))
+        TypeInfoKind::Number(number @ (NumberType::I128 | NumberType::U128)) => {
+            Err(CodegenError::WideIntegerNotLowered {
+                ty: number.as_str(),
+                location: None,
+            })
         }
+        TypeInfoKind::Bool
+        | TypeInfoKind::Number(
+            NumberType::I8
+            | NumberType::I16
+            | NumberType::I32
+            | NumberType::I64
+            | NumberType::U8
+            | NumberType::U16
+            | NumberType::U32
+            | NumberType::U64,
+        )
+        | TypeInfoKind::Enum(_, _) => Ok(element_size(kind)),
         TypeInfoKind::String => Err(CodegenError::UnsupportedConstruct {
             construct: "a `string` value in memory".to_string(),
             rule: "A048",
@@ -832,10 +863,11 @@ pub(crate) fn store_instruction(elem_type: &TypeInfoKind) -> Instruction<'static
         }
         TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => Instruction::I64Store(memarg),
         // A compound element is copied as a byte region rather than stored, so it
-        // never reaches here. Every other kind that describes no bytes — `string`,
-        // `()`, and the generic, function and spec types — is refused by the two
+        // never reaches here. Every kind that describes no bytes — `string`, `()`,
+        // and the generic, function and spec types — is refused by the two
         // exhaustive layout wrappers, [`type_byte_size`] and
-        // [`natural_alignment_for_type`], while the layout that owns this element
+        // [`natural_alignment_for_type`], and so is a 128-bit integer, which has
+        // no lowering yet. They refuse it while the layout that owns this element
         // is computed, which happens before any instruction is emitted.
         _ => unreachable!(
             "`{elem_type:?}` has no store width; the layout wrappers refuse every kind that \
@@ -866,10 +898,11 @@ pub(crate) fn load_instruction(elem_type: &TypeInfoKind) -> Instruction<'static>
         }
         TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => Instruction::I64Load(memarg),
         // A compound element is read through its own pointer rather than loaded,
-        // so it never reaches here. Every other kind that describes no bytes —
-        // `string`, `()`, and the generic, function and spec types — is refused by
-        // the two exhaustive layout wrappers, [`type_byte_size`] and
-        // [`natural_alignment_for_type`], while the layout that owns this element
+        // so it never reaches here. Every kind that describes no bytes — `string`,
+        // `()`, and the generic, function and spec types — is refused by the two
+        // exhaustive layout wrappers, [`type_byte_size`] and
+        // [`natural_alignment_for_type`], and so is a 128-bit integer, which has
+        // no lowering yet. They refuse it while the layout that owns this element
         // is computed, which happens before any instruction is emitted.
         _ => unreachable!(
             "`{elem_type:?}` has no load width; the layout wrappers refuse every kind that \
@@ -2730,6 +2763,11 @@ mod tests {
                         "{kind:?} has element size exceeding {MAX_ALIGN} bytes",
                     );
                     assert_within(&kind);
+                }
+                // No layout yet: the alignment walk refuses a 128-bit integer.
+                NumberType::I128 | NumberType::U128 => {
+                    let kind = TypeInfoKind::Number(*nt);
+                    assert!(natural_alignment_for_type(&kind, &ctx, &[]).is_err());
                 }
             }
         }

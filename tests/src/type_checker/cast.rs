@@ -75,10 +75,12 @@ fn shape(number: NumberType) -> (u32, bool) {
         NumberType::I16 => (16, true),
         NumberType::I32 => (32, true),
         NumberType::I64 => (64, true),
+        NumberType::I128 => (128, true),
         NumberType::U8 => (8, false),
         NumberType::U16 => (16, false),
         NumberType::U32 => (32, false),
         NumberType::U64 => (64, false),
+        NumberType::U128 => (128, false),
     }
 }
 
@@ -123,42 +125,66 @@ fn oracle_common(a: NumberType, b: NumberType) -> Option<NumberType> {
 /// The oracle itself, checked against Rust's own conversions at the bounds: a
 /// lossless pair takes both ends of the source's range, a narrowing pair loses
 /// at least one.
+///
+/// A minimum is held as an `i128` and a maximum as a `u128`, which between
+/// them hold every bound there is, `u128::MAX` and `i128::MIN` included.
 #[test]
 fn oracle_agrees_with_rust_conversions_at_the_bounds() {
-    fn bounds(n: NumberType) -> (i128, i128) {
+    fn bounds(n: NumberType) -> (i128, u128) {
         match n {
-            NumberType::I8 => (i8::MIN.into(), i8::MAX.into()),
-            NumberType::I16 => (i16::MIN.into(), i16::MAX.into()),
-            NumberType::I32 => (i32::MIN.into(), i32::MAX.into()),
-            NumberType::I64 => (i64::MIN.into(), i64::MAX.into()),
+            NumberType::I8 => (i8::MIN.into(), i8::MAX.unsigned_abs().into()),
+            NumberType::I16 => (i16::MIN.into(), i16::MAX.unsigned_abs().into()),
+            NumberType::I32 => (i32::MIN.into(), i32::MAX.unsigned_abs().into()),
+            NumberType::I64 => (i64::MIN.into(), i64::MAX.unsigned_abs().into()),
+            NumberType::I128 => (i128::MIN, i128::MAX.unsigned_abs()),
             NumberType::U8 => (u8::MIN.into(), u8::MAX.into()),
             NumberType::U16 => (u16::MIN.into(), u16::MAX.into()),
             NumberType::U32 => (u32::MIN.into(), u32::MAX.into()),
             NumberType::U64 => (u64::MIN.into(), u64::MAX.into()),
+            NumberType::U128 => (0, u128::MAX),
         }
     }
-    fn fits(value: i128, n: NumberType) -> bool {
+    fn fits_min(value: i128, n: NumberType) -> bool {
         match n {
             NumberType::I8 => i8::try_from(value).is_ok(),
             NumberType::I16 => i16::try_from(value).is_ok(),
             NumberType::I32 => i32::try_from(value).is_ok(),
             NumberType::I64 => i64::try_from(value).is_ok(),
+            NumberType::I128 => true,
             NumberType::U8 => u8::try_from(value).is_ok(),
             NumberType::U16 => u16::try_from(value).is_ok(),
             NumberType::U32 => u32::try_from(value).is_ok(),
             NumberType::U64 => u64::try_from(value).is_ok(),
+            NumberType::U128 => u128::try_from(value).is_ok(),
         }
     }
+    fn fits_max(value: u128, n: NumberType) -> bool {
+        match n {
+            NumberType::I8 => i8::try_from(value).is_ok(),
+            NumberType::I16 => i16::try_from(value).is_ok(),
+            NumberType::I32 => i32::try_from(value).is_ok(),
+            NumberType::I64 => i64::try_from(value).is_ok(),
+            NumberType::I128 => i128::try_from(value).is_ok(),
+            NumberType::U8 => u8::try_from(value).is_ok(),
+            NumberType::U16 => u16::try_from(value).is_ok(),
+            NumberType::U32 => u32::try_from(value).is_ok(),
+            NumberType::U64 => u64::try_from(value).is_ok(),
+            NumberType::U128 => true,
+        }
+    }
+    let mut pairs = 0;
     for &from in NumberType::ALL {
         for &to in NumberType::ALL {
             let (min, max) = bounds(from);
             assert_eq!(
                 holds(from, to),
-                fits(min, to) && fits(max, to),
+                fits_min(min, to) && fits_max(max, to),
                 "{from:?} -> {to:?}"
             );
+            pairs += 1;
         }
     }
+    assert_eq!(pairs, 100, "every ordered pair of the ten integer types, identities included");
 }
 
 #[test]
@@ -173,19 +199,32 @@ fn cast_kind_matches_the_oracle_on_every_ordered_pair() {
             }
         }
     }
-    assert_eq!(NumberType::ALL.len(), 8);
+    assert_eq!(NumberType::ALL.len(), 10);
     assert_eq!(
         lossless,
-        8 + 6 + 6 + 6,
-        "identities, widenings and unsigned-to-signed"
+        10 + 10 + 10 + 10,
+        "identities, signed widenings, unsigned widenings and unsigned-to-signed"
     );
 }
 
 #[test]
 fn cast_kind_spot_checks() {
     use CastKind::{Lossless, Narrowing};
-    use NumberType::{I8, I16, I32, I64, U8, U16, U32, U64};
+    use NumberType::{I8, I16, I32, I64, I128, U8, U16, U32, U64, U128};
     for (from, to, expected) in [
+        (U64, I128, Lossless),
+        (U8, I128, Lossless),
+        (I64, I128, Lossless),
+        (U64, U128, Lossless),
+        (U8, U128, Lossless),
+        (I8, U128, Narrowing),
+        (I64, U128, Narrowing),
+        (I128, U128, Narrowing),
+        (U128, I128, Narrowing),
+        (U128, U64, Narrowing),
+        (U128, I8, Narrowing),
+        (I128, I64, Narrowing),
+        (I128, U8, Narrowing),
         (I32, U64, Narrowing),
         (U32, I32, Narrowing),
         (U64, I64, Narrowing),
@@ -230,7 +269,7 @@ fn narrowest_common_matches_the_oracle_on_every_pair() {
 
 #[test]
 fn narrowest_common_spot_checks() {
-    use NumberType::{I8, I16, I32, I64, U8, U16, U32, U64};
+    use NumberType::{I8, I16, I32, I64, I128, U8, U16, U32, U64, U128};
     for (a, b, expected) in [
         (I32, U32, Some(I64)),
         (U8, I8, Some(I16)),
@@ -239,9 +278,16 @@ fn narrowest_common_spot_checks() {
         (U8, U64, Some(U64)),
         (I16, I64, Some(I64)),
         (U16, I32, Some(I32)),
-        (I64, U64, None),
-        (U64, I8, None),
-        (U64, I32, None),
+        (I64, U64, Some(I128)),
+        (U64, I8, Some(I128)),
+        (U64, I32, Some(I128)),
+        (U64, I128, Some(I128)),
+        (I8, I128, Some(I128)),
+        (U8, U128, Some(U128)),
+        (U64, U128, Some(U128)),
+        (U128, I8, None),
+        (U128, I64, None),
+        (I128, U128, None),
     ] {
         assert_eq!(
             NumberType::narrowest_common(a, b),
@@ -263,7 +309,7 @@ fn every_integer_type_has_the_conversion_operator() {
     }
 }
 
-/// All 56 conversions between two different integer types type-check, take the
+/// All 90 conversions between two different integer types type-check, take the
 /// target as their type, and record the oracle's kind.
 #[test]
 fn every_conversion_between_different_integer_types_is_accepted() {
@@ -338,7 +384,7 @@ fn cast_kind_is_none_for_other_expressions() {
 }
 
 const HEAD: &str = "`as` converts only between the integer types (`i8`, `i16`, `i32`, `i64`, \
-                    `u8`, `u16`, `u32`, `u64`)";
+                    `i128`, `u8`, `u16`, `u32`, `u64`, `u128`)";
 const BOOL_OPERAND_NOTE: &str =
     "note: a `bool` has no numeric value; choose the integer with an `if` on it";
 const BOOL_TARGET_NOTE: &str = "note: to test an integer, compare it, as in `x != 0`";
@@ -977,8 +1023,44 @@ fn operand_mismatch_note_names_the_conversion() {
             source,
             "i64",
             "u64",
+            "Inference has no implicit widening, and neither `i64` nor `u64` holds every value of \
+             the other; convert both operands with `as i128`, which holds every value of both"
+        )]
+    );
+    let source = "fn f(a: u64, b: i128) -> i128 { return a + b; }";
+    let errors = diagnostics(source);
+    assert_eq!(
+        errors[0],
+        mismatch(
+            source,
+            "u64",
+            "i128",
+            "Inference has no implicit widening; convert the left operand with `as i128` — every \
+             `u64` value fits `i128`, so this conversion cannot fail"
+        )
+    );
+    let source = "fn f(a: u128, b: i8) -> u128 { return a + b; }";
+    assert_eq!(
+        diagnostics(source),
+        [mismatch(
+            source,
+            "u128",
+            "i8",
             "Inference has no implicit widening, and no integer type holds every value of both \
-             `i64` and `u64`; decide which type the operation belongs to and convert the other \
+             `u128` and `i8`; decide which type the operation belongs to and convert the other \
+             operand with `as`, which traps if the value does not fit (write `wrapping(... as T)` \
+             to keep the low bits instead)"
+        )]
+    );
+    let source = "fn f(a: i128, b: u128) -> i128 { return a + b; }";
+    assert_eq!(
+        diagnostics(source),
+        [mismatch(
+            source,
+            "i128",
+            "u128",
+            "Inference has no implicit widening, and no integer type holds every value of both \
+             `i128` and `u128`; decide which type the operation belongs to and convert the other \
              operand with `as`, which traps if the value does not fit (write `wrapping(... as T)` \
              to keep the low bits instead)"
         )]
@@ -1005,6 +1087,10 @@ fn operand_mismatch_advice_type_checks() {
         "fn f(a: u16, b: u64) -> u64 { return a as u64 + b; }",
         "fn f(a: i32, b: u32) -> i64 { return a as i64 + b as i64; }",
         "fn f(a: i64, b: u64) -> i64 { return a + b as i64; }",
+        "fn f(a: i64, b: u64) -> i128 { return a as i128 + b as i128; }",
+        "fn f(a: u64, b: i128) -> i128 { return a as i128 + b; }",
+        "fn f(a: u128, b: i8) -> u128 { return a + b as u128; }",
+        "fn f(a: i128, b: u128) -> i128 { return a + b as i128; }",
     ] {
         assert_eq!(diagnostics(source), Vec::<String>::new(), "{source}");
     }

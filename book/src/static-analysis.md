@@ -625,8 +625,8 @@ exemption leaves open is tracked in issue #420.
 A055 measures a program against the runtime it is built for rather than
 stating a property of the source alone — as A036 does against the shadow stack
 the build emits — and it is the one rule that reads the build target. SpaceWasm's interpreter counts a function's parameters in four-byte
-words — two for an `i64` or `u64`, one for any other type, a struct or an array
-being passed as its address — and keeps the count in a single byte, so it
+words — two for an `i64` or `u64`, four for an `i128` or `u128`, one for any
+other type, a struct or an array being passed as its address — and keeps the count in a single byte, so it
 refuses to load a module whose function declares more than 255. The build's
 post-link conformance check (see
 [Compilation Targets](compilation_targets.md#conformance)) has always refused

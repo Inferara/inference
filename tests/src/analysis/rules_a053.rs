@@ -13,7 +13,9 @@ mod analysis_rules_tests {
     use inference_analysis::errors::{AnalysisDiagnostic, AnalysisErrors, AnalysisResult};
     use inference_type_checker::typed_context::TypedContext;
 
-    const WIDTHS: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
+    const WIDTHS: [&str; 10] = [
+        "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+    ];
 
     fn type_check(source: &str) -> TypedContext {
         let arena = build_ast(source.to_string());
@@ -79,6 +81,7 @@ mod analysis_rules_tests {
             ("i16", "-32768"),
             ("i32", "-2147483648"),
             ("i64", "-9223372036854775808"),
+            ("i128", "-170141183460469231731687303715884105728"),
         ] {
             let source =
                 format!("pub fn f() -> {width} {{ return wrapping({literal}); }}");
@@ -140,7 +143,7 @@ mod analysis_rules_tests {
             }
         }
         // Unary `-` is legal only on the signed widths.
-        for width in ["i8", "i16", "i32", "i64"] {
+        for width in ["i8", "i16", "i32", "i64", "i128"] {
             let source = format!("pub fn f(a: {width}) -> {width} {{ return wrapping(-a); }}");
             assert_eq!(count_a053(&source), 0, "{width} unary -");
         }
@@ -271,7 +274,16 @@ mod analysis_rules_tests {
     fn a_lossless_conversion_inside_an_annotation_governs_nothing() {
         // A conversion that cannot lose a value has nothing to check or wrap,
         // so an annotation around it alone is as empty as one around a name.
-        for (from, to) in [("u32", "u64"), ("i8", "i64"), ("u8", "i16"), ("u16", "u32")] {
+        for (from, to) in [
+            ("u32", "u64"),
+            ("i8", "i64"),
+            ("u8", "i16"),
+            ("u16", "u32"),
+            ("u64", "u128"),
+            ("u64", "i128"),
+            ("i64", "i128"),
+            ("u8", "u128"),
+        ] {
             for mode in ["wrapping", "checked"] {
                 let source = format!(
                     "pub fn f(x: {from}) -> {to} {{ return {mode}(x as {to}); }}"
@@ -290,6 +302,11 @@ mod analysis_rules_tests {
             ("u64", "i64"),
             ("i32", "u32"),
             ("u8", "i8"),
+            ("u128", "u64"),
+            ("i128", "u8"),
+            ("i8", "u128"),
+            ("u128", "i128"),
+            ("i128", "u128"),
         ] {
             let source = format!(
                 "pub fn f(x: {from}) -> {to} {{ return wrapping(x as {to}); }}"

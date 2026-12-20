@@ -2,21 +2,22 @@
 //! declare for one function.
 //!
 //! One target has such a limit today. `SpaceWasm`'s decoder counts a function's
-//! parameters in four-byte words — two for a 64-bit value, one for anything
-//! else — and keeps the count in a single byte (`Func::parameter_size: u8` in
-//! `spacewasm` 0.7.1), so it refuses to load a module whose function declares
-//! more than 255. The post-link conformance check in
-//! `inference-target-conformance` has always refused such a module, naming the
-//! WebAssembly function and the number. This rule asks the same question of the
-//! source, so the refusal points at the declaration and says which parameters
-//! the words went to.
+//! parameters in four-byte words — two for a 64-bit value, four for a 128-bit
+//! one, one for anything else — and keeps the count in a single byte
+//! (`Func::parameter_size: u8` in `spacewasm` 0.7.1), so it refuses to load a
+//! module whose function declares more than 255. The post-link conformance
+//! check in `inference-target-conformance` has always refused such a module,
+//! naming the WebAssembly function and the number. This rule asks the same
+//! question of the source, so the refusal points at the declaration and says
+//! which parameters the words went to.
 //!
 //! ## What is counted
 //!
 //! The signature code generation emits, word for word:
 //!
 //! - each declared parameter at the words its type lowers to: two for `i64`
-//!   and `u64`, one for `bool` and every narrower integer, and one for a struct,
+//!   and `u64`, four for `i128` and `u128` (two `i64` values, low half first),
+//!   one for `bool` and every narrower integer, and one for a struct,
 //!   an array or an enum, the first two being passed as an address and the
 //!   third as its tag. A parameter written `_: T` counts like a named one: it
 //!   binds nothing, but it still occupies a slot and every call still passes
@@ -269,7 +270,10 @@ fn signature_words(ctx: &TypedContext, function: &DefinedFunction<'_>) -> ParamW
 ///
 /// Mirrors `Compiler::val_type_from_type_id` in `inference-wasm-codegen`, arm for
 /// arm and on the same queries: an `i64` value type is two words and an `i32`
-/// one, and every type that lowers lowers to one of those two.
+/// one, and every type that lowers lowers to one of those two. A 128-bit integer
+/// is counted as the two `i64` values it is passed as, although code generation
+/// refuses it for now; counting it now keeps this rule from approving a
+/// signature that the lowering will take over the limit.
 fn type_words(ctx: &TypedContext, ty: TypeId, module_path: &[String]) -> Option<u32> {
     let arena = ctx.arena();
     match &arena[ty].kind {
@@ -287,6 +291,7 @@ fn type_words(ctx: &TypedContext, ty: TypeId, module_path: &[String]) -> Option<
             | SimpleTypeKind::U32,
         ) => Some(1),
         TypeNode::Simple(SimpleTypeKind::I64 | SimpleTypeKind::U64) => Some(2),
+        TypeNode::Simple(SimpleTypeKind::I128 | SimpleTypeKind::U128) => Some(4),
         // An array is the address of its first element, provided the element it
         // ultimately holds has a lowering of its own.
         TypeNode::Array { .. } => {

@@ -154,11 +154,12 @@ impl ConstValue {
     }
 
     /// The value's natural alignment in bytes: a scalar's width, an array's
-    /// element's, a struct's largest field's. Never more than 8.
+    /// element's, a struct's largest field's. Never more than 8: a 128-bit
+    /// integer is two 8-byte words and aligns as one.
     #[must_use = "returns the alignment without side effects"]
     pub fn alignment(&self) -> u32 {
         match self {
-            ConstValue::Int { number, .. } => number.bits() / 8,
+            ConstValue::Int { number, .. } => (number.bits() / 8).min(8),
             ConstValue::Bool(_) => 1,
             ConstValue::Enum { .. } => 4,
             ConstValue::Array(elements) => elements.first().map_or(1, ConstValue::alignment),

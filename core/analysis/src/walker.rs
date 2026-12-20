@@ -953,16 +953,7 @@ mod tests {
             &[("E", &[])],
             &[("Color", &["Red", "Green"]), ("Never", &[])],
         );
-        for number_type in [
-            NumberType::I8,
-            NumberType::U8,
-            NumberType::I16,
-            NumberType::U16,
-            NumberType::I32,
-            NumberType::U32,
-            NumberType::I64,
-            NumberType::U64,
-        ] {
+        for &number_type in NumberType::ALL {
             assert_eq!(
                 fieldless_struct_name(&ctx, &TypeInfoKind::Number(number_type), NO_PATH),
                 None,

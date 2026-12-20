@@ -155,12 +155,12 @@ pub enum FoldedOperands {
 /// The exact result of an [`AnalysisDiagnostic::ConstantArithmeticOverflow`]
 /// operation, in the mathematical integers.
 ///
-/// [`ConstInt`] holds every sum, difference, product and negation of values of
-/// any width up to 64 bits. Two 128-bit operands can have a sum or a product
-/// beyond it, and that result is still an overflow of every width there is, so
-/// it is a case of its own rather than an absence: the message says the result
-/// is beyond the 128-bit range instead of the rule falling silent on the
-/// largest overflow it can be shown.
+/// [`ConstInt`] holds every value of every width, and every sum, difference,
+/// product and negation of values up to 64 bits wide. Two 128-bit operands can
+/// have a sum or a product beyond it, and that result is still an overflow of
+/// every width there is, so it is a case of its own rather than an absence: the
+/// message says the result is beyond the 128-bit range instead of the rule
+/// falling silent on the largest overflow it can be shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExactValue {
     /// A result [`ConstInt`] holds.
@@ -387,8 +387,8 @@ pub struct ParamWordsGroup {
     pub ty: String,
     /// How many parameters are declared at it.
     pub count: u32,
-    /// The words one of them occupies: two for `i64` and `u64`, one for every
-    /// other type.
+    /// The words one of them occupies: two for `i64` and `u64`, four for
+    /// `i128` and `u128`, one for every other type.
     pub words_each: u32,
 }
 
@@ -670,10 +670,11 @@ fn param_words_exceeded_message(function: &str, words: &ParamWords) -> String {
     format!(
         "`{function}` declares {total} parameter words, and SpaceWasm accepts at most {limit} in \
          one function: {words}; SpaceWasm counts a function's parameters in four-byte words — \
-         two for an `i64` or `u64`, one for any other type, a struct or an array included, \
-         since it is passed as its address — and records the count in a single byte, so it \
-         refuses to load a module that declares more; pass related values together in a \
-         struct, which costs one word however many fields it has, or split the function",
+         two for an `i64` or `u64`, four for an `i128` or `u128`, one for any other type, a \
+         struct or an array included, since it is passed as its address — and records the \
+         count in a single byte, so it refuses to load a module that declares more; pass \
+         related values together in a struct, which costs one word however many fields it \
+         has, or split the function",
         total = words.total(),
         limit = crate::rules::param_words_exceeded::SPACEWASM_MAX_PARAM_WORDS,
     )
@@ -3849,10 +3850,11 @@ mod tests {
              one function: 1 for the `self` receiver, 254 for 127 `i64` parameters, 1 for one \
              `u8` parameter and 1 for the hidden pointer a `Frame` result is written through; \
              SpaceWasm counts a function's parameters in four-byte words — two for an `i64` or \
-             `u64`, one for any other type, a struct or an array included, since it is passed \
-             as its address — and records the count in a single byte, so it refuses to load a \
-             module that declares more; pass related values together in a struct, which costs \
-             one word however many fields it has, or split the function"
+             `u64`, four for an `i128` or `u128`, one for any other type, a struct or an array \
+             included, since it is passed as its address — and records the count in a single \
+             byte, so it refuses to load a module that declares more; pass related values \
+             together in a struct, which costs one word however many fields it has, or split \
+             the function"
         );
     }
 

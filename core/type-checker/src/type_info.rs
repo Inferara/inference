@@ -11,7 +11,7 @@
 //! - `()` - The unit type (similar to void)
 //! - `bool` - Boolean type with values `true` and `false`
 //! - `string` - UTF-8 encoded strings (partial support)
-//! - Numeric types: `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`
+//! - Numeric types: `i8`, `i16`, `i32`, `i64`, `i128`, `u8`, `u16`, `u32`, `u64`, `u128`
 //!
 //! **Compound Types**:
 //! - Arrays: `[T; N]` with element type `T` and fixed size `N`
@@ -41,10 +41,12 @@ pub enum NumberType {
     I16,
     I32,
     I64,
+    I128,
     U8,
     U16,
     U32,
     U64,
+    U128,
 }
 
 impl NumberType {
@@ -54,10 +56,12 @@ impl NumberType {
         NumberType::I16,
         NumberType::I32,
         NumberType::I64,
+        NumberType::I128,
         NumberType::U8,
         NumberType::U16,
         NumberType::U32,
         NumberType::U64,
+        NumberType::U128,
     ];
 
     /// Returns the canonical lowercase string representation of this numeric type.
@@ -68,10 +72,12 @@ impl NumberType {
             NumberType::I16 => "i16",
             NumberType::I32 => "i32",
             NumberType::I64 => "i64",
+            NumberType::I128 => "i128",
             NumberType::U8 => "u8",
             NumberType::U16 => "u16",
             NumberType::U32 => "u32",
             NumberType::U64 => "u64",
+            NumberType::U128 => "u128",
         }
     }
 
@@ -79,7 +85,11 @@ impl NumberType {
     pub const fn is_signed(&self) -> bool {
         matches!(
             self,
-            NumberType::I8 | NumberType::I16 | NumberType::I32 | NumberType::I64
+            NumberType::I8
+                | NumberType::I16
+                | NumberType::I32
+                | NumberType::I64
+                | NumberType::I128
         )
     }
 
@@ -127,10 +137,12 @@ impl NumberType {
             NumberType::I16 => ConstInt::from(i16::MIN)..=ConstInt::from(i16::MAX),
             NumberType::I32 => ConstInt::from(i32::MIN)..=ConstInt::from(i32::MAX),
             NumberType::I64 => ConstInt::from(i64::MIN)..=ConstInt::from(i64::MAX),
+            NumberType::I128 => ConstInt::from(i128::MIN)..=ConstInt::from(i128::MAX),
             NumberType::U8 => ConstInt::from(u8::MIN)..=ConstInt::from(u8::MAX),
             NumberType::U16 => ConstInt::from(u16::MIN)..=ConstInt::from(u16::MAX),
             NumberType::U32 => ConstInt::from(u32::MIN)..=ConstInt::from(u32::MAX),
             NumberType::U64 => ConstInt::from(u64::MIN)..=ConstInt::from(u64::MAX),
+            NumberType::U128 => ConstInt::from(u128::MIN)..=ConstInt::from(u128::MAX),
         }
     }
 
@@ -143,6 +155,7 @@ impl NumberType {
             NumberType::I16 | NumberType::U16 => 16,
             NumberType::I32 | NumberType::U32 => 32,
             NumberType::I64 | NumberType::U64 => 64,
+            NumberType::I128 | NumberType::U128 => 128,
         }
     }
 
@@ -166,7 +179,7 @@ impl NumberType {
     }
 
     /// The narrowest type that holds every value of both `a` and `b`, or `None`
-    /// when no type does (`i64` and `u64`).
+    /// when no type does (`u128` and any signed type).
     ///
     /// Computed from the ranges and the widths, so a wider type joins the
     /// answer by being listed in [`NumberType::ALL`].
@@ -645,10 +658,12 @@ impl TypeInfo {
             SimpleTypeKind::I16 => TypeInfoKind::Number(NumberType::I16),
             SimpleTypeKind::I32 => TypeInfoKind::Number(NumberType::I32),
             SimpleTypeKind::I64 => TypeInfoKind::Number(NumberType::I64),
+            SimpleTypeKind::I128 => TypeInfoKind::Number(NumberType::I128),
             SimpleTypeKind::U8 => TypeInfoKind::Number(NumberType::U8),
             SimpleTypeKind::U16 => TypeInfoKind::Number(NumberType::U16),
             SimpleTypeKind::U32 => TypeInfoKind::Number(NumberType::U32),
             SimpleTypeKind::U64 => TypeInfoKind::Number(NumberType::U64),
+            SimpleTypeKind::U128 => TypeInfoKind::Number(NumberType::U128),
         }
     }
 }
@@ -700,32 +715,42 @@ mod tests {
     /// without a row here would leave the fold measuring against nothing.
     #[test]
     fn range_is_the_machine_range_at_every_width() {
-        let expected: Vec<(NumberType, i128, i128)> = vec![
-            (NumberType::I8, i128::from(i8::MIN), i128::from(i8::MAX)),
-            (NumberType::I16, i128::from(i16::MIN), i128::from(i16::MAX)),
-            (NumberType::I32, i128::from(i32::MIN), i128::from(i32::MAX)),
-            (NumberType::I64, i128::from(i64::MIN), i128::from(i64::MAX)),
-            (NumberType::U8, 0, i128::from(u8::MAX)),
-            (NumberType::U16, 0, i128::from(u16::MAX)),
-            (NumberType::U32, 0, i128::from(u32::MAX)),
-            (NumberType::U64, 0, i128::from(u64::MAX)),
+        let expected: Vec<(NumberType, ConstInt, ConstInt)> = vec![
+            (NumberType::I8, i8::MIN.into(), i8::MAX.into()),
+            (NumberType::I16, i16::MIN.into(), i16::MAX.into()),
+            (NumberType::I32, i32::MIN.into(), i32::MAX.into()),
+            (NumberType::I64, i64::MIN.into(), i64::MAX.into()),
+            (NumberType::I128, i128::MIN.into(), i128::MAX.into()),
+            (NumberType::U8, 0_u8.into(), u8::MAX.into()),
+            (NumberType::U16, 0_u16.into(), u16::MAX.into()),
+            (NumberType::U32, 0_u32.into(), u32::MAX.into()),
+            (NumberType::U64, 0_u64.into(), u64::MAX.into()),
+            (NumberType::U128, 0_u128.into(), u128::MAX.into()),
         ];
         assert_eq!(
             expected.len(),
             NumberType::ALL.len(),
             "every numeric type needs a range"
         );
+        let one = ConstInt::from(1_u8);
         for (number, min, max) in expected {
             let range = number.range();
             assert_eq!(
                 (*range.start(), *range.end()),
-                (ConstInt::from(min), ConstInt::from(max)),
+                (min, max),
                 "range of `{}`",
                 number.as_str()
             );
-            let (below, above) = (ConstInt::from(min - 1), ConstInt::from(max + 1));
+            let below = min.checked_sub(one).expect("one below every minimum is held");
             assert!(!range.contains(&below), "`{}` below", number.as_str());
-            assert!(!range.contains(&above), "`{}` above", number.as_str());
+            match max.checked_add(one) {
+                Some(above) => assert!(!range.contains(&above), "`{}` above", number.as_str()),
+                None => assert_eq!(
+                    (number, max),
+                    (NumberType::U128, ConstInt::MAX),
+                    "only `u128::MAX` is the largest value held, so nothing is above it"
+                ),
+            }
         }
     }
 }

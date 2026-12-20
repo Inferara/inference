@@ -598,4 +598,80 @@ mod analysis_rules_tests {
              if i < 4 { r = a[i as u32]; } return r; }",
         );
     }
+
+    /// A 128-bit value has no interval, so a conversion from one is any value
+    /// of its target: the access it indexes is reported over the whole target
+    /// rather than skipped, under either mode (#559).
+    #[test]
+    fn a056_a_conversion_from_a_128_bit_value_is_the_whole_target() {
+        for mode in ["", "wrapping"] {
+            assert_eq!(
+                a056_findings(&format!(
+                    "pub fn f(i: u128) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; \
+                     return a[{mode}(i as u32)]; }}"
+                )),
+                vec![unproven(None, 0, U32_MAX)],
+                "u128 to u32 under `{mode}`"
+            );
+            assert_eq!(
+                a056_findings(&format!(
+                    "pub fn f(i: i128) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; \
+                     return a[{mode}(i as i32)]; }}"
+                )),
+                vec![unproven(None, I32_MIN, I32_MAX)],
+                "i128 to i32 under `{mode}`"
+            );
+            assert_eq!(
+                a056_findings(&format!(
+                    "pub fn f(i: u128) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; \
+                     return a[{mode}(i as u8) as u32]; }}"
+                )),
+                vec![unproven(None, 0, 255)],
+                "u128 to u8, widened to u32, under `{mode}`"
+            );
+        }
+    }
+
+    /// A guard on the 128-bit value itself proves nothing, since the value is
+    /// not tracked; a guard on the converted local does, since that one is.
+    #[test]
+    fn a056_a_guard_proves_the_converted_local_not_the_128_bit_source() {
+        assert_eq!(
+            a056_findings(
+                "pub fn f(i: u128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+                 if i < 4 { r = a[i as u32]; } return r; }"
+            ),
+            vec![unproven(None, 0, U32_MAX)]
+        );
+        assert_eq!(
+            a056_findings(
+                "pub fn f(i: i128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+                 if i >= 0 && i < 4 { r = a[i as u32]; } return r; }"
+            ),
+            vec![unproven(None, 0, U32_MAX)],
+            "an `i128` holds its range in an interval exactly, and is still not tracked"
+        );
+        assert_proven(
+            "pub fn f(i: u128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+             let j: u32 = i as u32; if j < 4 { r = a[j]; } return r; }",
+        );
+        assert_proven(
+            "pub fn f(i: i128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+             let j: i32 = wrapping(i as i32); if j >= 0 && j < 4 { r = a[j]; } return r; }",
+        );
+    }
+
+    /// A 128-bit index is A019's, and A056 neither reports it nor stops on it.
+    #[test]
+    fn a056_leaves_a_128_bit_index_to_a019() {
+        for ty in ["u128", "i128"] {
+            assert_eq!(
+                a056_findings(&format!(
+                    "pub fn f(i: {ty}) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; return a[i]; }}"
+                )),
+                Vec::<Unproven>::new(),
+                "{ty}"
+            );
+        }
+    }
 }

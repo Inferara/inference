@@ -13,7 +13,7 @@ Full syntax highlighting support for Inference language constructs:
 - **Conversion**: `as` (`x as u64`)
 - **Control Flow**: `if`, `else`, `loop`, `break`, `return`, `assert`
 - **Non-deterministic Constructs**: `forall`, `exists`, `assume`, `unique`, `@` (uzumaki)
-- **Primitive Types**: `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `bool`, and the unit type `()`; `unit` is highlighted as a reserved word
+- **Primitive Types**: `i8`, `i16`, `i32`, `i64`, `i128`, `u8`, `u16`, `u32`, `u64`, `u128`, `bool`, and the unit type `()`; `unit` is highlighted as a reserved word
 - **Literals**: strings, numbers (decimal, hex, binary, octal), booleans
 - **Comments**: line (`//`), documentation (`///`), and block (`/* */`)
 

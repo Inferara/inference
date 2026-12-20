@@ -123,7 +123,20 @@ impl ChoiceClass {
             )
             | TypeInfoKind::Enum(_, _) => Some(Self::I32),
             TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => Some(Self::I64),
-            _ => None,
+            // A 128-bit integer is two `i64` words, which no single parameter
+            // supplies, and the emitter refuses a draw of one. The rest are not
+            // scalars.
+            TypeInfoKind::Number(NumberType::I128 | NumberType::U128)
+            | TypeInfoKind::Unit
+            | TypeInfoKind::String
+            | TypeInfoKind::Custom(_)
+            | TypeInfoKind::Array(_, _)
+            | TypeInfoKind::Generic(_)
+            | TypeInfoKind::QualifiedName(_)
+            | TypeInfoKind::Qualified(_)
+            | TypeInfoKind::Function(_)
+            | TypeInfoKind::Struct(_, _)
+            | TypeInfoKind::Spec(_) => None,
         }
     }
 

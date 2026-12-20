@@ -271,7 +271,7 @@ if type_info.is_generic() {
 
 // Check for signed integers (supports negation)
 if type_info.is_signed_integer() {
-    println!("This is a signed integer (i8/i16/i32/i64)");
+    println!("This is a signed integer (i8/i16/i32/i64/i128)");
 }
 ```
 

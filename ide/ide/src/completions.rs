@@ -67,8 +67,8 @@ pub struct CompletionItem {
 const KEYWORDS: &[&str] = &[
     "fn", "let", "mut", "spec", "struct", "enum", "const", "external", "return", "loop", "if",
     "else", "assert", "break", "use", "from", "self", "pub", "assume", "forall", "exists",
-    "unique", "checked", "wrapping", "as", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
-    "bool", "true", "false",
+    "unique", "checked", "wrapping", "as", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32",
+    "u64", "u128", "bool", "true", "false",
 ];
 
 /// Computes completions for byte `offset` in the entry file.
@@ -530,6 +530,19 @@ mod tests {
         let source = "fn f(x: u32) -> u64 { return x; }";
         let items = complete(source, at(source, "x; }"));
         assert!(has(&items, "as", CompletionItemKind::Keyword));
+    }
+
+    /// Every integer type name, the 128-bit ones included, is offered as a
+    /// keyword where a type is written (#559).
+    #[test]
+    fn every_integer_type_name_is_offered() {
+        let source = "fn f(x: u32) -> u64 { return x; }";
+        let items = complete(source, at(source, "u32"));
+        for name in [
+            "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+        ] {
+            assert!(has(&items, name, CompletionItemKind::Keyword), "{name}");
+        }
     }
 
     #[test]

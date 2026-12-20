@@ -93,7 +93,22 @@ pub(crate) struct TrackedNumber {
 
 impl TrackedNumber {
     /// `number`, when an [`Interval`] holds its whole range.
+    ///
+    /// The 128-bit types are refused by name: `i128`'s range fits an
+    /// `Interval` exactly, but no bound arithmetic on it does, so neither
+    /// 128-bit type is tracked.
     pub(crate) fn new(number: NumberType) -> Option<Self> {
+        match number {
+            NumberType::I128 | NumberType::U128 => return None,
+            NumberType::I8
+            | NumberType::I16
+            | NumberType::I32
+            | NumberType::I64
+            | NumberType::U8
+            | NumberType::U16
+            | NumberType::U32
+            | NumberType::U64 => {}
+        }
         let range = number.range();
         let full = Interval {
             lo: range.start().to_i128()?,
@@ -434,6 +449,7 @@ fn bit_width(number: NumberType) -> i128 {
         NumberType::I16 | NumberType::U16 => 16,
         NumberType::I32 | NumberType::U32 => 32,
         NumberType::I64 | NumberType::U64 => 64,
+        NumberType::I128 | NumberType::U128 => 128,
     }
 }
 
@@ -717,10 +733,11 @@ impl Interpreter<'_> {
             // the conversion keeps every value the target holds. A checked one
             // traps on the rest, so a run that continues has a value inside the
             // target; a wrapping one can reinterpret them as any value of it.
-            Expr::Cast { expr, .. } => {
-                let operand = self.value_of(*expr, env, mode)?;
-                arithmetic_result(operand, full, mode)
-            }
+            // An operand of an untracked type has no interval, and the
+            // conversion is then any value of the target.
+            Expr::Cast { expr, .. } => self
+                .value_of(*expr, env, mode)
+                .and_then(|operand| arithmetic_result(operand, full, mode)),
             _ => None,
         };
         Some(value.and_then(|value| value.meet(full)).unwrap_or(full))
@@ -945,12 +962,24 @@ mod tests {
         TrackedNumber::new(number).unwrap()
     }
 
-    /// Every integer type there is fits an [`Interval`], and the interval a
-    /// tracked type starts from is exactly the type's range.
+    /// Every integer type up to 64 bits fits an [`Interval`], and the interval
+    /// a tracked type starts from is exactly the type's range. The two 128-bit
+    /// types are not tracked, `i128` included although its range would fit,
+    /// because no bound arithmetic on it does.
     #[test]
     fn every_number_type_is_tracked_at_its_whole_range() {
-        assert_eq!(NumberType::ALL.len(), 8);
+        assert_eq!(NumberType::ALL.len(), 10);
+        let mut tracked_count = 0;
         for &number in NumberType::ALL {
+            if number.bits() == 128 {
+                assert!(
+                    TrackedNumber::new(number).is_none(),
+                    "{} must not be tracked",
+                    number.as_str()
+                );
+                continue;
+            }
+            tracked_count += 1;
             let tracked = TrackedNumber::new(number)
                 .unwrap_or_else(|| panic!("{} must be tracked", number.as_str()));
             assert_eq!(tracked.number(), number);
@@ -963,6 +992,9 @@ mod tests {
                 number.as_str()
             );
         }
+        assert_eq!(tracked_count, 8);
+        assert_eq!(TrackedNumber::new(NumberType::I128), None);
+        assert_eq!(TrackedNumber::new(NumberType::U128), None);
         assert_eq!(
             Interval::of_type(tracked_number(NumberType::U64)),
             iv(0, i128::from(u64::MAX))

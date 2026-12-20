@@ -70,7 +70,8 @@ pub(crate) struct NarrowFit(NumberType);
 /// A conversion that can lose a value, checked against its target's bounds.
 ///
 /// Constructed only from a pair the type checker classified as narrowing, so
-/// at least one of the target's bounds is one the source type can cross.
+/// at least one of the target's bounds is one the source type can cross, and
+/// only through [`CastFit::new`], so its source has a machine width.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct CastFit {
     from: NumberType,
@@ -78,6 +79,14 @@ pub(crate) struct CastFit {
 }
 
 impl CastFit {
+    /// The row for a narrowing conversion from `from` to `to`, or `None` when
+    /// `from` is a 128-bit integer: it lives in no single machine width a
+    /// bound could be compared at, and code generation refuses such an
+    /// operand before any guard is emitted for it.
+    fn new(from: NumberType, to: NumberType) -> Option<Self> {
+        machine_width(from).map(|_| Self { from, to })
+    }
+
     /// The target's minimum, when the source type holds a value below it.
     fn crossed_min(self) -> Option<ConstInt> {
         let (from, to) = (self.from.range(), self.to.range());
@@ -93,15 +102,23 @@ impl CastFit {
     /// The width the source is compared at: the machine width its values
     /// live in, which for the narrow types is the canonical promoted i32.
     fn width(self) -> GuardWidth {
-        match self.from {
-            NumberType::I64 | NumberType::U64 => GuardWidth::I64,
-            NumberType::I8
-            | NumberType::I16
-            | NumberType::I32
-            | NumberType::U8
-            | NumberType::U16
-            | NumberType::U32 => GuardWidth::I32,
-        }
+        machine_width(self.from).expect("a conversion row is built only by `CastFit::new`")
+    }
+}
+
+/// The machine width `number`'s values live in — the canonical promoted i32
+/// for the narrow types — or `None` for a 128-bit integer, which lives in two
+/// `i64` words and has no guard rows.
+fn machine_width(number: NumberType) -> Option<GuardWidth> {
+    match number {
+        NumberType::I64 | NumberType::U64 => Some(GuardWidth::I64),
+        NumberType::I8
+        | NumberType::I16
+        | NumberType::I32
+        | NumberType::U8
+        | NumberType::U16
+        | NumberType::U32 => Some(GuardWidth::I32),
+        NumberType::I128 | NumberType::U128 => None,
     }
 }
 
@@ -156,11 +173,13 @@ pub(crate) enum ModeSource {
 /// the analysis rules ask too — so which operators are governed, a conversion's
 /// included, is decided once.
 ///
-/// `None` covers two separate cases, both of which lower exactly as they do
-/// without guards: an operator whose effective mode is wrapping, and an
-/// operator the type does not have — unsigned negation, which the type checker
-/// rejects, so no unsigned row exists. That last question is
-/// `NumberType::has_operator`, the one the classifier asks as well.
+/// `None` covers three separate cases. Two lower exactly as they do without
+/// guards: an operator whose effective mode is wrapping, and an operator the
+/// type does not have — unsigned negation, which the type checker rejects, so
+/// no unsigned row exists. That question is `NumberType::has_operator`, the one
+/// the classifier asks as well. The third lowers not at all: an operator
+/// reading a 128-bit integer has no row, because code generation refuses the
+/// operand before it could emit the operator or its guard.
 #[must_use = "the classification is the answer; this emits nothing on its own"]
 pub(crate) fn guard_kind(governed: GovernedOperator, mode: ArithMode) -> Option<GuardKind> {
     if mode != ArithMode::Checked {
@@ -181,10 +200,7 @@ pub(crate) fn guard_kind(governed: GovernedOperator, mode: ArithMode) -> Option<
         // A conversion reads one type and must fit another, so it is the one
         // row keyed by both. The classifier yields it only for a conversion
         // that can lose a value.
-        GuardedOp::Cast => Some(GuardKind::CastFit(CastFit {
-            from: source,
-            to: target,
-        })),
+        GuardedOp::Cast => CastFit::new(source, target).map(GuardKind::CastFit),
         GuardedOp::Add => row(GuardKind::SignedAdd, Some(GuardKind::UnsignedAdd)),
         GuardedOp::Sub => row(GuardKind::SignedSub, Some(GuardKind::UnsignedSub)),
         GuardedOp::Mul => row(GuardKind::SignedMul, Some(GuardKind::UnsignedMul)),
@@ -214,6 +230,9 @@ fn arithmetic_row(
         NumberType::U32 => (GuardWidth::I32, unsigned),
         NumberType::I64 => (GuardWidth::I64, Some(signed)),
         NumberType::U64 => (GuardWidth::I64, unsigned),
+        // No row exists at 128 bits: code generation refuses a 128-bit operand
+        // before it would emit the operator, so no guard is asked of one.
+        NumberType::I128 | NumberType::U128 => return None,
     };
     row.map(|row| row(width))
 }
@@ -906,6 +925,14 @@ mod tests {
             (NumberType::U64, GuardedOp::Sub, Some(UnsignedSub(I64))),
             (NumberType::U64, GuardedOp::Mul, Some(UnsignedMul(I64))),
             (NumberType::U64, GuardedOp::Neg, None),
+            (NumberType::I128, GuardedOp::Add, None),
+            (NumberType::I128, GuardedOp::Sub, None),
+            (NumberType::I128, GuardedOp::Mul, None),
+            (NumberType::I128, GuardedOp::Neg, None),
+            (NumberType::U128, GuardedOp::Add, None),
+            (NumberType::U128, GuardedOp::Sub, None),
+            (NumberType::U128, GuardedOp::Mul, None),
+            (NumberType::U128, GuardedOp::Neg, None),
         ];
         assert_eq!(
             expected.len(),
@@ -931,15 +958,26 @@ mod tests {
     /// that the classifier really is that predicate and nothing narrower: an
     /// annotation called meaningful over arithmetic the emitter leaves bare
     /// would be a rule speaking about a guard the bytes do not carry.
+    ///
+    /// The 128-bit types have every operator their narrower kin have and no row
+    /// for any of them: code generation refuses a 128-bit operand before it
+    /// would emit the operator, so no guard is asked of one (#559).
     #[test]
     fn a_guard_exists_exactly_where_the_type_has_the_operator() {
         for &number in NumberType::ALL {
             for op in ARITHMETIC {
-                assert_eq!(
-                    guard_kind(arithmetic(op, number), ArithMode::Checked).is_some(),
-                    number.has_operator(op),
-                    "{number:?} under {op:?}"
-                );
+                let guarded = guard_kind(arithmetic(op, number), ArithMode::Checked).is_some();
+                if number.bits() == 128 {
+                    assert!(!guarded, "{number:?} under {op:?} has no row");
+                    let signed_only = op == GuardedOp::Neg;
+                    assert_eq!(
+                        number.has_operator(op),
+                        !signed_only || number.is_signed(),
+                        "{number:?} under {op:?}"
+                    );
+                } else {
+                    assert_eq!(guarded, number.has_operator(op), "{number:?} under {op:?}");
+                }
             }
         }
     }
@@ -953,19 +991,27 @@ mod tests {
         let conversions = narrowing_conversions();
         assert_eq!(
             conversions.len(),
-            38,
-            "of the 56 ordered pairs of distinct types, 18 cannot lose a value"
+            60,
+            "of the 90 ordered pairs of distinct types, 30 cannot lose a value"
         );
+        let mut from_wide = 0;
         for governed in conversions {
-            assert_eq!(
-                guard_kind(governed, ArithMode::Checked),
+            let want = if governed.source.bits() == 128 {
+                from_wide += 1;
+                None
+            } else {
                 Some(GuardKind::CastFit(CastFit {
                     from: governed.source,
                     to: governed.target,
-                })),
-                "{governed:?}"
-            );
+                }))
+            };
+            assert_eq!(guard_kind(governed, ArithMode::Checked), want, "{governed:?}");
         }
+        assert_eq!(
+            from_wide, 18,
+            "every conversion from a 128-bit type narrows, nine targets each, and none has a \
+             row: code generation refuses the operand first"
+        );
     }
 
     /// The bounds a conversion row compares are exactly the target bounds its
@@ -1058,10 +1104,8 @@ mod tests {
     #[test]
     fn every_row_takes_its_scratch_from_the_width_it_computes_at() {
         for (governed, kind) in every_checked_row() {
-            let want = match governed.source {
-                NumberType::I64 | NumberType::U64 => GuardWidth::I64,
-                _ => GuardWidth::I32,
-            };
+            let want = machine_width(governed.source)
+                .expect("the catalogue has no row for a 128-bit source");
             assert_eq!(kind.scratch_width(), want, "{governed:?}");
         }
     }

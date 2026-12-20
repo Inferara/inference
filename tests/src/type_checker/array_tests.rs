@@ -988,7 +988,7 @@ mod literal_range_validation {
     }
 
     #[test]
-    fn test_i128_overflow_i32_passes_type_checker() {
+    fn test_huge_literal_in_i32_passes_type_checker() {
         let source =
             r#"fn test() -> i32 { let x: i32 = 99999999999999999999999999999999; return 0; }"#;
         let result = try_type_check(source);
@@ -1000,7 +1000,7 @@ mod literal_range_validation {
     }
 
     #[test]
-    fn test_i128_overflow_u64_passes_type_checker() {
+    fn test_huge_literal_in_u64_passes_type_checker() {
         let source = r#"fn test() -> i32 { let x: u64 = 999999999999999999999999999999999999999999; return 0; }"#;
         let result = try_type_check(source);
         assert!(
@@ -1011,7 +1011,7 @@ mod literal_range_validation {
     }
 
     #[test]
-    fn test_i128_overflow_i8_passes_type_checker() {
+    fn test_huge_literal_in_i8_passes_type_checker() {
         let source =
             r#"fn test() -> i32 { let x: i8 = 99999999999999999999999999999999; return 0; }"#;
         let result = try_type_check(source);
@@ -1023,7 +1023,7 @@ mod literal_range_validation {
     }
 
     #[test]
-    fn test_i128_overflow_array_element_passes_type_checker() {
+    fn test_huge_literal_in_array_element_passes_type_checker() {
         let source = r#"fn test() -> i32 { let arr: [u8; 2] = [1, 99999999999999999999999999999999]; return 0; }"#;
         let result = try_type_check(source);
         assert!(
@@ -1034,7 +1034,7 @@ mod literal_range_validation {
     }
 
     #[test]
-    fn test_i128_overflow_constant_passes_type_checker() {
+    fn test_huge_literal_in_constant_passes_type_checker() {
         let source =
             r#"fn test() -> i32 { const X: i32 = 99999999999999999999999999999999; return 0; }"#;
         let result = try_type_check(source);
@@ -1045,8 +1045,28 @@ mod literal_range_validation {
         );
     }
 
+    /// The widest types are no exception: a literal past `u128::MAX` or below
+    /// `i128::MIN` is the analysis rule's to refuse, not the type checker's.
     #[test]
-    fn test_i128_overflow_assignment_passes_type_checker() {
+    fn test_literal_past_the_128_bit_range_passes_type_checker() {
+        for source in [
+            "fn test() { let x: u128 = 340282366920938463463374607431768211456; }",
+            "fn test() { let x: i128 = 170141183460469231731687303715884105728; }",
+            "fn test() { let x: i128 = -170141183460469231731687303715884105729; }",
+            "fn test() { let x: u128 = 999999999999999999999999999999999999999999; }",
+            "fn test() { let a: [u128; 2] = [1, 340282366920938463463374607431768211456]; }",
+        ] {
+            let result = try_type_check(source);
+            assert!(
+                result.is_ok(),
+                "range validation belongs to analysis (A022): {source}: {:?}",
+                result.err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_huge_literal_in_assignment_passes_type_checker() {
         let source = r#"fn test() -> i32 { let mut x: i32 = 0; x = 99999999999999999999999999999999; return 0; }"#;
         let result = try_type_check(source);
         assert!(

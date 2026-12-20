@@ -122,5 +122,7 @@ fn name_and_bit_width(number_type: NumberType) -> (&'static str, u32) {
         NumberType::U32 => ("u32", 32),
         NumberType::I64 => ("i64", 64),
         NumberType::U64 => ("u64", 64),
+        NumberType::I128 => ("i128", 128),
+        NumberType::U128 => ("u128", 128),
     }
 }

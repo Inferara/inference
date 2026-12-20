@@ -607,7 +607,7 @@ fn test() {
 | Operator | Source syntax | Required type | Result type |
 |----------|--------------|---------------|-------------|
 | `Not` | `!x` | `bool` | `bool` |
-| `Neg` | `-x` | Signed integer (i8/i16/i32/i64) | Same as operand |
+| `Neg` | `-x` | Signed integer (i8/i16/i32/i64/i128) | Same as operand |
 | `BitNot` | `~x` | Integer (signed or unsigned) | Same as operand |
 
 ### `BinaryOperandTypeMismatch`
@@ -634,8 +634,8 @@ The note is computed from the two operand types, and names the conversion that l
 | Operand types | Note |
 |---|---|
 | Both integers, one holds every value of the other (`i32` and `i64`, `u16` and `i32`) | Convert the narrower operand with `as` the wider type; the conversion cannot fail. |
-| Both integers, neither holds the other, a wider type holds both (`i32` and `u32` → `i64`) | Convert both operands with `as` the narrowest type that holds every value of both. |
-| Both integers, no type holds both (`i64` and `u64`) | Decide which type the operation belongs to and convert the other operand with `as`, which traps if the value does not fit (`wrapping(... as T)` keeps the low bits instead). |
+| Both integers, neither holds the other, a wider type holds both (`i32` and `u32` → `i64`, `i64` and `u64` → `i128`) | Convert both operands with `as` the narrowest type that holds every value of both. |
+| Both integers, no type holds both (`u128` and `i64`) | Decide which type the operation belongs to and convert the other operand with `as`, which traps if the value does not fit (`wrapping(... as T)` keeps the low bits instead). |
 | Not both integers (`bool` and `i32`) | The two never combine; change one of the two declarations. |
 
 **This is not the same as an integer literal in an operand position.** Two *typed* values of different widths never combine on their own: Inference has no implicit widening, so the fix is an explicit `as` conversion or a change at a declaration. An integer *literal* is a different thing — it has no type of its own until a position gives it one, so `let x: i64 = 10; let z: i64 = x + 20;` is fine: the literal `20` takes `x`'s type rather than being widened from `i32`. See [Integer Literal Typing](./type-system.md#integer-literal-typing) for which positions supply a type and how far it descends.
@@ -644,7 +644,7 @@ The note never suggests an annotation on an operand, because in the usual case b
 
 ### `InvalidCast`
 
-An `as` conversion whose operand type or target type is not an integer type. `as` converts only between `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32` and `u64`.
+An `as` conversion whose operand type or target type is not an integer type. `as` converts only between `i8`, `i16`, `i32`, `i64`, `i128`, `u8`, `u16`, `u32`, `u64` and `u128`.
 
 **Example**:
 
@@ -652,7 +652,8 @@ An `as` conversion whose operand type or target type is not an integer type. `as
 fn test(flag: bool, x: i32) {
     let a: i32 = flag as i32;
     // Error: cannot convert `bool` to `i32` with `as`; `as` converts only between the
-    //        integer types (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`)
+    //        integer types (`i8`, `i16`, `i32`, `i64`, `i128`, `u8`, `u16`, `u32`, `u64`,
+    //        `u128`)
     // note: a `bool` has no numeric value; choose the integer with an `if` on it
     let b: bool = x as bool;
     // note: to test an integer, compare it, as in `x != 0`

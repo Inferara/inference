@@ -107,6 +107,37 @@ mod stellar_gate_tests {
         assert!(message.contains("issue #324"), "{message}");
     }
 
+    /// A 128-bit integer on the contract surface is refused for being 128 bits,
+    /// not for being wider than the target's 32-bit scalars: code generation
+    /// refuses it before the export gate reads a descriptor, so its author is
+    /// pointed at #559 and never told the 64-bit story of issue #324. With
+    /// analysis run, as a real build runs it, the outcome is the same.
+    #[test]
+    fn a_128_bit_export_is_refused_for_its_width_not_by_the_gate() {
+        for source in [
+            "pub fn f(x: u128) -> u32 { return 1; }",
+            "pub fn f(x: i128) -> u32 { return 1; }",
+            "pub fn f(a: u32, x: u128) -> u32 { return a; }",
+            "pub fn f() -> u128 { return 1; }",
+            "pub fn f() -> i128 { return 1; }",
+        ] {
+            let ty = if source.contains("i128") { "i128" } else { "u128" };
+            let with_analysis =
+                codegen_with_target_mode(source, Target::Stellar, CompilationMode::Compile)
+                    .expect_err("a 128-bit export must be refused")
+                    .to_string();
+            for message in [refused(source), with_analysis] {
+                assert!(
+                    message.contains(&format!("`{ty}` cannot be lowered to WebAssembly yet")),
+                    "{source}: {message}"
+                );
+                assert!(message.contains("#559"), "{source}: {message}");
+                assert!(!message.contains("#324"), "{source}: {message}");
+                assert!(!message.contains("Stellar target"), "{source}: {message}");
+            }
+        }
+    }
+
     /// The parameter name comes from the export descriptor, which records a
     /// parameter written `_` as having none, so the refusal has to degrade to
     /// the position alone rather than to a wrong name or a panic.

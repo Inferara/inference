@@ -847,10 +847,12 @@ pub(crate) fn parse_simple_type(type_name: &str) -> Option<SimpleTypeKind> {
         "i16" => Some(SimpleTypeKind::I16),
         "i32" => Some(SimpleTypeKind::I32),
         "i64" => Some(SimpleTypeKind::I64),
+        "i128" => Some(SimpleTypeKind::I128),
         "u8" => Some(SimpleTypeKind::U8),
         "u16" => Some(SimpleTypeKind::U16),
         "u32" => Some(SimpleTypeKind::U32),
         "u64" => Some(SimpleTypeKind::U64),
+        "u128" => Some(SimpleTypeKind::U128),
         _ => None,
     }
 }

@@ -673,6 +673,46 @@ mod analysis_rules_tests {
         );
     }
 
+    /// Both 128-bit types are refused as an index in every position an index
+    /// is written, reported once per access, as A019 alone: A056 does not
+    /// measure an index A019 refuses (#559).
+    #[test]
+    fn a019_128_bit_array_index_rejected() {
+        for ty in ["u128", "i128"] {
+            for (position, body) in [
+                ("read", "return a[i];"),
+                ("store", "a[i] = 7; return 0;"),
+                ("nested", "let g: [[i32; 2]; 2] = [[1, 2], [3, 4]]; return g[0][i];"),
+                ("condition", "if a[i] > 0 { return 1; } return 0;"),
+            ] {
+                let source = format!(
+                    "fn test(i: {ty}) -> i32 {{ let mut a: [i32; 3] = [1, 2, 3]; {body} }}"
+                );
+                let errors = expect_errors(&source);
+                let ids: Vec<&str> = errors.iter().map(AnalysisDiagnostic::rule_id).collect();
+                assert_eq!(ids, ["A019"], "{ty} index, {position}: {errors:?}");
+                assert_eq!(
+                    errors[0].to_string(),
+                    format!("array index must be a 32-bit integer type, found `{ty}`"),
+                    "{ty} index, {position}"
+                );
+            }
+        }
+    }
+
+    /// A 128-bit value converted to an index type is an ordinary index.
+    #[test]
+    fn a019_a_converted_128_bit_index_is_accepted() {
+        for ty in ["u128", "i128"] {
+            let source = format!(
+                "fn test(i: {ty}) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; \
+                 let j: u32 = wrapping(i as u32); let mut r: i32 = 0; \
+                 if j < 4 {{ r = a[j]; }} return r; }}"
+            );
+            assert!(analyze(&source).is_ok(), "{ty}: {:?}", analyze(&source).err());
+        }
+    }
+
     #[test]
     fn a019_i32_array_index_accepted() {
         let source = r#"
@@ -696,6 +736,127 @@ mod analysis_rules_tests {
     }
 
     // A022: LiteralOutOfRange ---
+
+    /// The A022 findings for a binding of type `ty` initialized with
+    /// `literal`, as `(type, min, max)`.
+    fn a022_at(ty: &str, literal: &str) -> Vec<(String, String, String)> {
+        let source = format!("fn test() {{ let x: {ty} = {literal}; }}");
+        match analyze(&source) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors
+                .errors()
+                .iter()
+                .filter_map(|e| match e {
+                    AnalysisDiagnostic::LiteralOutOfRange {
+                        type_name, min, max, ..
+                    } => Some((type_name.clone(), min.to_string(), max.to_string())),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    const U128_MAX: &str = "340282366920938463463374607431768211455";
+    const I128_MAX: &str = "170141183460469231731687303715884105727";
+    const I128_MIN: &str = "-170141183460469231731687303715884105728";
+
+    /// The accepted `u128` literals reach its maximum, through the values
+    /// past `u64` and past `i128`, and stop exactly there; a negative one is
+    /// out of range, glued sign and all.
+    #[test]
+    fn a022_u128_literals_are_exactly_its_range() {
+        for literal in [
+            "0",
+            "1",
+            "18446744073709551615",
+            "18446744073709551616",
+            I128_MAX,
+            "170141183460469231731687303715884105728",
+            "340282366920938463463374607431768211454",
+            U128_MAX,
+        ] {
+            assert_eq!(a022_at("u128", literal), vec![], "u128 = {literal}");
+        }
+        let range = ("u128".to_string(), "0".to_string(), U128_MAX.to_string());
+        for literal in [
+            "340282366920938463463374607431768211456",
+            "999999999999999999999999999999999999999999",
+            "-1",
+            I128_MIN,
+        ] {
+            assert_eq!(a022_at("u128", literal), vec![range.clone()], "u128 = {literal}");
+        }
+    }
+
+    /// `i128` accepts its glued minimum and its maximum and nothing past
+    /// either; `2^127`, which `u128` accepts, is one past it.
+    #[test]
+    fn a022_i128_literals_are_exactly_its_range() {
+        for literal in [
+            "0",
+            "-1",
+            "18446744073709551616",
+            "-18446744073709551616",
+            I128_MAX,
+            I128_MIN,
+            "-170141183460469231731687303715884105727",
+        ] {
+            assert_eq!(a022_at("i128", literal), vec![], "i128 = {literal}");
+        }
+        let range = ("i128".to_string(), I128_MIN.to_string(), I128_MAX.to_string());
+        for literal in [
+            "170141183460469231731687303715884105728",
+            "-170141183460469231731687303715884105729",
+            U128_MAX,
+            "340282366920938463463374607431768211456",
+        ] {
+            assert_eq!(a022_at("i128", literal), vec![range.clone()], "i128 = {literal}");
+        }
+    }
+
+    /// The message states the 128-bit range in full.
+    #[test]
+    fn a022_128_bit_message_states_the_range() {
+        let errors = expect_errors(
+            "fn test() { let x: u128 = 340282366920938463463374607431768211456; }",
+        );
+        let text = errors[0].to_string();
+        assert!(
+            text.contains(&format!("out of range for type `u128` (valid range: 0..={U128_MAX})")),
+            "{text}"
+        );
+        let errors = expect_errors(
+            "fn test() { let x: i128 = -170141183460469231731687303715884105729; }",
+        );
+        let text = errors[0].to_string();
+        assert!(
+            text.contains(&format!(
+                "out of range for type `i128` (valid range: {I128_MIN}..={I128_MAX})"
+            )),
+            "{text}"
+        );
+    }
+
+    /// A literal typed at a narrower width by its position is still measured
+    /// at that width when a 128-bit operand is nearby only through a
+    /// conversion.
+    #[test]
+    fn a022_a_literal_beside_a_conversion_to_128_bits_is_measured_at_its_own_type() {
+        assert_eq!(
+            a022_at("u128", "18446744073709551616"),
+            vec![],
+            "a value past `u64` is a `u128`"
+        );
+        let source = "fn test(a: u64) -> u128 { return (a + 18446744073709551616) as u128; }";
+        let errors = expect_errors(source);
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, AnalysisDiagnostic::LiteralOutOfRange { type_name, .. }
+                    if type_name == "u64")),
+            "the literal is typed by `a`, a `u64`: {errors:?}"
+        );
+    }
 
     #[test]
     fn a022_i8_out_of_range() {
@@ -933,7 +1094,7 @@ mod analysis_rules_tests {
     }
 
     #[test]
-    fn a022_i128_overflow_i32() {
+    fn a022_huge_literal_i32() {
         let source =
             r#"fn test() -> i32 { let x: i32 = 99999999999999999999999999999999; return 0; }"#;
         let errors = expect_errors(source);
@@ -942,12 +1103,12 @@ mod analysis_rules_tests {
             .any(|e| matches!(e, AnalysisDiagnostic::LiteralOutOfRange { .. }));
         assert!(
             has_a022,
-            "expected LiteralOutOfRange for i128 overflow, got: {errors:?}"
+            "expected LiteralOutOfRange for a huge literal, got: {errors:?}"
         );
     }
 
     #[test]
-    fn a022_i128_overflow_u64() {
+    fn a022_huge_literal_u64() {
         let source = r#"fn test() -> i32 { let x: u64 = 999999999999999999999999999999999999999999; return 0; }"#;
         let errors = expect_errors(source);
         let has_a022 = errors
@@ -955,12 +1116,12 @@ mod analysis_rules_tests {
             .any(|e| matches!(e, AnalysisDiagnostic::LiteralOutOfRange { .. }));
         assert!(
             has_a022,
-            "expected LiteralOutOfRange for u64 i128 overflow, got: {errors:?}"
+            "expected LiteralOutOfRange for u64 huge literal, got: {errors:?}"
         );
     }
 
     #[test]
-    fn a022_i128_overflow_i8() {
+    fn a022_huge_literal_i8() {
         let source =
             r#"fn test() -> i32 { let x: i8 = 99999999999999999999999999999999; return 0; }"#;
         let errors = expect_errors(source);
@@ -969,12 +1130,12 @@ mod analysis_rules_tests {
             .any(|e| matches!(e, AnalysisDiagnostic::LiteralOutOfRange { .. }));
         assert!(
             has_a022,
-            "expected LiteralOutOfRange for i8 i128 overflow, got: {errors:?}"
+            "expected LiteralOutOfRange for i8 huge literal, got: {errors:?}"
         );
     }
 
     #[test]
-    fn a022_i128_overflow_array_element() {
+    fn a022_huge_literal_array_element() {
         let source =
             r#"fn test() -> i32 { let arr: [u8; 2] = [1, 99999999999999999999999999999999]; return 0; }"#;
         let errors = expect_errors(source);
@@ -983,12 +1144,12 @@ mod analysis_rules_tests {
             .any(|e| matches!(e, AnalysisDiagnostic::LiteralOutOfRange { .. }));
         assert!(
             has_a022,
-            "expected LiteralOutOfRange for array i128 overflow, got: {errors:?}"
+            "expected LiteralOutOfRange for array huge literal, got: {errors:?}"
         );
     }
 
     #[test]
-    fn a022_i128_overflow_constant() {
+    fn a022_huge_literal_constant() {
         let source =
             r#"fn test() -> i32 { const X: i32 = 99999999999999999999999999999999; return 0; }"#;
         let errors = expect_errors(source);
@@ -997,12 +1158,12 @@ mod analysis_rules_tests {
             .any(|e| matches!(e, AnalysisDiagnostic::LiteralOutOfRange { .. }));
         assert!(
             has_a022,
-            "expected LiteralOutOfRange for constant i128 overflow, got: {errors:?}"
+            "expected LiteralOutOfRange for constant huge literal, got: {errors:?}"
         );
     }
 
     #[test]
-    fn a022_i128_overflow_assignment() {
+    fn a022_huge_literal_assignment() {
         let source =
             r#"fn test() -> i32 { let mut x: i32 = 0; x = 99999999999999999999999999999999; return 0; }"#;
         let errors = expect_errors(source);
@@ -1011,7 +1172,7 @@ mod analysis_rules_tests {
             .any(|e| matches!(e, AnalysisDiagnostic::LiteralOutOfRange { .. }));
         assert!(
             has_a022,
-            "expected LiteralOutOfRange for assignment i128 overflow, got: {errors:?}"
+            "expected LiteralOutOfRange for assignment huge literal, got: {errors:?}"
         );
     }
 

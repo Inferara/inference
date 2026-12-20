@@ -95,7 +95,7 @@ with `infc --target stellar` or `[build] target = "stellar"` in an
 | WASM proposals the module uses | `mutable-globals` only — a module with linear memory exports its mutable `__stack_pointer` global — and no instruction outside WebAssembly 1.0 | See "What the compiler emits" below |
 | Compilation mode | `compile` only | Proof mode emits the custom 0xfc non-deterministic instructions, which no Soroban host decodes |
 | Recorded `OptLevel` (compile) | `Oz` under `release`, `O0` under `debug` — no optimization pass currently acts on either | `Oz` is the target's `default_opt_level`, matching the toolchain convention for the platform |
-| Floats | Impossible — no float instruction can be emitted, at any target | The language has no floating-point type: `SimpleTypeKind` (`core/ast`) admits the unit type `()`, `bool` and the eight integer widths and nothing else |
+| Floats | Impossible — no float instruction can be emitted, at any target | The language has no floating-point type: `SimpleTypeKind` (`core/ast`) admits the unit type `()`, `bool` and the ten integer widths and nothing else |
 
 #### The value ABI
 
@@ -524,7 +524,7 @@ instruction set and the shape of its linear memory, and nothing else.
 | Compilation mode | `compile` only | Proof mode emits the custom 0xfc non-deterministic instructions, which the interpreter's decoder does not define |
 | Linear memory | Fixed and defined by the module: `[memory] max-pages` / `--max-memory-pages` above the page count fails the build, and so does `[memory] import` / `--import-memory`, for now | `Target::permits_memory_growth()` is `false`: the interpreter is loaded with `memory.grow` disallowed, as `spacewasm_std` and `infs run` load it, so room above the size could never be reached. `Target::supports_imported_memory()` is `false`: the interpreter can bind a memory its embedder registers, but this toolchain does not build for one, and the F´ reference hosts `infs run` provides register functions only; building for an imported memory here is tracked under issue #547 |
 | Recorded `OptLevel` (compile) | `Os` under `release`, `O0` under `debug` — no optimization pass currently acts on either | `Os` is the target's `default_opt_level`: size is the scarce resource on a flight computer |
-| Floats | Impossible — no float instruction can be emitted, at any target | The language has no floating-point type: `SimpleTypeKind` (`core/ast`) admits the unit type `()`, `bool` and the eight integer widths and nothing else |
+| Floats | Impossible — no float instruction can be emitted, at any target | The language has no floating-point type: `SimpleTypeKind` (`core/ast`) admits the unit type `()`, `bool` and the ten integer widths and nothing else |
 | Emitted bytes | Identical to a `wasm32` compile-mode build of the same source | Nothing on the emission path reads a target; see the procedure below |
 
 #### What the interpreter decodes
@@ -724,7 +724,7 @@ written through. For a `wide.inf` declaring
 ```text
 $ infc wide.inf --target spacewasm
 Parsed: wide.inf
-1:9: error[A055]: `wide` declares 256 parameter words, and SpaceWasm accepts at most 255 in one function: 256 for 256 `u32` parameters; SpaceWasm counts a function's parameters in four-byte words — two for an `i64` or `u64`, one for any other type, a struct or an array included, since it is passed as its address — and records the count in a single byte, so it refuses to load a module that declares more; pass related values together in a struct, which costs one word however many fields it has, or split the function
+1:9: error[A055]: `wide` declares 256 parameter words, and SpaceWasm accepts at most 255 in one function: 256 for 256 `u32` parameters; SpaceWasm counts a function's parameters in four-byte words — two for an `i64` or `u64`, four for an `i128` or `u128`, one for any other type, a struct or an array included, since it is passed as its address — and records the count in a single byte, so it refuses to load a module that declares more; pass related values together in a struct, which costs one word however many fields it has, or split the function
 ```
 
 The conformance check still counts parameter words in the finished module,

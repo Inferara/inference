@@ -354,10 +354,12 @@ mod tests {
             NumberType::I16 => ConstInt::from(bits as i16),
             NumberType::I32 => ConstInt::from(bits as i32),
             NumberType::I64 => ConstInt::from(bits as i64),
+            NumberType::I128 => ConstInt::from(bits as i128),
             NumberType::U8 => ConstInt::from(bits as u8),
             NumberType::U16 => ConstInt::from(bits as u16),
             NumberType::U32 => ConstInt::from(bits as u32),
             NumberType::U64 => ConstInt::from(bits as u64),
+            NumberType::U128 => ConstInt::from(bits),
         }
     }
 
@@ -869,19 +871,36 @@ mod tests {
             let range = number.range();
             let (min, max) = (*range.start(), *range.end());
             let name = number.as_str();
-            let span = ConstInt::from(1_u128 << number.bits());
             assert_eq!(min.wrap_into(number), min, "{name} min");
             assert_eq!(max.wrap_into(number), max, "{name} max");
             assert_eq!(ConstInt::ZERO.wrap_into(number), ConstInt::ZERO, "{name}");
             assert_eq!(min.checked_sub(c(1)).unwrap().wrap_into(number), max, "{name} min-1");
-            assert_eq!(max.checked_add(c(1)).unwrap().wrap_into(number), min, "{name} max+1");
-            assert_eq!(span.wrap_into(number), ConstInt::ZERO, "{name} 2^bits");
-            assert_eq!((-span).wrap_into(number), ConstInt::ZERO, "{name} -2^bits");
-            assert_eq!(
-                max.checked_add(span).unwrap().wrap_into(number),
-                max,
-                "{name} max+2^bits"
-            );
+            if number == NumberType::U128 {
+                assert_eq!(max.checked_add(c(1)), None, "u128::MAX + 1 is 2^128, past the range");
+            } else {
+                let past = max.checked_add(c(1)).unwrap();
+                assert_eq!(past.wrap_into(number), min, "{name} max+1");
+            }
+            if number.bits() < 128 {
+                let span = ConstInt::from(1_u128 << number.bits());
+                assert_eq!(span.wrap_into(number), ConstInt::ZERO, "{name} 2^bits");
+                assert_eq!((-span).wrap_into(number), ConstInt::ZERO, "{name} -2^bits");
+                assert_eq!(
+                    max.checked_add(span).unwrap().wrap_into(number),
+                    max,
+                    "{name} max+2^bits"
+                );
+            } else {
+                let below_span = ConstInt::MAX;
+                let want = if number.is_signed() { c(-1) } else { max };
+                assert_eq!(below_span.wrap_into(number), want, "{name} 2^bits-1");
+                assert_eq!((-below_span).wrap_into(number), c(1), "{name} -(2^bits-1)");
+                assert_eq!(
+                    max.checked_sub(ConstInt::MAX).unwrap().wrap_into(number),
+                    min,
+                    "{name} max-(2^bits-1) is max+1 modulo 2^bits"
+                );
+            }
             for value in boundary_values() {
                 let wrapped = value.wrap_into(number);
                 assert!(range.contains(&wrapped), "{value} at {name} is {wrapped}");
@@ -895,8 +914,13 @@ mod tests {
                 assert_eq!(c(-1).wrap_into(number), max, "{name}");
             }
             assert_eq!(ConstInt::MIN.wrap_into(number), c(1), "{name}");
-            assert_eq!(ConstInt::from(TWO_127).wrap_into(number), ConstInt::ZERO, "{name}");
-            assert_eq!(c(i128::MIN).wrap_into(number), ConstInt::ZERO, "{name}");
+            let (two_127, minus_two_127) = match number {
+                NumberType::I128 => (c(i128::MIN), c(i128::MIN)),
+                NumberType::U128 => (ConstInt::from(TWO_127), ConstInt::from(TWO_127)),
+                _ => (ConstInt::ZERO, ConstInt::ZERO),
+            };
+            assert_eq!(ConstInt::from(TWO_127).wrap_into(number), two_127, "{name}");
+            assert_eq!(c(i128::MIN).wrap_into(number), minus_two_127, "{name}");
         }
     }
 
@@ -1059,18 +1083,45 @@ mod tests {
         check_against_native!(u64, NumberType::U64, stream_pairs!(u64, 8));
     }
 
+    /// `a` and the values `ConstInt` holds that differ from it by a multiple of
+    /// `2^bits`. At 128 bits the span is past the range, and the one alias left
+    /// is the value of the opposite sign, `a - 2^128` or `a + 2^128`.
+    fn aliases_modulo_the_width(a: ConstInt, number: NumberType) -> Vec<ConstInt> {
+        if number.bits() < 128 {
+            let span = ConstInt::from(1_u128 << number.bits());
+            let far = a.checked_add(span).unwrap();
+            let farther = a.checked_sub(span).unwrap().checked_sub(span).unwrap();
+            vec![far, farther]
+        } else if a.is_negative() {
+            vec![ConstInt::from(a.twos_complement())]
+        } else {
+            vec![negated(a.magnitude().wrapping_neg())]
+        }
+    }
+
+    #[test]
+    fn the_128_bit_aliases_are_the_values_of_the_opposite_sign() {
+        assert_eq!(aliases_modulo_the_width(c(3), NumberType::U128), vec![negated(u128::MAX - 2)]);
+        assert_eq!(
+            aliases_modulo_the_width(c(-3), NumberType::I128),
+            vec![ConstInt::from(u128::MAX - 2)]
+        );
+        assert_eq!(aliases_modulo_the_width(ConstInt::MAX, NumberType::U128), vec![c(-1)]);
+        assert_eq!(
+            aliases_modulo_the_width(c(i128::MAX), NumberType::I128),
+            vec![negated(TWO_127 + 1)]
+        );
+    }
+
     /// A wrapping operation reads its operands at the type, so an operand
     /// outside the type's range acts as the value of the type it wraps to.
     #[test]
     fn wrapping_operations_read_operands_modulo_the_width() {
         for &number in NumberType::ALL {
             let name = number.as_str();
-            let span = ConstInt::from(1_u128 << number.bits());
             for a in [c(3), c(-3), *number.range().end()] {
                 for b in [c(5), c(-7)] {
-                    let far = a.checked_add(span).unwrap();
-                    let farther = a.checked_sub(span).unwrap().checked_sub(span).unwrap();
-                    for alias in [far, farther] {
+                    for alias in aliases_modulo_the_width(a, number) {
                         assert_eq!(
                             alias.wrapping_add_at(b, number),
                             a.wrapping_add_at(b, number),

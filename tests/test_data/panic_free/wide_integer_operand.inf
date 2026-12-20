@@ -1,0 +1,3 @@
+// A `u128` product compared with zero: the product is the first value with no
+// WebAssembly value type, ahead of its two converted operands.
+pub fn f(x: u64) -> bool { return x as u128 * x as u128 == 0; }

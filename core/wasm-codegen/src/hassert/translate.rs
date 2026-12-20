@@ -1892,6 +1892,16 @@ impl<'a> SpecFnTranslator<'a> {
     /// diagnostic is recorded and a zero sentinel returned, so a single pass
     /// still collects every problem before the build is discarded.
     fn term(&mut self, expr: ExprId, mode: Mode) -> HTerm {
+        if let Some(number) = self.number_type_of(expr).and_then(wide_number)
+            && !self.names_a_binding(expr)
+        {
+            self.error(
+                PCode::P004,
+                self.arena[expr].location,
+                wide_integer_term_message(number),
+            );
+            return zero_sentinel();
+        }
         match &self.arena[expr].kind {
             Expr::Parenthesized { expr } => {
                 let expr = *expr;
@@ -1998,6 +2008,31 @@ impl<'a> SpecFnTranslator<'a> {
         }
     }
 
+    /// Whether `expr` passes a value through or reads a binding rather than
+    /// producing one: a parenthesized or annotated expression, a local or
+    /// parameter, or an element or field read out of one. Such a node is not
+    /// refused for its type on its own: the expression inside it is, and a
+    /// binding's declaration already was.
+    ///
+    /// Staying silent here is sound because every binding declaration of a
+    /// 128-bit type — a parameter, a `let`, a drawn `@` — is itself refused,
+    /// so the build is discarded and the 128-bit answer `num_class` gives for
+    /// such a read never reaches an emitted term.
+    fn names_a_binding(&self, expr: ExprId) -> bool {
+        match &self.arena[expr].kind {
+            Expr::Parenthesized { .. } | Expr::ArithMode { .. } => true,
+            Expr::ArrayIndexAccess { array: base, .. } | Expr::MemberAccess { expr: base, .. } => {
+                let root = self.arena.peel_transparent(*base);
+                matches!(
+                    self.arena[root].kind,
+                    Expr::Identifier(_) | Expr::ArrayIndexAccess { .. } | Expr::MemberAccess { .. }
+                ) && self.names_a_binding(root)
+            }
+            Expr::Identifier(_) => self.ctx.module_const_ref(expr).is_none(),
+            _ => false,
+        }
+    }
+
     /// The conversion `operand as T` at `expr`: the wrapping one, whatever mode
     /// governs it, mirroring `lower_cast_expression` in `crate::compiler` on the
     /// path that compiles it under `wrapping(...)`.
@@ -2033,6 +2068,22 @@ impl<'a> SpecFnTranslator<'a> {
             return zero_sentinel();
         };
         let term = self.term(operand, mode);
+        // A 128-bit source is refused where it is produced: translating the
+        // operand reported it, or it reads a binding whose declaration was.
+        if wide_number(from).is_some() {
+            return zero_sentinel();
+        }
+        // A 128-bit target never arrives: `term` refuses the conversion as a
+        // whole before dispatching here. The arm stays so no path can build a
+        // term at that width.
+        if let Some(number) = wide_number(to) {
+            self.error(
+                PCode::P004,
+                self.arena[expr].location,
+                wide_integer_term_message(number),
+            );
+            return zero_sentinel();
+        }
         let (from_kind, to_kind) = (TypeInfoKind::Number(from), TypeInfoKind::Number(to));
         let converted = match (num_class(Some(&from_kind)), num_class(Some(&to_kind))) {
             (HNumType::I32, HNumType::I64) => {
@@ -2070,7 +2121,20 @@ impl<'a> SpecFnTranslator<'a> {
                  records a type for every literal",
             );
         match kind {
-            TypeInfoKind::Number(width) => HTerm::Const(number_const(width, value)),
+            TypeInfoKind::Number(width) => {
+                if let Some(constant) = number_const(width, value) {
+                    HTerm::Const(constant)
+                } else {
+                    // Not reached from `term`, whose 128-bit gate refuses the
+                    // literal first; kept so the match over widths is total.
+                    self.error(
+                        PCode::P004,
+                        self.arena[expr].location,
+                        wide_integer_term_message(width),
+                    );
+                    zero_sentinel()
+                }
+            }
             other => {
                 self.error(
                     PCode::P004,
@@ -2093,7 +2157,16 @@ impl<'a> SpecFnTranslator<'a> {
                 self.error_non_scalar_expr(expr);
                 zero_sentinel()
             }
-            Some(value) => const_scalar_term(value),
+            // A 128-bit scalar is refused by `term`'s gate before this call;
+            // the fallback exists because `const_scalar_term` is total.
+            Some(value) => const_scalar_term(value).unwrap_or_else(|number| {
+                self.error(
+                    PCode::P004,
+                    self.arena[expr].location,
+                    wide_integer_term_message(number),
+                );
+                zero_sentinel()
+            }),
             None => zero_sentinel(),
         }
     }
@@ -2141,6 +2214,14 @@ impl<'a> SpecFnTranslator<'a> {
                 return AggValue::Sentinel;
             }
             self.leaves_introduced += count;
+        }
+        if let Some(number) = const_wide_leaf(value) {
+            self.error(
+                PCode::P004,
+                self.arena[at].location,
+                wide_integer_term_message(number),
+            );
+            return AggValue::Sentinel;
         }
         const_agg_value(value)
     }
@@ -2364,11 +2445,8 @@ impl<'a> SpecFnTranslator<'a> {
     /// (`relop Eq 0`), bitwise `~` is `xor -1` (narrowed).
     fn unary(&mut self, expr: ExprId, inner: ExprId, op: &UnaryOperatorKind, mode: Mode) -> HTerm {
         let kind = self.ctx.get_node_typeinfo(node_expr(expr)).map(|t| t.kind);
-        let is_i64 = matches!(
-            kind,
-            Some(TypeInfoKind::Number(NumberType::I64 | NumberType::U64))
-        );
-        let num_ty = if is_i64 { HNumType::I64 } else { HNumType::I32 };
+        let num_ty = num_class(kind.as_ref());
+        let is_i64 = num_ty == HNumType::I64;
         let inner_term = self.term(inner, mode);
         match op {
             UnaryOperatorKind::Neg => {
@@ -3487,7 +3565,8 @@ impl<'a> SpecFnTranslator<'a> {
     /// *field's* type resolves relative to the struct's defining file.
     fn kind_is_scalar_in(&self, kind: &TypeInfoKind, module_path: &[String]) -> bool {
         match kind {
-            TypeInfoKind::Bool | TypeInfoKind::Number(_) | TypeInfoKind::Enum(_, _) => true,
+            TypeInfoKind::Bool | TypeInfoKind::Enum(_, _) => true,
+            TypeInfoKind::Number(number) => wide_number(*number).is_none(),
             TypeInfoKind::Custom(name) => self.ctx.lookup_enum_in(name, module_path).is_some(),
             TypeInfoKind::Qualified(path) => {
                 let segments: Vec<String> = path.split("::").map(str::to_string).collect();
@@ -4669,8 +4748,11 @@ impl<'a> SpecFnTranslator<'a> {
     /// the type checker records a type for every expression it accepts.
     fn error_non_scalar_expr(&mut self, expr: ExprId) {
         let message = match self.ctx.get_node_typeinfo(node_expr(expr)) {
-            Some(info) if self.kind_is_aggregate(&info.kind) => aggregate_not_a_term_message(&info),
-            Some(info) => non_scalar_term_message(&info),
+            Some(info) => match self.wide_leaf(&info.kind) {
+                Some(number) => wide_integer_term_message(number),
+                None if self.kind_is_aggregate(&info.kind) => aggregate_not_a_term_message(&info),
+                None => non_scalar_term_message(&info),
+            },
             None => unknown_type_term_message(),
         };
         self.error(PCode::P004, self.arena[expr].location, message);
@@ -4679,11 +4761,32 @@ impl<'a> SpecFnTranslator<'a> {
     /// Renders the diagnostic message for a non-scalar type in term/parameter
     /// position.
     fn non_scalar_message(&self, ty: TypeId) -> String {
-        non_scalar_term_message(&TypeInfo::from_type_id(self.arena, ty))
+        let info = TypeInfo::from_type_id(self.arena, ty);
+        match self.wide_leaf(&info.kind) {
+            Some(number) => wide_integer_term_message(number),
+            None => non_scalar_term_message(&info),
+        }
+    }
+
+    /// The 128-bit integer type `kind` is or holds as a leaf, looking through
+    /// arrays and one level of struct fields — the aggregate surface a
+    /// specification names. A type refused for holding one is refused for that
+    /// reason, rather than with the surface description, which lists the
+    /// integers among what a term can be.
+    fn wide_leaf(&self, kind: &TypeInfoKind) -> Option<NumberType> {
+        let element = innermost_element(kind);
+        wide_scalar_leaf(element).or_else(|| {
+            self.struct_info_of_kind(element)?
+                .fields
+                .iter()
+                .find_map(|field| wide_scalar_leaf(innermost_element(&field.type_info.kind)))
+        })
     }
 
     /// Emits the right diagnostic for a `@` at a non-scalar type: [`PCode::P008`]
-    /// for a compound (array/struct) type, [`PCode::P004`] otherwise. The
+    /// for a compound (array/struct) type, [`PCode::P004`] otherwise. A type
+    /// holding a 128-bit integer gets the 128-bit `P004` whatever its shape:
+    /// quantifying its components one by one would not help. The
     /// `P008` wording is mode-aware — in a reachability body the reason a
     /// compound `@` is impossible is different (a choice arrives as one scalar
     /// parameter of the run the obligation is about), while a universal body
@@ -4698,7 +4801,9 @@ impl<'a> SpecFnTranslator<'a> {
     /// of the same struct, never a different diagnostic.
     fn emit_non_scalar_uzumaki(&mut self, ty: TypeId, location: Location, mode: Mode) {
         let type_info = TypeInfo::from_type_id(self.arena, ty);
-        if self.kind_is_aggregate(&type_info.kind) {
+        if let Some(number) = self.wide_leaf(&type_info.kind) {
+            self.error(PCode::P004, location, wide_integer_term_message(number));
+        } else if self.kind_is_aggregate(&type_info.kind) {
             let rendered = type_info.to_string();
             let message = if mode.binds_choice_slots() {
                 self.reach_uzumaki_message(&rendered)
@@ -4713,7 +4818,7 @@ impl<'a> SpecFnTranslator<'a> {
             };
             self.error(PCode::P008, location, message);
         } else {
-            self.error(PCode::P004, location, non_scalar_term_message(&type_info));
+            self.error(PCode::P004, location, self.non_scalar_message(ty));
         }
     }
 
@@ -4760,7 +4865,11 @@ impl<'a> SpecFnTranslator<'a> {
                 self.error(PCode::P008, location, message);
             }
             Some(kind) => {
-                self.error(PCode::P004, location, non_scalar_term_message(&kind));
+                let message = match self.wide_leaf(&kind) {
+                    Some(number) => wide_integer_term_message(number),
+                    None => non_scalar_term_message(&kind),
+                };
+                self.error(PCode::P004, location, message);
             }
             None => {
                 self.error(PCode::P004, location, unknown_type_term_message());
@@ -5238,6 +5347,51 @@ fn non_scalar_term_message(ty: &impl std::fmt::Display) -> String {
     format!("type `{ty}` cannot appear in a specification term; {TERM_SURFACE}")
 }
 
+/// The diagnostic for a 128-bit integer in a specification, distinct from
+/// [`non_scalar_term_message`] because that one's surface description counts
+/// the integers among what a term can be.
+fn wide_integer_term_message(number: NumberType) -> String {
+    format!(
+        "type `{}` cannot appear in a specification term yet: a 128-bit integer is two machine \
+         words, and the proof translation does not represent one as a term — tracked under \
+         issue #559",
+        number.as_str()
+    )
+}
+
+/// The element type an array kind ultimately holds, or `kind` itself when it
+/// is no array.
+fn innermost_element(mut kind: &TypeInfoKind) -> &TypeInfoKind {
+    while let TypeInfoKind::Array(element, _) = kind {
+        kind = &element.kind;
+    }
+    kind
+}
+
+/// The type of `kind` when it is a 128-bit integer.
+fn wide_scalar_leaf(kind: &TypeInfoKind) -> Option<NumberType> {
+    match kind {
+        TypeInfoKind::Number(number) => wide_number(*number),
+        _ => None,
+    }
+}
+
+/// `number`, when it is one of the 128-bit integer types, which no term
+/// represents.
+fn wide_number(number: NumberType) -> Option<NumberType> {
+    match number {
+        NumberType::I128 | NumberType::U128 => Some(number),
+        NumberType::I8
+        | NumberType::I16
+        | NumberType::I32
+        | NumberType::I64
+        | NumberType::U8
+        | NumberType::U16
+        | NumberType::U32
+        | NumberType::U64 => None,
+    }
+}
+
 /// [`non_scalar_term_message`] for a site whose expression the type checker left
 /// untyped, where naming the type is not an option.
 fn unknown_type_term_message() -> String {
@@ -5294,10 +5448,11 @@ fn relop(ty: HNumType, op: HRelop, l: HTerm, r: HTerm) -> HTerm {
 
 /// A scalar module constant's computed value as the constant code generation
 /// emits for it: the low 32 or 64 bits of the two's-complement value, a `bool`
-/// as 0 or 1, an enum as its tag.
+/// as 0 or 1, an enum as its tag. A 128-bit integer is no one term; its type
+/// comes back as the error, for the caller to refuse.
 #[allow(clippy::cast_possible_truncation)]
-fn const_scalar_term(value: &ConstValue) -> HTerm {
-    HTerm::Const(match value {
+fn const_scalar_term(value: &ConstValue) -> Result<HTerm, NumberType> {
+    Ok(HTerm::Const(match value {
         ConstValue::Int { value, number } => {
             let (low, _) = value.twos_complement_halves();
             match number {
@@ -5308,6 +5463,7 @@ fn const_scalar_term(value: &ConstValue) -> HTerm {
                 | NumberType::U8
                 | NumberType::U16
                 | NumberType::U32 => HConst::I32((low as u32).cast_signed()),
+                NumberType::I128 | NumberType::U128 => return Err(*number),
             }
         }
         ConstValue::Bool(value) => HConst::I32(i32::from(*value)),
@@ -5315,7 +5471,19 @@ fn const_scalar_term(value: &ConstValue) -> HTerm {
         ConstValue::Array(_) | ConstValue::Repeat { .. } | ConstValue::Struct(_) => {
             unreachable!("a compound constant is a value tree, never one term")
         }
-    })
+    }))
+}
+
+/// The 128-bit integer type of the first leaf of a module constant's value
+/// that has one, or `None` when every leaf is a term.
+fn const_wide_leaf(value: &ConstValue) -> Option<NumberType> {
+    match value {
+        ConstValue::Int { number, .. } => wide_number(*number),
+        ConstValue::Bool(_) | ConstValue::Enum { .. } => None,
+        ConstValue::Array(elements) => elements.first().and_then(const_wide_leaf),
+        ConstValue::Repeat { value, .. } => const_wide_leaf(value),
+        ConstValue::Struct(fields) => fields.iter().find_map(|(_, field)| const_wide_leaf(field)),
+    }
 }
 
 /// The number of scalar leaves in a module constant's value, saturating like
@@ -5340,8 +5508,10 @@ fn const_leaf_count(value: &ConstValue) -> u32 {
 /// leaves the terms [`const_scalar_term`] gives them.
 fn const_agg_value(value: &ConstValue) -> AggValue {
     match value {
+        // A 128-bit leaf is refused by the caller before the tree is built
+        // (see [`const_wide_leaf`]); the sentinel only keeps this total.
         ConstValue::Int { .. } | ConstValue::Bool(_) | ConstValue::Enum { .. } => {
-            AggValue::Scalar(const_scalar_term(value))
+            const_scalar_term(value).map_or(AggValue::Sentinel, AggValue::Scalar)
         }
         ConstValue::Array(elements) => {
             AggValue::Array(elements.iter().map(const_agg_value).collect())
@@ -5408,9 +5578,10 @@ fn element_child(value: &AggValue, position: usize) -> AggValue {
 /// The constant a number literal denotes at the width recorded for it, chosen
 /// exactly as code generation lowers the same literal: every width below 64 bits
 /// rides in an `i32` constant, and an unsigned value is reinterpreted as the
-/// signed constant with the same bit pattern.
-fn number_const(width: NumberType, value: &str) -> HConst {
-    match width {
+/// signed constant with the same bit pattern. A 128-bit width is no one
+/// constant, and answers `None`.
+fn number_const(width: NumberType, value: &str) -> Option<HConst> {
+    Some(match width {
         // `i8` and `i16` are read at `i32` width, the same latitude code
         // generation takes: whether the value fits the narrower type is the
         // literal-range analysis rule's call, and it has already made it.
@@ -5420,7 +5591,8 @@ fn number_const(width: NumberType, value: &str) -> HConst {
         NumberType::U32 => HConst::I32(parse_at::<u32>(value, width).cast_signed()),
         NumberType::I64 => HConst::I64(parse_at(value, width)),
         NumberType::U64 => HConst::I64(parse_at::<u64>(value, width).cast_signed()),
-    }
+        NumberType::I128 | NumberType::U128 => return None,
+    })
 }
 
 /// The number a literal names, read at the width recorded for it. This is the
@@ -5438,6 +5610,8 @@ fn number_value(width: NumberType, value: &str) -> ConstInt {
         NumberType::U32 => ConstInt::from(parse_at::<u32>(value, width)),
         NumberType::I64 => ConstInt::from(parse_at::<i64>(value, width)),
         NumberType::U64 => ConstInt::from(parse_at::<u64>(value, width)),
+        NumberType::I128 => ConstInt::from(parse_at::<i128>(value, width)),
+        NumberType::U128 => ConstInt::from(parse_at::<u128>(value, width)),
     }
 }
 
@@ -5467,12 +5641,22 @@ fn parse_at<T: std::str::FromStr>(value: &str, width: NumberType) -> T {
 /// The `emit_sub_i32_narrowing` mirror: truncates an i32 result to a sub-word
 /// width. Signed widths sign-extend by `shl`/`shr_s`; unsigned widths mask.
 fn narrow(term: HTerm, kind: Option<&TypeInfoKind>) -> HTerm {
-    match kind {
-        Some(TypeInfoKind::Number(NumberType::I8)) => sign_extend(term, 24),
-        Some(TypeInfoKind::Number(NumberType::I16)) => sign_extend(term, 16),
-        Some(TypeInfoKind::Number(NumberType::U8)) => mask(term, 0xFF),
-        Some(TypeInfoKind::Number(NumberType::U16)) => mask(term, 0xFFFF),
-        _ => term,
+    let Some(TypeInfoKind::Number(number)) = kind else {
+        return term;
+    };
+    match number {
+        NumberType::I8 => sign_extend(term, 24),
+        NumberType::I16 => sign_extend(term, 16),
+        NumberType::U8 => mask(term, 0xFF),
+        NumberType::U16 => mask(term, 0xFFFF),
+        // The machine widths need no narrowing, and a 128-bit term is refused
+        // before it is built.
+        NumberType::I32
+        | NumberType::I64
+        | NumberType::I128
+        | NumberType::U32
+        | NumberType::U64
+        | NumberType::U128 => term,
     }
 }
 
@@ -5525,21 +5709,34 @@ fn kind_is_unsigned(kind: Option<&TypeInfoKind>) -> bool {
     matches!(
         kind,
         Some(TypeInfoKind::Number(
-            NumberType::U8 | NumberType::U16 | NumberType::U32 | NumberType::U64
+            NumberType::U8
+                | NumberType::U16
+                | NumberType::U32
+                | NumberType::U64
+                | NumberType::U128
         ))
     )
 }
 
 /// The number class a scalar's values ride in: `i64` and `u64` at 64 bits,
 /// every other scalar — bool, enums, and the sub-word integer widths — at 32.
+///
+/// A 128-bit integer answers the class of each of its two words. No term of
+/// one is ever built — it is refused where it would be — so the answer is read
+/// only beside a refusal already recorded, by a translation whose obligation
+/// is discarded.
 fn num_class(kind: Option<&TypeInfoKind>) -> HNumType {
-    if matches!(
-        kind,
-        Some(TypeInfoKind::Number(NumberType::I64 | NumberType::U64))
-    ) {
-        HNumType::I64
-    } else {
-        HNumType::I32
+    let Some(TypeInfoKind::Number(number)) = kind else {
+        return HNumType::I32;
+    };
+    match number {
+        NumberType::I64 | NumberType::U64 | NumberType::I128 | NumberType::U128 => HNumType::I64,
+        NumberType::I8
+        | NumberType::I16
+        | NumberType::I32
+        | NumberType::U8
+        | NumberType::U16
+        | NumberType::U32 => HNumType::I32,
     }
 }
 
@@ -5644,7 +5841,15 @@ fn number_domain(width: NumberType) -> ScalarDomain {
             lo_incl: -32768,
             hi_excl: 32768,
         },
-        NumberType::I32 | NumberType::U32 | NumberType::I64 | NumberType::U64 => ScalarDomain::Full,
+        // A 128-bit integer is refused as a term before a domain is stated
+        // over one; it is listed with the unconstrained widths only to keep
+        // this match total.
+        NumberType::I32
+        | NumberType::U32
+        | NumberType::I64
+        | NumberType::U64
+        | NumberType::I128
+        | NumberType::U128 => ScalarDomain::Full,
     }
 }
 
@@ -6187,8 +6392,8 @@ mod tests {
     /// unnoticed.
     #[test]
     fn sub_word_signed_widths_are_read_at_i32_width() {
-        assert_eq!(number_const(NumberType::I8, "200"), HConst::I32(200));
-        assert_eq!(number_const(NumberType::I16, "40000"), HConst::I32(40000));
+        assert_eq!(number_const(NumberType::I8, "200"), Some(HConst::I32(200)));
+        assert_eq!(number_const(NumberType::I16, "40000"), Some(HConst::I32(40000)));
     }
 
     /// One literal has two readings, and the pair must not be confused:
@@ -6199,14 +6404,14 @@ mod tests {
     /// two readings differ without being `-1`.
     #[test]
     fn a_literal_reads_one_way_as_a_term_and_another_as_a_number() {
-        assert_eq!(number_const(NumberType::U32, "4294967295"), HConst::I32(-1));
+        assert_eq!(number_const(NumberType::U32, "4294967295"), Some(HConst::I32(-1)));
         assert_eq!(
             number_value(NumberType::U32, "4294967295").to_i128(),
             Some(4_294_967_295)
         );
         assert_eq!(
             number_const(NumberType::U32, "2147483648"),
-            HConst::I32(i32::MIN)
+            Some(HConst::I32(i32::MIN))
         );
         assert_eq!(
             number_value(NumberType::U32, "2147483648").to_i128(),
@@ -6214,7 +6419,7 @@ mod tests {
         );
         assert_eq!(
             number_const(NumberType::U64, "18446744073709551615"),
-            HConst::I64(-1)
+            Some(HConst::I64(-1))
         );
         assert_eq!(
             number_value(NumberType::U64, "18446744073709551615").to_i128(),
@@ -6324,10 +6529,16 @@ mod tests {
                 !width_names(*number, range.start().checked_sub(one).unwrap()),
                 "`{name}` below its minimum"
             );
-            assert!(
-                !width_names(*number, range.end().checked_add(one).unwrap()),
-                "`{name}` above its maximum"
-            );
+            match range.end().checked_add(one) {
+                Some(above) => {
+                    assert!(!width_names(*number, above), "`{name}` above its maximum");
+                }
+                None => assert_eq!(
+                    (*number, *range.end()),
+                    (NumberType::U128, ConstInt::MAX),
+                    "only `u128::MAX` is the largest value held, so nothing is above it"
+                ),
+            }
         }
     }
 }

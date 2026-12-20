@@ -1,0 +1,2 @@
+// An `i128` local: a binding has no local of a 128-bit value type to live in.
+pub fn f() -> i32 { let y: i128 = 7; return 0; }

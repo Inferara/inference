@@ -6,7 +6,7 @@
 //! ## Core Features
 //!
 //! **Type System Support**:
-//! - Primitive types: `bool`, the unit type `()`, `i8`-`i64`, `u8`-`u64` (using
+//! - Primitive types: `bool`, the unit type `()`, `i8`-`i128`, `u8`-`u128` (using
 //!   efficient `SimpleTypeKind` enum)
 //! - Compound types: arrays with fixed sizes, structs with fields, enums with variants
 //! - Generic types: type parameter inference and substitution for generic functions

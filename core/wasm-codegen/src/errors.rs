@@ -416,6 +416,27 @@ pub(crate) enum CodegenError {
     /// `[file:]line:col: error[P00x]: message` shape analysis diagnostics use.
     #[error("{0}")]
     UntranslatableSpec(String),
+
+    /// A value of `i128` or `u128` reached a position code generation lowers.
+    ///
+    /// Unlike [`Self::UnsupportedConstruct`] this names no rule: the program
+    /// is well-typed and passes analysis, so the refusal here is the
+    /// diagnostic its author sees. A 128-bit integer has no single WebAssembly
+    /// value type, and every site that would place one on the operand stack, in
+    /// a local, in a signature or in memory refuses it rather than lowering it
+    /// as something narrower. `location` is `None` where the refusal is made
+    /// against a type rather than a node, as in the layout helpers.
+    #[error(
+        "{}`{ty}` cannot be lowered to WebAssembly yet: a 128-bit integer has no single \
+         WebAssembly value type, and the two-word lowering it needs is not implemented; the \
+         program type-checks and passes analysis, and only code generation refuses it — \
+         tracked under issue #559",
+        .location.map_or_else(String::new, |l| format!("{}:{}: ", l.start_line, l.start_column))
+    )]
+    WideIntegerNotLowered {
+        ty: &'static str,
+        location: Option<Location>,
+    },
 }
 
 /// The boxed payload of [`CodegenError::SpecNameReservesSeparator`]. Boxed so the

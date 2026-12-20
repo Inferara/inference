@@ -208,7 +208,7 @@ fn covered_access(ctx: &TypedContext, node: ExprId) -> Option<CoveredAccess> {
     // Exhaustive on purpose: a new integer type has to be placed here, either
     // with the widths A019 rejects or with the ones this rule covers.
     match number {
-        NumberType::I64 | NumberType::U64 => return None,
+        NumberType::I64 | NumberType::U64 | NumberType::I128 | NumberType::U128 => return None,
         NumberType::I8
         | NumberType::I16
         | NumberType::I32

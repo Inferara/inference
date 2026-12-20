@@ -1517,6 +1517,59 @@ mod analysis_rules_tests {
         );
         assert_eq!(diag.rule_id(), "A036");
     }
+
+    /// The analysis's frame estimate for the free function `f` in `source`.
+    fn estimated_frame_of_f(source: &str) -> u32 {
+        let ctx = type_check(source);
+        inference_analysis::estimate_frame_sizes(&ctx)
+            .iter()
+            .find(|(key, _)| key.to_string() == "f")
+            .map(|(_, &bytes)| bytes)
+            .expect("the estimate has a frame for `f`")
+    }
+
+    /// A 128-bit element is 16 bytes in the frame estimate, twice an `i64`,
+    /// and a struct field of one aligns like an `i64` does, at 8 (#559).
+    /// Code generation refuses the type for now, so the estimate is compared
+    /// against its own 64-bit twin rather than against an emitted frame.
+    #[test]
+    fn a036_a_128_bit_slot_is_sixteen_bytes_aligned_at_eight() {
+        let array = |ty: &str| {
+            format!("fn f() {{ forall {{ let arr: [{ty}; 1000] = @; }} }}")
+        };
+        for (wide, narrow) in [("u128", "u64"), ("i128", "i64")] {
+            assert_eq!(
+                estimated_frame_of_f(&array(wide)) - estimated_frame_of_f(&array(narrow)),
+                8000,
+                "1000 `{wide}` elements take 8000 bytes more than 1000 `{narrow}`"
+            );
+        }
+        let wide = "struct S { a: u8; b: u128; }\n\
+                    fn f() { let s: S = S { a: 1, b: 2 }; }";
+        let split = "struct S { a: u8; b: u64; c: u64; }\n\
+                     fn f() { let s: S = S { a: 1, b: 2, c: 3 }; }";
+        assert_eq!(
+            estimated_frame_of_f(wide),
+            estimated_frame_of_f(split),
+            "a `u128` after a `u8` lays out as two `u64`s do: aligned at 8, not 16"
+        );
+    }
+
+    /// A chain whose frames hold 128-bit arrays is measured at 16 bytes an
+    /// element: 2 * 2100 `u128` (67,200 bytes) is over the default 64 KB
+    /// budget where the same count of `u64` (33,600 bytes) is not.
+    #[test]
+    fn a036_a_128_bit_array_counts_its_full_width_against_the_budget() {
+        let chain = |ty: &str| {
+            format!(
+                "fn a() -> i32 {{ forall {{ let x: [{ty}; 2100] = @; }} return b(); }}\n\
+                 fn b() -> i32 {{ forall {{ let y: [{ty}; 2100] = @; }} return 0; }}"
+            )
+        };
+        assert!(has_stack_depth_exceeded(&chain("u128")), "u128");
+        assert!(has_stack_depth_exceeded(&chain("i128")), "i128");
+        assert!(!has_stack_depth_exceeded(&chain("u64")), "u64");
+    }
 }
 
 /// The cross-crate guard the two hand-synced constants behind A036 used to ask

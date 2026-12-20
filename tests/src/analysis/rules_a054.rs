@@ -214,7 +214,9 @@ mod analysis_rules_tests {
 
     #[test]
     fn every_width_answers_the_same_way() {
-        for width in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"] {
+        for width in [
+            "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+        ] {
             let redundant = format!(
                 "pub fn f(a: {width}, b: {width}) -> {width} {{ return {}(a + b); }}",
                 redundant_spelling()
@@ -247,7 +249,15 @@ mod analysis_rules_tests {
 
     #[test]
     fn an_annotation_naming_the_default_over_a_lossy_conversion_is_redundant() {
-        for (from, to) in [("u64", "u32"), ("i32", "u8"), ("i8", "u16"), ("u32", "i32")] {
+        for (from, to) in [
+            ("u64", "u32"),
+            ("i32", "u8"),
+            ("i8", "u16"),
+            ("u32", "i32"),
+            ("u128", "u64"),
+            ("i64", "u128"),
+            ("i128", "i64"),
+        ] {
             let redundant = format!(
                 "pub fn f(x: {from}) -> {to} {{ return {}(x as {to}); }}",
                 redundant_spelling()

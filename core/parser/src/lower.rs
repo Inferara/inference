@@ -1270,10 +1270,12 @@ impl<'s> Lowering<'s> {
             SyntaxKind::TypeI16 => self.alloc_simple_type(location, SimpleTypeKind::I16),
             SyntaxKind::TypeI32 => self.alloc_simple_type(location, SimpleTypeKind::I32),
             SyntaxKind::TypeI64 => self.alloc_simple_type(location, SimpleTypeKind::I64),
+            SyntaxKind::TypeI128 => self.alloc_simple_type(location, SimpleTypeKind::I128),
             SyntaxKind::TypeU8 => self.alloc_simple_type(location, SimpleTypeKind::U8),
             SyntaxKind::TypeU16 => self.alloc_simple_type(location, SimpleTypeKind::U16),
             SyntaxKind::TypeU32 => self.alloc_simple_type(location, SimpleTypeKind::U32),
             SyntaxKind::TypeU64 => self.alloc_simple_type(location, SimpleTypeKind::U64),
+            SyntaxKind::TypeU128 => self.alloc_simple_type(location, SimpleTypeKind::U128),
             SyntaxKind::TypeArray => {
                 // The element type comes from `array_type`'s `type_(p)`, whose
                 // error path (`[` with no following type, e.g. `[ = 0`) completes
@@ -2958,10 +2960,12 @@ mod tests {
             ("fn f() { x as i16; }", SimpleTypeKind::I16),
             ("fn f() { x as i32; }", SimpleTypeKind::I32),
             ("fn f() { x as i64; }", SimpleTypeKind::I64),
+            ("fn f() { x as i128; }", SimpleTypeKind::I128),
             ("fn f() { x as u8; }", SimpleTypeKind::U8),
             ("fn f() { x as u16; }", SimpleTypeKind::U16),
             ("fn f() { x as u32; }", SimpleTypeKind::U32),
             ("fn f() { x as u64; }", SimpleTypeKind::U64),
+            ("fn f() { x as u128; }", SimpleTypeKind::U128),
             ("fn f() { x as bool; }", SimpleTypeKind::Bool),
             ("fn f() { x as (); }", SimpleTypeKind::Unit),
         ] {
@@ -3114,13 +3118,22 @@ mod tests {
         };
         assert_cond_ident(&arena, *expr, "b");
 
-        let arena = lower("fn f() { x as i64 -1; }");
-        let Expr::Binary { left, right, op } = single_expr(&arena) else {
-            panic!("expected a subtraction");
-        };
-        assert_eq!(*op, OperatorKind::Sub);
-        assert!(matches!(arena[*left].kind, Expr::Cast { .. }));
-        assert!(matches!(&arena[*right].kind, Expr::NumberLiteral { value } if value == "1"));
+        for src in [
+            "fn f() { x as i64 -1; }",
+            "fn f() { x as i128 -1; }",
+            "fn f() { x as u128-1; }",
+        ] {
+            let arena = lower(src);
+            let Expr::Binary { left, right, op } = single_expr(&arena) else {
+                panic!("expected a subtraction for {src:?}");
+            };
+            assert_eq!(*op, OperatorKind::Sub, "{src:?}");
+            assert!(matches!(arena[*left].kind, Expr::Cast { .. }), "{src:?}");
+            assert!(
+                matches!(&arena[*right].kind, Expr::NumberLiteral { value } if value == "1"),
+                "{src:?}"
+            );
+        }
     }
 
     #[test]
@@ -3228,6 +3241,32 @@ mod tests {
             panic!("expected a multiplication at the top");
         };
         assert!(matches!(arena[*left].kind, Expr::ArithMode { .. }));
+    }
+
+    /// The 128-bit type names are keywords like every other type name, so a
+    /// declaration or reference spelled with one is refused wherever a name
+    /// is read (#559).
+    #[test]
+    fn the_128_bit_type_names_are_reserved_words() {
+        for name in ["u128", "i128"] {
+            for src in [
+                format!("fn {name}() {{ }}"),
+                format!("fn f() {{ let {name}: i32 = 1; }}"),
+                format!("fn f({name}: i32) {{ }}"),
+                format!("struct S {{ {name}: i32; }}"),
+                format!("fn f(s: S) -> i32 {{ return s.{name}; }}"),
+                format!("enum E {{ {name}, Other }}"),
+                format!("struct {name} {{ x: i32; }}"),
+                format!("const {name}: i32 = 1;"),
+                format!("use {name}::helper;"),
+            ] {
+                let result = parse(&src);
+                assert!(
+                    !result.errors.is_empty(),
+                    "{src:?} must be rejected now that `{name}` is a keyword"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3658,10 +3697,12 @@ mod tests {
             ("fn f() { let v: i16 = x; }", SimpleTypeKind::I16),
             ("fn f() { let v: i32 = x; }", SimpleTypeKind::I32),
             ("fn f() { let v: i64 = x; }", SimpleTypeKind::I64),
+            ("fn f() { let v: i128 = x; }", SimpleTypeKind::I128),
             ("fn f() { let v: u8 = x; }", SimpleTypeKind::U8),
             ("fn f() { let v: u16 = x; }", SimpleTypeKind::U16),
             ("fn f() { let v: u32 = x; }", SimpleTypeKind::U32),
             ("fn f() { let v: u64 = x; }", SimpleTypeKind::U64),
+            ("fn f() { let v: u128 = x; }", SimpleTypeKind::U128),
             ("fn f() { let v: bool = x; }", SimpleTypeKind::Bool),
         ];
         for (src, expected) in cases {
