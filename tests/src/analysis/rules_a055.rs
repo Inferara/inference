@@ -4,7 +4,8 @@
 ///   generation emits for a function may declare at most 255 four-byte
 ///   parameter words: two for `i64` and `u64`, four for `i128` and `u128`, one
 ///   for every other parameter type, one for a `self` receiver, and one for the
-///   hidden pointer a struct or array result is written through.
+///   hidden pointer a struct, array or 128-bit integer result is written
+///   through.
 ///
 /// Three groups. The verdicts: every lowering shape at, just under and just over
 /// the limit, and where the finding is reported. The gating: which targets and
@@ -141,10 +142,9 @@ mod analysis_rules_tests {
         }
     }
 
-    /// A 128-bit scalar is counted as the two `i64` values it will be passed
-    /// as, four words, although code generation refuses it for now (#559): 63
-    /// of them and three words more is exactly the limit, 64 of them is one
-    /// over, and a 128-bit array is still one word.
+    /// A 128-bit scalar is counted as the two `i64` values it is passed as,
+    /// four words (#559): 63 of them and three words more is exactly the
+    /// limit, 64 of them is one over, and a 128-bit array is still one word.
     #[test]
     fn a055_128_bit_scalars_are_four_words() {
         for ty in ["i128", "u128"] {
@@ -240,11 +240,12 @@ mod analysis_rules_tests {
         assert_eq!(words_found.total(), 256);
     }
 
-    /// An array result takes the hidden pointer too. An enum result is its tag,
-    /// returned as a value, and a 64-bit or unit result is a result: none of
-    /// the three costs a parameter word.
+    /// An array result takes the hidden pointer too, and so does a 128-bit
+    /// one, which is two words and returned through it. An enum result is its
+    /// tag, returned as a value, and a 64-bit or unit result is a result: none
+    /// of the three costs a parameter word.
     #[test]
-    fn a055_only_a_struct_or_array_result_takes_a_pointer() {
+    fn a055_only_a_struct_array_or_128_bit_result_takes_a_pointer() {
         let list = params("p", "u32", 255);
         let array = format!(
             "pub fn f({list}) -> [i32; 2] {{\n    let a: [i32; 2] = [1, 2];\n    return a;\n}}"
@@ -252,6 +253,13 @@ mod analysis_rules_tests {
         let (_, words_found) = only_finding(&array);
         assert_eq!(words_found.result_pointer.as_deref(), Some("[i32; 2]"));
         assert_eq!(words_found.total(), 256);
+
+        for ty in ["u128", "i128"] {
+            let wide = format!("pub fn f({list}) -> {ty} {{ return 1; }}");
+            let (_, words_found) = only_finding(&wide);
+            assert_eq!(words_found.result_pointer.as_deref(), Some(ty));
+            assert_eq!(words_found.total(), 256);
+        }
 
         for (result, body) in [
             ("Color", "return Color::Red;"),
@@ -1119,6 +1127,26 @@ pub struct Vault {
     pub fn holds(self, a: u128, b: i32) -> bool {
         return self.total == a;
     }
+
+    pub fn total_of(self, extra: i128) -> u128 {
+        return self.total;
+    }
+
+    pub fn mint(a: i32) -> i128 {
+        return 1;
+    }
+}
+
+pub fn wide_returned(a: u128, b: i32) -> u128 {
+    return a;
+}
+
+pub fn wide_signed() -> i128 {
+    return -1;
+}
+
+pub fn calls_wide(a: u128) -> bool {
+    return wide_returned(a, 1) == a;
 }
 
 pub fn doubled(a: u128, b: i32, c: i128) -> bool {
@@ -1311,6 +1339,7 @@ pub fn there(t: Thing, n: i64) -> Thing {
             "128-bit parameter",
             "array of 128-bit parameter",
             "array of 128-bit result",
+            "128-bit result",
         ] {
             assert!(census.contains(shape), "no compared signature has a {shape}: {census:?}");
         }
@@ -1319,8 +1348,6 @@ pub fn there(t: Thing, n: i64) -> Thing {
     /// A 128-bit parameter is the four words of its two `i64` values in the
     /// module code generation emits, not only in A055's count: the matrix's
     /// functions and a signature exactly at the limit, compared by number.
-    /// A 128-bit result is refused by code generation, so no module has one to
-    /// compare yet.
     #[test]
     fn a055_counts_a_128_bit_parameter_as_the_four_words_emitted() {
         let (_, single) = matrix().into_iter().next().expect("the single-file matrix");
@@ -1342,6 +1369,43 @@ pub fn there(t: Thing, n: i64) -> Thing {
         let wasm = spacewasm_module(&ctx).expect("63 `u128` and 3 `u32` build");
         assert_agrees("63 `u128` and 3 `u32`", &ctx, &wasm);
         assert_eq!(counted(&ctx).get("f"), Some(&255), "exactly the limit");
+    }
+
+    /// A 128-bit result is the one word of its hidden result pointer in the
+    /// module code generation emits, ahead of every declared parameter, for a
+    /// free function, a method and an associated function; the caller that
+    /// receives one through its staging region pays nothing for it. At the
+    /// limit, 254 words and the pointer build and conform.
+    #[test]
+    fn a055_counts_a_128_bit_result_pointer_as_the_word_emitted() {
+        let (_, single) = matrix().into_iter().next().expect("the single-file matrix");
+        let wasm = spacewasm_module(&single).expect("the matrix builds for the SpaceWasm target");
+        let matrix_words = emitted("the single-file matrix", &wasm);
+        for (function, words) in [
+            ("wide_returned", 1 + 4 + 1),
+            ("wide_signed", 1),
+            ("calls_wide", 4),
+            ("Vault.total_of", 1 + 1 + 4),
+            ("Vault.mint", 1 + 1),
+        ] {
+            assert_eq!(matrix_words.get(function), Some(&words), "{function}: {matrix_words:?}");
+        }
+        assert_agrees("the single-file matrix", &single, &wasm);
+
+        for source in [
+            format!("pub fn f({}) -> u128 {{ return 1; }}", params("p", "u32", 254)),
+            format!(
+                "pub fn f({}, a: u32, b: u32) -> i128 {{ return 1; }}",
+                params("p", "u128", 63)
+            ),
+        ] {
+            let ctx = type_check(try_build_ast(source.clone()).expect("parses"))
+                .expect("type-checks");
+            let wasm = spacewasm_module(&ctx).expect("a signature at the limit builds");
+            assert_agrees(&source, &ctx, &wasm);
+            assert_eq!(counted(&ctx).get("f"), Some(&255), "exactly the limit: {source}");
+            assert_eq!(emitted(&source, &wasm).get("f"), Some(&255), "{source}");
+        }
     }
 
     /// Over the limit the checker refuses the module instead of measuring it,
@@ -1371,6 +1435,11 @@ pub fn there(t: Thing, n: i64) -> Thing {
             format!("pub enum E {{ A, B }}\npub fn f({}) {{ }}", params("p", "E", 300)),
             format!("pub fn f({}) {{ }}", params("p", "u128", 64)),
             format!("pub fn f({}, last: i128) {{ }}", params("p", "u32", 252)),
+            format!("pub fn f({}) -> u128 {{ return 1; }}", params("p", "u32", 255)),
+            format!(
+                "pub fn f({}, a: u32, b: u32, c: u32) -> i128 {{ return 1; }}",
+                params("p", "u128", 63)
+            ),
             format!(
                 "pub struct S {{\n    x: i32;\n    pub fn f(self, {}, w: u128, z: u32) -> i32 {{ \
                  return self.x; }}\n}}",

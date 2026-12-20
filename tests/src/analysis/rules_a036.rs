@@ -779,6 +779,20 @@ mod analysis_rules_tests {
                     return c.bump();
                 }
             "#,
+            // A call returning a 128-bit integer stages its result in the
+            // caller's frame, alone and after slots of awkward alignment.
+            r#"
+                fn g(x: u128) -> u128 { return ~x; }
+                fn h(x: i128) -> i128 { return x; }
+                struct Odd { a: u8; b: u16; c: u8; }
+                fn only(x: u128) -> bool { return g(x) == g(g(x)); }
+                fn after(x: i128) -> bool {
+                    let o: Odd = Odd { a: 1, b: 2, c: 3 };
+                    let t: [u8; 5] = [1, 2, 3, 4, 5];
+                    if t[0] == o.a { return h(x) == x; }
+                    return false;
+                }
+            "#,
             // if/else branches (codegen and estimate both max the arms).
             r#"
                 fn branchy(n: i32) -> i32 {
@@ -1567,6 +1581,112 @@ mod analysis_rules_tests {
             "a `u128` after a `u8` lays out as two `u64`s do: aligned at 8, not 16"
         );
         assert!(estimated_frame_of_f(wide) >= real_frame_of_f(wide));
+    }
+
+    /// The programs whose `f` calls a function returning a 128-bit integer, as
+    /// `(with the call, the same body without it)`: one call, many calls,
+    /// calls nested in `if`, `loop` and `assert` conditions and in literals,
+    /// and slots of awkward alignment ahead of the staging region. Without
+    /// the call, each `g(..)` is its argument.
+    fn wide_result_programs() -> Vec<(String, String)> {
+        let mut programs = Vec::new();
+        for ty in ["u128", "i128"] {
+            let prelude = format!(
+                "fn g(x: {ty}) -> {ty} {{ return ~x; }}\n\
+                 struct Odd {{ a: u8; b: u16; c: u8; }}\n\
+                 struct Wide {{ t: u8; w: {ty}; }}\n"
+            );
+            for body in [
+                "fn f(x: T) -> bool { return g(x) == x; }",
+                "fn f(x: T) -> bool { return (g(x) & g(~x)) == g(g(x)); }",
+                "fn f(x: T, n: i32) -> i32 { let mut k: i32 = 0; loop k < n { if g(x) == x { k = k + 2; } k = k + 1; } return k; }",
+                "fn f(x: T) -> i32 { assert(g(x) != x); return 1; }",
+                "fn f(x: T) -> bool { let a: [T; 2] = [g(x), x]; let s: Wide = Wide { t: 1, w: g(x) }; return a[0] == s.w; }",
+                "fn f(x: T) -> bool { let o: Odd = Odd { a: 1, b: 2, c: 3 }; let t: [u8; 5] = [1, 2, 3, 4, 5]; return g(x) == x; }",
+                "fn f(x: T) -> bool { let t: [u8; 3] = [1, 2, 3]; if t[0] == 1 { let o: Odd = Odd { a: 1, b: 2, c: 3 }; return g(x) == x; } return false; }",
+                "fn f(x: T) -> bool { let v: [T; 3] = [x, x, x]; let o: Odd = Odd { a: 1, b: 2, c: 3 }; return g(v[1]) == x; }",
+            ] {
+                let with = format!("{prelude}{}", body.replace('T', ty));
+                let without = with
+                    .replace("g(g(x))", "x")
+                    .replace("g(~x)", "~x")
+                    .replace("g(x)", "x")
+                    .replace("g(v[1])", "v[1]");
+                assert_eq!(
+                    without.matches("g(").count(),
+                    1,
+                    "only the definition is left: {without}"
+                );
+                programs.push((with, without));
+            }
+        }
+        programs
+    }
+
+    /// A call to a function returning a 128-bit integer gives its caller a
+    /// 16-byte staging region, which the estimate charges: wherever the call
+    /// sits and however many calls there are, the estimate is at least the
+    /// emitted frame, the emitted frame is at least 16 bytes larger than the
+    /// same body's without the call, and the estimate grew with it. A
+    /// function whose only frame demand is the call has a frame on both sides,
+    /// so an estimate that ignored the call would read 0 against 16.
+    #[test]
+    fn a036_charges_the_128_bit_result_staging_region() {
+        for (with, without) in wide_result_programs() {
+            let (estimate, real) = (estimated_frame_of_f(&with), real_frame_of_f(&with));
+            let (estimate_before, real_before) =
+                (estimated_frame_of_f(&without), real_frame_of_f(&without));
+            assert!(estimate >= real, "estimate {estimate} under the emitted {real}:\n{with}");
+            assert!(
+                real >= real_before + 16,
+                "the region is 16 bytes: {real_before} without the call, {real} with it:\n{with}"
+            );
+            assert!(
+                estimate >= estimate_before + 16,
+                "the estimate charges the region: {estimate_before} without the call, \
+                 {estimate} with it:\n{with}"
+            );
+            if real_before == 0 {
+                assert_eq!(real, 16, "the region alone is the frame:\n{with}");
+                assert_eq!(estimate_before, 0, "no frame without the call:\n{without}");
+                assert!(estimate >= 16, "the region alone is charged:\n{with}");
+            }
+        }
+        let only = "fn g(x: u128) -> u128 { return x; }\nfn f(x: u128) -> bool { return g(x) == x; }";
+        assert_eq!(real_frame_of_f(only), 16);
+        assert_eq!(estimated_frame_of_f(only), 32, "16 bytes and 7 of padding, rounded to 16");
+    }
+
+    /// A function that returns a 128-bit integer stores it through its
+    /// caller's pointer and has no frame of its own for it, and a function
+    /// that only holds 128-bit locals has none either: both sides say 0.
+    #[test]
+    fn a036_charges_nothing_for_a_128_bit_result_or_local_alone() {
+        for source in [
+            "fn f(x: u128) -> u128 { return ~x; }",
+            "fn f(x: i128) -> bool { let y: i128 = ~x; return y == x; }",
+            "fn g(x: u128) -> u128 { return x; }\nfn f(x: u128) -> u128 { return x; }",
+        ] {
+            assert_eq!(real_frame_of_f(source), 0, "{source}");
+            assert_eq!(estimated_frame_of_f(source), 0, "{source}");
+        }
+    }
+
+    /// The staging region counts against the budget along a chain: each
+    /// function holding an array just under half the stack and calling a
+    /// 128-bit-returning function on the way is over the budget, the same
+    /// chain without the calls is not.
+    #[test]
+    fn a036_the_staging_region_counts_against_the_budget() {
+        let chain = |call: &str| {
+            format!(
+                "fn g(x: u128) -> u128 {{ return x; }}\n\
+                 fn a(x: u128) -> bool {{ forall {{ let p: [u8; 32744] = @; }} return {call} == x; }}\n\
+                 fn b(x: u128) -> bool {{ forall {{ let q: [u8; 32744] = @; }} if a(x) {{ return {call} == x; }} return false; }}"
+            )
+        };
+        assert!(!has_stack_depth_exceeded(&chain("x")), "two frames of 32744 bytes fit");
+        assert!(has_stack_depth_exceeded(&chain("g(x)")), "two staging regions more do not");
     }
 
     /// A chain whose frames hold 128-bit arrays is measured at 16 bytes an

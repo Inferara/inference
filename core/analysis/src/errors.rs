@@ -375,8 +375,9 @@ pub struct ParamWords {
     /// The declared parameters that have a lowering, grouped by type in the
     /// order each type first appears.
     pub params: Vec<ParamWordsGroup>,
-    /// The type of a struct or array result, which the caller receives through a
-    /// hidden pointer passed ahead of every declared parameter: one word.
+    /// The type of a struct, array or 128-bit integer result, which the caller
+    /// receives through a hidden pointer passed ahead of every declared
+    /// parameter: one word.
     pub result_pointer: Option<String>,
 }
 
@@ -658,8 +659,9 @@ fn join_with_and(items: &[String]) -> String {
 ///
 /// The itemization is the part a reader cannot recover from the declaration: that
 /// an `i64` costs two words, that a struct costs one however many fields it has,
-/// and that a struct or array *result* costs a word the parameter list does not
-/// show. The rest says why a byte is the limit and what to change.
+/// and that a struct, array or 128-bit integer *result* costs a word the
+/// parameter list does not show. The rest says why a byte is the limit and what
+/// to change.
 ///
 /// The whole message is `SpaceWasm`'s — the runtime, the limit, and the word
 /// model it explains — because that is the only target with a parameter-word

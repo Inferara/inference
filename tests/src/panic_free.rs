@@ -36,7 +36,7 @@
 //! missing; [`gate::every_panic_free_fixture_is_listed`] closes it in both
 //! directions so a file cannot escape the table by being added beside it.
 //!
-//! The three sources, 256 fixtures and 512 compilations between them:
+//! The three sources, 257 fixtures and 514 compilations between them:
 //!
 //! - `tests/test_data/inf/` — the language corpus, every `.inf` in the
 //!   directory: 55.
@@ -48,9 +48,9 @@
 //!   whose `use` clauses need a project driver this in-process pipeline does not
 //!   have.
 //! - `tests/test_data/panic_free/` — one minimal program per construct whose
-//!   verdict this sweep is written to pin, 50 of them; eight are stopped by
-//!   the type checker and four by code generation, which refuses 128-bit
-//!   arithmetic, shifts and results until their lowering exists (#559). Each
+//!   verdict this sweep is written to pin, 51 of them; eight are stopped by
+//!   the type checker and three by code generation, which refuses 128-bit
+//!   arithmetic and shifts until their lowering exists (#559). Each
 //!   is a single offence, so that the stage it stops at is attributable to the
 //!   construct it is named for.
 //!
@@ -101,8 +101,8 @@ mod gate {
     /// analysis rule, and analysis runs first, so no such fixture can reach a
     /// code generation refusal — the backstop behind each rule is pinned by the
     /// negative codegen tests, which skip analysis in order to get to it. The
-    /// 128-bit integers are the exception: their arithmetic, shifts and results
-    /// are valid programs that pass analysis, and code generation is the stage
+    /// 128-bit integers are the exception: their arithmetic and shifts are
+    /// valid programs that pass analysis, and code generation is the stage
     /// that refuses them, because the two-word lowering does not cover those
     /// yet (#559).
     #[derive(Debug, Clone, Copy)]
@@ -137,9 +137,9 @@ mod gate {
     /// Every `.inf` under `tests/test_data/panic_free/`.
     ///
     /// Most of these name a construct the compiler once had no lowering for and
-    /// has since gained either a lowering or a rule that refuses it. Twenty run
-    /// to a module, eighteen are refused by analysis, four are refused by code
-    /// generation for a 128-bit construct with no lowering yet, and eight are
+    /// has since gained either a lowering or a rule that refuses it. Twenty-two
+    /// run to a module, eighteen are refused by analysis, three are refused by
+    /// code generation for a 128-bit construct with no lowering yet, and eight are
     /// stopped by the type checker: one before its rule is reached, the two
     /// repeated array literal shapes the type checker owns, a module constant whose
     /// initializer is not a constant expression, and the four `as`
@@ -398,12 +398,17 @@ mod gate {
         },
         Shape {
             stem: "wide_integer_return",
-            declared: WideIntegerRefused {
-                refusal: "a function returning `i128` cannot be lowered to WebAssembly yet",
-                at: "3:15",
-            },
+            declared: Module,
             why: "an `i128` result is two words and WebAssembly 1.0 returns at most one value, \
-                  and the refusal names the type where the signature writes it",
+                  so it is stored through a hidden result pointer, low word first",
+        },
+        Shape {
+            stem: "wide_integer_result_call",
+            declared: Module,
+            why: "a call to a function returning a `u128` passes a staging region in the \
+                  caller's frame and loads both words back, nested or compared, and loads \
+                  nothing for a discarded call; the proof build, which the sweep runs too, \
+                  refuses the specification's bare call with P004",
         },
         Shape {
             stem: "wide_integer_local",

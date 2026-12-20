@@ -333,7 +333,7 @@ Inference types map to WebAssembly types:
 | `i16`, `u16`   | i32       |                                            |
 | `i32`, `u32`   | i32       |                                            |
 | `i64`, `u64`   | i64       |                                            |
-| `i128`, `u128` | 2 x i64   | Low word first: `[lo, hi]` on the stack, two locals, two parameters; a function returning one is not lowered yet (#559) |
+| `i128`, `u128` | 2 x i64   | Low word first: `[lo, hi]` on the stack, two locals, two parameters; returned through a hidden leading result pointer, low word at `+0` and high word at `+8` (#559) |
 | `[T; N]`       | i32       | Pointer to shadow-stack frame              |
 | `struct S`     | i32       | Pointer to shadow-stack frame              |
 | `enum E`       | i32       | Zero-based variant tag; no heap allocation |

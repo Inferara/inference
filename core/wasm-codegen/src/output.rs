@@ -83,6 +83,16 @@ pub enum AbiType {
     /// An unsigned 64-bit integer, lowered to an `i64`, which is the value type
     /// `I64` uses as well.
     U64,
+    /// A signed 128-bit integer, which has no WebAssembly value type of its
+    /// own. As a parameter it is two consecutive `i64` parameters, the low word
+    /// first, so every parameter after it sits two WebAssembly parameters
+    /// further on. As a result it takes [`AbiReturn::Sret`]: the callee stores
+    /// the low word at the pointer and the high word 8 bytes past it.
+    I128,
+    /// An unsigned 128-bit integer, passed and returned exactly as `I128` is:
+    /// the two share every bit of their representation, and only this
+    /// descriptor separates them.
+    U128,
     /// An enum, passed as a bare `i32` tag.
     ///
     /// It has no memory footprint: unlike a struct or an array, an enum is the
@@ -140,12 +150,12 @@ impl AbiParam {
 
 /// What an exported function gives back.
 ///
-/// `Sret` is the compound-return calling convention: a function returning a
-/// struct or an array declares no WebAssembly result and instead takes a hidden
-/// leading `i32` pointer parameter, which the caller owns and the callee writes
-/// through. That pointer is deliberately absent from
-/// [`ExportSignature::params`], which lists only the parameters the source
-/// declared.
+/// `Sret` is the result-pointer calling convention: a function returning a
+/// struct, an array or a 128-bit integer declares no WebAssembly result and
+/// instead takes a hidden leading `i32` pointer parameter, which the caller
+/// owns and the callee writes through. That pointer is deliberately absent
+/// from [`ExportSignature::params`], which lists only the parameters the
+/// source declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AbiReturn {
     /// The function gives nothing back and declares no WebAssembly result. The
@@ -153,13 +163,16 @@ pub enum AbiReturn {
     /// and are recorded identically.
     Unit,
     /// The function gives back one value in a WebAssembly result: a `bool`, an
-    /// integer of any width, or an enum tag. Never a struct or an array, which
-    /// take [`Self::Sret`] instead.
+    /// integer up to 64 bits wide, or an enum tag. Never a struct, an array or
+    /// a 128-bit integer, which take [`Self::Sret`] instead.
     Scalar(AbiType),
-    /// The function gives back a struct or an array through the hidden-pointer
-    /// convention described above: no WebAssembly result, and a leading
-    /// caller-owned `i32` pointer that [`ExportSignature::params`] does not
-    /// list.
+    /// The function gives back a struct, an array or a 128-bit integer through
+    /// the hidden-pointer convention described above: no WebAssembly result,
+    /// and a leading caller-owned `i32` pointer that
+    /// [`ExportSignature::params`] does not list. A 128-bit integer is written
+    /// there as 16 little-endian bytes, the low word at the pointer and the
+    /// high word 8 bytes past it, so the pointer must be 8-aligned memory the
+    /// callee may write.
     Sret(AbiType),
 }
 

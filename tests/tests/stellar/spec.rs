@@ -141,6 +141,8 @@ fn spec_type(fixture: &str, ty: &AbiType) -> ScSpecTypeDef {
         | AbiType::U16
         | AbiType::I64
         | AbiType::U64
+        | AbiType::I128
+        | AbiType::U128
         | AbiType::Enum { .. }
         | AbiType::Struct { .. }
         | AbiType::Array { .. } => {

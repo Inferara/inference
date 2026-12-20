@@ -8681,6 +8681,14 @@ fn wide_term_refusal(ty: &str) -> String {
     )
 }
 
+/// The P004 refusal of a statement call returning the 128-bit type `ty`.
+fn wide_result_call_refusal(ty: &str) -> String {
+    format!(
+        "error[P004]: this call returns `{ty}` through a hidden result pointer, which a \
+         specification obligation cannot name yet — tracked under issue #559"
+    )
+}
+
 /// The diagnostics of `source`, which must have some.
 fn diagnostics_of(source: &str) -> Vec<String> {
     let ctx = type_check(source);
@@ -8841,4 +8849,43 @@ fn p004_wide_refusal_never_falls_back_to_the_surface_description() {
             assert!(!diagnostic.contains("a term is a bool"), "{source}: {diagnostic}");
         }
     }
+}
+
+/// A bare statement call to a function returning a 128-bit integer is refused
+/// at the call, once, by its own mark: the compiled callee takes a hidden
+/// result pointer the call does not write, so an application over the written
+/// arguments would name it one argument short. The same call inside a term is
+/// refused by the term rule, once per call, and the same statement at `i64`
+/// translates.
+#[test]
+fn p004_refuses_a_statement_call_returning_a_wide_integer() {
+    for ty in ["u128", "i128"] {
+        let body = "spec S { fn f() forall { let n: i32 = @; g(n); assert(n == n); } }";
+        let source = format!("fn g(x: i32) -> {ty} {{ return 1; }}\n{body}");
+        let statement = {
+            cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 1);
+            diagnostics_of(&source)
+        };
+        let column = body.find("g(n);").expect("the call") + 1;
+        assert_eq!(statement, [format!("2:{column}: {}", wide_result_call_refusal(ty))]);
+
+        let body = "spec S { fn f() forall { let n: i32 = @; assert(g(n) == g(1)); } }";
+        let source = format!("fn g(x: i32) -> {ty} {{ return 1; }}\n{body}");
+        let term = {
+            cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 0);
+            diagnostics_of(&source)
+        };
+        let first = body.find("g(n)").expect("the first call") + 1;
+        let second = body.find("g(1)").expect("the second call") + 1;
+        assert_eq!(
+            term,
+            [
+                format!("2:{first}: {}", wide_term_refusal(ty)),
+                format!("2:{second}: {}", wide_term_refusal(ty)),
+            ]
+        );
+    }
+    cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 0);
+    let _ = ok("fn g(x: i32) -> i64 { return 1; }\n\
+                spec S { fn f() forall { let n: i32 = @; g(n); assert(n == n); } }");
 }

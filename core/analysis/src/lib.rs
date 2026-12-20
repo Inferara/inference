@@ -106,7 +106,7 @@
 //!   stack the build's layout leaves once the program's static data is placed
 //!   (64 KB by default, less what constant data needs). Because A035 makes the
 //!   call graph acyclic, the worst-case usage is the maximum-weight root-to-leaf
-//!   path (node weight = that function's compound-frame size). The estimator
+//!   path (node weight = that function's frame size). The estimator
 //!   over-approximates each frame to stay sound against codegen; see
 //!   [`rules::stack_depth`].
 //! - A058: The shadow stack and the constant data placed above it must fit the

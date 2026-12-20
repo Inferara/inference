@@ -1261,10 +1261,10 @@ mod cast_in_spec_body {
     }
 }
 
-/// A 128-bit integer in an `external fn` signature, or as a function's result,
-/// is refused by code generation — citing #565 and #559 respectively — rather
-/// than lowered as something narrower; as a parameter of an exported function,
-/// directly or inside a compound type, it compiles. The type checker and analysis accept
+/// A 128-bit integer in an `external fn` signature is refused by code
+/// generation, citing #565, rather than lowered as something narrower; as a
+/// parameter of an exported function, directly or inside a compound type, or
+/// as a function's result, it compiles. The type checker and analysis accept
 /// every row, so these run analysis, as a real build does: a rule that started
 /// owning one of them would report it in its own words and turn the row red.
 mod wide_integers_in_signatures {
@@ -1274,11 +1274,6 @@ mod wide_integers_in_signatures {
     /// The head of the `external fn` refusal for `ty` at `at`.
     fn extern_refusal(at: &str, ty: &str) -> String {
         format!("{at}: `{ty}` cannot appear in an `external fn` signature yet")
-    }
-
-    /// The head of the result refusal for `ty` at `at`.
-    fn result_refusal(at: &str, ty: &str) -> String {
-        format!("{at}: a function returning `{ty}` cannot be lowered to WebAssembly yet")
     }
 
     /// An `external fn` bound to a library names its 128-bit parameter or
@@ -1321,19 +1316,19 @@ mod wide_integers_in_signatures {
         }
     }
 
-    /// A function returning a 128-bit integer is refused at its return type:
-    /// the result is two words, which WebAssembly 1.0 cannot return.
+    /// A function returning a 128-bit integer compiles, exported or not: the
+    /// result is two words, which it stores through a hidden result pointer.
     #[test]
-    fn a_function_returning_a_128_bit_integer_is_refused() {
+    fn a_function_returning_a_128_bit_integer_compiles() {
         for ty in ["u128", "i128"] {
-            assert_codegen_rejects_with_analysis(
-                &format!("pub fn g() -> {ty} {{ return 1; }}"),
-                &result_refusal("1:15", ty),
-            );
-            assert_codegen_rejects_with_analysis(
-                &format!("fn g() -> {ty} {{ return 1; }} pub fn main() -> i32 {{ return 1; }}"),
-                &result_refusal("1:11", ty),
-            );
+            for source in [
+                format!("pub fn g() -> {ty} {{ return 1; }}"),
+                format!("fn g() -> {ty} {{ return 1; }} pub fn main() -> i32 {{ return 1; }}"),
+            ] {
+                if let Err(message) = try_codegen(&source) {
+                    panic!("`{source}` must compile: {message}");
+                }
+            }
         }
     }
 

@@ -58,7 +58,7 @@ use inference_type_checker::typed_context::TypedContext;
 use inference_type_checker::{ExternKind, ExternOrigin};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::compiler::{Compiler, FunctionOrigin, UndescribedExport, WideHolder};
+use crate::compiler::{Compiler, FunctionOrigin};
 use crate::errors::CodegenError;
 
 #[cfg(test)]
@@ -337,7 +337,6 @@ pub fn codegen_with_proven_in_bounds<S: BuildHasher>(
     )?;
 
     if target == Target::Stellar {
-        check_stellar_undescribed_exports(&emitted.undescribed_exports)?;
         check_stellar_exports(&emitted.export_signatures)?;
     }
 
@@ -716,9 +715,6 @@ struct Emitted {
     has_main: bool,
     guarded_functions: Vec<FnKey>,
     export_signatures: Vec<ExportSignature>,
-    /// The exports `export_signatures` has no entry for, because their
-    /// signature holds a 128-bit integer. Read by the Stellar gate only.
-    undescribed_exports: Vec<UndescribedExport>,
 }
 
 /// Refuses a proven set that cannot have been proven about `typed_context`.
@@ -855,7 +851,6 @@ fn emit(
     let has_main = compiler.has_main();
     let guarded_functions = compiler.guarded_functions();
     let export_signatures = compiler.export_signatures();
-    let undescribed_exports = compiler.undescribed_exports();
 
     let (wasm, spec_func_indices_by_spec, frame_sizes) = compiler.finish_and_take(&hspecs);
     debug_assert!(
@@ -872,7 +867,6 @@ fn emit(
         has_main,
         guarded_functions,
         export_signatures,
-        undescribed_exports,
     })
 }
 
@@ -934,6 +928,12 @@ const STELLAR_NARROW_NEXT_STEP: &str = "An integer narrower than 32 bits is held
      caller-supplied 300 is a language question rather than a layout one, and it is not \
      settled. Widen the declaration to 'u32' or 'i32'.";
 
+/// Why a 128-bit integer cannot cross the contract boundary in the shape this
+/// compiler gives it.
+const STELLAR_128_NEXT_STEP: &str = "Inference passes a 128-bit integer as its two raw 'i64' \
+     words, and returns one through a hidden pointer; mapping it to Soroban's 'U128' and \
+     'I128' values is not implemented yet — tracked under issue #559.";
+
 /// The other way out of a type or parameter-name refusal, since not every
 /// `pub fn` is meant to be a contract method.
 const STELLAR_UNEXPORT_HINT: &str = "If the function is not meant to be a contract method, \
@@ -951,6 +951,7 @@ fn stellar_refusal_reason(ty: &AbiType) -> Option<&'static str> {
         AbiType::Bool | AbiType::I32 | AbiType::U32 => None,
         AbiType::I8 | AbiType::U8 | AbiType::I16 | AbiType::U16 => Some(STELLAR_NARROW_NEXT_STEP),
         AbiType::I64 | AbiType::U64 => Some(STELLAR_WIDE_NEXT_STEP),
+        AbiType::I128 | AbiType::U128 => Some(STELLAR_128_NEXT_STEP),
         AbiType::Enum { .. } | AbiType::Struct { .. } | AbiType::Array { .. } => {
             Some(STELLAR_COMPOUND_NEXT_STEP)
         }
@@ -970,6 +971,8 @@ fn render_abi_type(ty: &AbiType) -> String {
         AbiType::U32 => "u32".to_string(),
         AbiType::I64 => "i64".to_string(),
         AbiType::U64 => "u64".to_string(),
+        AbiType::I128 => "i128".to_string(),
+        AbiType::U128 => "u128".to_string(),
         AbiType::Enum { name } | AbiType::Struct { name } => name.clone(),
         AbiType::Array { elem, len } => format!("[{}; {len}]", render_abi_type(elem)),
     }
@@ -1036,35 +1039,6 @@ fn check_stellar_exports(exports: &[ExportSignature]) -> anyhow::Result<()> {
         check_stellar_parameter_name_collision(signature)?;
     }
     Ok(())
-}
-
-/// Refuses an exported function whose signature holds a 128-bit integer, which
-/// the export descriptor has no type for yet, so the gate reading it below
-/// cannot see the function at all.
-///
-/// Runs ahead of [`check_stellar_exports`], whose first rule would otherwise
-/// report a module whose only export is such a function as exporting nothing.
-fn check_stellar_undescribed_exports(undescribed: &[UndescribedExport]) -> anyhow::Result<()> {
-    let Some(export) = undescribed.first() else {
-        return Ok(());
-    };
-    cov_mark::hit!(wasm_codegen_stellar_gate_wide_integer);
-    let name = &export.function;
-    let declared = &export.declared;
-    let because = match &export.holder {
-        WideHolder::Parameter { position, name } => format!(
-            "{} is declared '{declared}'",
-            stellar_parameter_label(name.as_deref(), *position)
-        ),
-        WideHolder::Return => format!("it returns '{declared}'"),
-    };
-    Err(anyhow::anyhow!(
-        "Stellar target: exported function '{name}' cannot be a contract method because \
-         {because}. {STELLAR_SCALAR_SET} Inference passes a 128-bit integer as its two raw \
-         'i64' words, or inside a compound by address; mapping it to Soroban's 'U128' and \
-         'I128' values, and a type for it in the export descriptor, are not implemented yet \
-         — tracked under issue #559. {STELLAR_UNEXPORT_HINT}"
-    ))
 }
 
 /// Refuses an exported name the host cannot dispatch to.
@@ -1151,6 +1125,18 @@ fn check_stellar_export_types(signature: &ExportSignature) -> anyhow::Result<()>
             Err(anyhow::anyhow!(
                 "Stellar target: exported function '{name}' cannot be a contract method \
                  because it returns '{declared}'. {STELLAR_SCALAR_SET} {next_step} \
+                 {STELLAR_UNEXPORT_HINT}"
+            ))
+        }
+        // A 128-bit result travels through the same hidden pointer a compound
+        // one does, but the reason it cannot cross is its width, not the
+        // pointer, so it is refused with the reason its type has.
+        AbiReturn::Sret(ty @ (AbiType::I128 | AbiType::U128)) => {
+            cov_mark::hit!(wasm_codegen_stellar_gate_wide_integer_return);
+            let declared = render_abi_type(ty);
+            Err(anyhow::anyhow!(
+                "Stellar target: exported function '{name}' cannot be a contract method \
+                 because it returns '{declared}'. {STELLAR_SCALAR_SET} {STELLAR_128_NEXT_STEP} \
                  {STELLAR_UNEXPORT_HINT}"
             ))
         }

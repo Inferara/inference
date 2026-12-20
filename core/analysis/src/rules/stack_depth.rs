@@ -6,10 +6,13 @@
 //! build asks for, or the default 64 KiB less whatever the constant data needs
 //! when the memory has no other room (see `MemoryLayout::with_static_data`).
 //! Only functions that allocate array or struct frames consume it; scalar locals
-//! live in WASM locals and never touch linear memory. Code generation refuses a
-//! single frame larger than the whole stack, but the *cumulative* depth across a
-//! call chain is unchecked there and would only trap opaquely at runtime (an
-//! out-of-bounds store in the frame prologue's zero-fill).
+//! live in WASM locals and never touch linear memory. The one scalar exception
+//! is a call to a function returning a 128-bit integer: the callee stores the
+//! result through a pointer into a 16-byte staging region of the caller's
+//! frame. Code generation refuses a single frame larger than the whole stack,
+//! but the *cumulative* depth across a call chain is unchecked there and would
+//! only trap opaquely at runtime (an out-of-bounds store in the frame
+//! prologue's zero-fill).
 //!
 //! Together with A058, which judges the stack and the static data against the
 //! memory's pages, this proves the program's whole static footprint fits the
@@ -18,7 +21,7 @@
 //!
 //! Because A035 forbids recursion, the whole-program call graph is a DAG, so the
 //! worst-case shadow-stack usage is the **maximum-weight root-to-leaf path**,
-//! where each node's weight is its compound-frame size. This rule computes that
+//! where each node's weight is its frame size. This rule computes that
 //! maximum and emits a compile-time error naming the offending chain when it
 //! exceeds the budget.
 //!
@@ -42,7 +45,7 @@
 //! per-branch maximum (mirroring codegen, which reuses the offset across the two
 //! arms) rather than the sum.
 //!
-//! Two further sources of slack sit outside the size computation, and each is
+//! Three further sources of slack sit outside the size computation, and each is
 //! argued at the function that introduces it. Every `self` receiver is charged a
 //! full slot, where codegen copies the receiver into the frame only when the body
 //! assigns through it or forwards it to an argument of an `external fn` whose
@@ -53,8 +56,13 @@
 //! arms of an `if` included; that mirrors codegen's own scan rather than
 //! exceeding it, but neither side is branch-aware, so a function whose two arms
 //! stage different literals is charged for the larger although no run needs both.
+//! The 128-bit result staging region is charged once per function whose body
+//! calls a function returning a 128-bit integer, as codegen reserves it: one
+//! region serves every such call, because each call's result is loaded back
+//! before another call can run. It is charged like a slot, its 16 bytes plus the
+//! worst-case leading padding, although codegen aligns it to 8.
 //!
-//! None of the three can push the estimate *below* codegen's frame, which is the
+//! None of the four can push the estimate *below* codegen's frame, which is the
 //! only direction soundness constrains. The invariant is one-sided —
 //! estimate ≥ real — so tightening any of them is a precision improvement rather
 //! than a correctness fix, and the cost of leaving them loose is a rejected
@@ -83,6 +91,7 @@ use rustc_hash::FxHashMap;
 use crate::call_graph::{build_call_graph, resolve_adjacency, FnNode, BLACK, GRAY, WHITE};
 use crate::errors::{AnalysisDiagnostic, LabeledDiagnostic, StackChain, StackFrame};
 use crate::rule::TypedContext;
+use crate::walker;
 use inference_compiler_interface::MemoryLayout;
 
 /// Stack frame alignment in bytes.
@@ -110,6 +119,10 @@ use inference_compiler_interface::FRAME_ALIGNMENT;
 /// [`exact_byte_size_visited`] and [`alignment_of`] fail to compile when a new
 /// numeric variant is added, forcing this constant to be revisited.
 const MAX_SLOT_PADDING: u32 = 7;
+
+/// The bytes of codegen's result staging region: one 128-bit integer, two
+/// 8-byte words.
+const WIDE_RESULT_BYTES: u32 = 16;
 
 crate::rule! {
     /// Cumulative shadow-stack usage across a call chain must fit the budget.
@@ -274,7 +287,9 @@ pub fn estimate_frame_sizes(ctx: &TypedContext) -> FxHashMap<FnKey, u32> {
 /// Mirrors codegen's slot rules: array/struct/custom params, a mutable `self`,
 /// and array/struct/custom `let`/`const` bindings each get a slot; scalars and
 /// enums get none. Self-referential compound reassignments add codegen's single
-/// shared scratch region on top (one max charge, see [`max_self_ref_scratch`]).
+/// shared scratch region on top (one max charge, see [`max_self_ref_scratch`]),
+/// and a call to a function returning a 128-bit integer adds its result
+/// staging region (see [`wide_result_staging`]).
 /// See the module-level soundness note for why this is always at least codegen's
 /// real `FrameLayout.total_size`.
 fn estimate_frame_size(ctx: &TypedContext, node: &FnNode) -> u32 {
@@ -292,6 +307,7 @@ fn estimate_frame_size(ctx: &TypedContext, node: &FnNode) -> u32 {
 
     bytes = bytes.saturating_add(body_frame_bytes(ctx, node.body, &node.module_path));
     bytes = bytes.saturating_add(max_self_ref_scratch(ctx, node.body, &node.module_path));
+    bytes = bytes.saturating_add(wide_result_staging(ctx, node.body));
 
     if bytes == 0 {
         return 0;
@@ -493,6 +509,36 @@ fn expr_reads_var(arena: &AstArena, expr_id: ExprId, dest: &str) -> bool {
         | Expr::UnitLiteral
         | Expr::Uzumaki
         | Expr::Type(_) => false,
+    }
+}
+
+/// The bytes of codegen's result staging region: one 16-byte region, aligned
+/// to 8, in a function whose body calls a function returning a 128-bit
+/// integer, and none in any other.
+///
+/// A call has its callee's result type, so codegen reserves the region by
+/// asking every expression of the body whether it is a call typed as a 128-bit
+/// integer, and this asks the same question of the same expressions. One
+/// region serves every such call, so it is charged once, with the worst-case
+/// leading padding [`slot_bytes`] charges any other slot.
+fn wide_result_staging(ctx: &TypedContext, body: BlockId) -> u32 {
+    let arena = ctx.arena();
+    let mut calls_wide_returning = false;
+    walker::walk_block_stmts(arena, body, &mut |stmt_id| {
+        walker::for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |root| {
+            walker::walk_expr(arena, root, &mut |expr_id| {
+                calls_wide_returning |= matches!(arena[expr_id].kind, Expr::FunctionCall { .. })
+                    && matches!(
+                        ctx.get_node_typeinfo(NodeId::Expr(expr_id)).map(|info| info.kind),
+                        Some(TypeInfoKind::Number(NumberType::I128 | NumberType::U128))
+                    );
+            });
+        });
+    });
+    if calls_wide_returning {
+        WIDE_RESULT_BYTES.saturating_add(MAX_SLOT_PADDING)
+    } else {
+        0
     }
 }
 

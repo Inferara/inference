@@ -19,7 +19,7 @@ use std::path::Path;
 
 use inference_tests::corpus::{
     SpaceWasmBuild, codegen_for_target_no_analysis, relative_to_test_data,
-    single_file_corpus_sources, spacewasm_build, top_level_functions_holding_a_128_bit_integer,
+    single_file_corpus_sources, spacewasm_build,
 };
 use inference_wasm_codegen::Target;
 
@@ -206,9 +206,7 @@ fn spacewasm_answer(session: &mut SpaceWasmSession, wasm: &[u8], export: &str) -
 /// Per fixture, the export descriptor's names and the names the flight decoder
 /// reads out of the artifact are required to be the same set: two descriptions
 /// of one module — what the compiler says it exported, and what the artifact
-/// exports — have to agree. The one exemption is a function whose signature
-/// holds a 128-bit integer, which the descriptor declines while the module
-/// still exports it (#559).
+/// exports — have to agree.
 ///
 /// The three dispositions that keep a fixture out of the comparison — refused
 /// by the target's envelope, emitting a verification operator, emitting an
@@ -295,12 +293,7 @@ fn the_two_engines_agree_on_every_zero_parameter_export() {
             .filter(|f| f.params.is_empty())
             .map(|f| f.name.as_str())
             .collect();
-        let wide = top_level_functions_holding_a_128_bit_integer(source);
-        let mut exported: Vec<&str> = functions
-            .iter()
-            .map(|f| f.name.as_str())
-            .filter(|name| !wide.iter().any(|w| w == name))
-            .collect();
+        let mut exported: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
         exported.sort_unstable();
         assert_eq!(
             described, exported,
@@ -514,4 +507,49 @@ pub fn under() -> i32 {
         Answer::Returned(Some(Scalar::I32(2147483647))),
         "the control must not trap, or `over` trapping says nothing about the guard"
     );
+}
+
+/// Calls to functions returning a 128-bit integer run alike under both engines
+/// at the SpaceWasm target: each caller passes a staging region in its own
+/// frame, the callee stores both words through it, and the caller loads them
+/// back (#559). Every export is a zero-parameter scalar one, so the 128-bit
+/// results are observed through a comparison that reads both words, a
+/// wrapping conversion that reads the low one, and a discarded call.
+///
+/// Fails if either engine computes a different value, or if the comparison
+/// that separates the two high words stops separating them.
+#[test]
+fn the_two_engines_agree_on_calls_returning_128_bit_integers() {
+    const WIDE_RESULTS: &str = "\
+fn widen(x: u64, y: u64) -> u128 { return (x as u128) ^ ~(y as u128); }
+fn flip(x: u128) -> u128 { return ~x; }
+fn negate(x: i128) -> i128 { return ~x; }
+pub fn exact() -> bool { return flip(widen(5, 9)) == 12; }
+pub fn high_word() -> bool { return widen(5, 9) == 12; }
+pub fn low_word() -> u64 { return wrapping(widen(5, 9) as u64); }
+pub fn twice() -> bool { return flip(flip(widen(1, 2))) == widen(1, 2); }
+pub fn signed() -> bool { return negate(negate(-5)) < negate(-5); }
+pub fn discarded() -> i32 { flip(widen(1, 2)); return 4; }
+";
+    let output = codegen_for_target_no_analysis(WIDE_RESULTS, Target::SpaceWasm)
+        .expect("128-bit results are lowered at the SpaceWasm target");
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::new(&engine, output.wasm()).expect("a valid module");
+    let mut session = SpaceWasmSession::acquire();
+    let truth = |value: i32| Answer::Returned(Some(Scalar::I32(value)));
+    for (export, want) in [
+        ("exact", truth(1)),
+        ("high_word", truth(0)),
+        ("low_word", Answer::Returned(Some(Scalar::I64(5 ^ !9u64 as i64)))),
+        ("twice", truth(1)),
+        ("signed", truth(1)),
+        ("discarded", truth(4)),
+    ] {
+        assert_eq!(wasmtime_answer(&engine, &module, export), want, "`{export}` under wasmtime");
+        assert_eq!(
+            spacewasm_answer(&mut session, output.wasm(), export),
+            want,
+            "`{export}` under spacewasm"
+        );
+    }
 }

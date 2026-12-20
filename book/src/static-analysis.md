@@ -634,9 +634,9 @@ such a module, but it can only name the finished module's function and a
 number. The rule asks the same question of the source, underlines the
 declaration's parameter list, and itemizes where the words went: so many for
 so many parameters of each type, one for a `self` receiver, and one for the
-hidden pointer a struct or array result is written through — the word the
-parameter list does not show. The count is the signature code generation
-emits, held to it by a differential test over the corpus against the
+hidden pointer a struct, array or 128-bit integer result is written through —
+the word the parameter list does not show. The count is the signature code
+generation emits, held to it by a differential test over the corpus against the
 conformance checker's own reading of each module. A build for any other target
 is not measured, and neither is a `spec`, which a compile-mode build strips, or
 an `external fn`, which is an import. A function a linked module brings in is

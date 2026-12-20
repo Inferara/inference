@@ -2016,14 +2016,78 @@ mod analysis_rules_tests {
         }
     }
 
+    /// The A016 and A017 rows of the test below, as `(rule, program over a
+    /// 128-bit-returning call, compound control)`: `f` is `x == x` in both
+    /// scalar programs.
+    fn wide_call_programs(ty: &str) -> [(&'static str, String, String); 2] {
+        [
+            (
+                "A016",
+                format!("fn g(x: {ty}) -> {ty} {{ return x; }} fn h(a: {ty}) -> bool {{ return a == a; }} pub fn f(x: {ty}) -> bool {{ g(x); if h(g(x)) {{ return g(x) == x; }} return false; }}"),
+                format!("fn g(x: {ty}) -> [{ty}; 2] {{ let r: [{ty}; 2] = [x, x]; return r; }} fn h(a: [{ty}; 2]) -> bool {{ return true; }} pub fn f(x: {ty}) -> bool {{ return h(g(x)); }}"),
+            ),
+            (
+                "A017",
+                format!("fn g(x: {ty}) -> {ty} {{ return x; }} pub fn f(x: {ty}) -> bool {{ let mut y: {ty} = 0; y = g(x); return y == x; }}"),
+                format!("fn g(x: {ty}) -> [{ty}; 2] {{ let r: [{ty}; 2] = [x, x]; return r; }} pub fn f(x: {ty}) -> bool {{ let mut y: [{ty}; 2] = [0, 0]; y = g(x); return true; }}"),
+            ),
+        ]
+    }
+
+    /// The programs A016 and A017 leave alone for a 128-bit-returning call are
+    /// accepted by the whole pipeline, not only by analysis: they compile and
+    /// return true at every value, while the compound controls are still
+    /// refused, by their rule.
+    #[test]
+    fn a_128_bit_returning_call_where_a016_and_a017_do_not_fire_compiles_and_runs() {
+        use crate::utils::{AnalysisMode, CodegenAttempt, codegen_attempt};
+
+        for ty in ["u128", "i128"] {
+            for (rule, scalar, control) in wide_call_programs(ty) {
+                let output = match codegen_attempt(&scalar, AnalysisMode::Run) {
+                    CodegenAttempt::Ok(output) => output,
+                    CodegenAttempt::Rejected(m) | CodegenAttempt::Panicked(m) => {
+                        panic!("{rule}: `{scalar}` must compile: {m}")
+                    }
+                };
+                let engine = wasmtime::Engine::default();
+                let module = wasmtime::Module::new(&engine, output.wasm()).expect("a module");
+                let mut store = wasmtime::Store::new(&engine, ());
+                let instance =
+                    wasmtime::Instance::new(&mut store, &module, &[]).expect("an instance");
+                let f = instance
+                    .get_typed_func::<(i64, i64), i32>(&mut store, "f")
+                    .expect("`f` takes the two words of its 128-bit parameter");
+                for x in [
+                    0,
+                    1,
+                    u128::from(u64::MAX),
+                    1 << 64,
+                    1 << 127,
+                    u128::MAX,
+                    0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210,
+                ] {
+                    let words = (x as u64 as i64, (x >> 64) as u64 as i64);
+                    let result = f.call(&mut store, words).expect("no trap");
+                    assert_eq!(result, 1, "{rule}: f({x:#x}) in `{scalar}`");
+                }
+                match codegen_attempt(&control, AnalysisMode::Run) {
+                    CodegenAttempt::Rejected(message) => {
+                        assert!(message.contains(rule), "{rule} refuses `{control}`: {message}");
+                    }
+                    CodegenAttempt::Ok(_) => panic!("{rule}: `{control}` must be refused"),
+                    CodegenAttempt::Panicked(payload) => panic!("`{control}` panicked: {payload}"),
+                }
+            }
+        }
+    }
+
     /// A 128-bit value is a scalar to the rules that police compound values in
     /// argument and expression positions, even though it is two machine words:
     /// a wide literal argument is not A012, a wide `@` argument is not A014, and
     /// a call returning one is neither A016 as an argument or an operand nor
-    /// A017 as an assignment's value (#559). Code generation still refuses a
-    /// function returning a 128-bit integer, so the call positions are pinned
-    /// here at the analysis level only. Each case has a compound control that
-    /// does fire.
+    /// A017 as an assignment's value (#559). Each case has a compound control
+    /// that does fire.
     #[test]
     fn compound_position_rules_treat_a_128_bit_integer_as_a_scalar() {
         for ty in ["u128", "i128"] {
@@ -2038,18 +2102,8 @@ mod analysis_rules_tests {
                     format!("fn take(x: {ty}) -> bool {{ return x == x; }} pub fn f() -> bool {{ return take(@); }}"),
                     format!("fn take(x: [{ty}; 2]) -> bool {{ return true; }} pub fn f() -> bool {{ return take(@); }}"),
                 ),
-                (
-                    "A016",
-                    format!("fn g(x: {ty}) -> {ty} {{ return x; }} fn h(a: {ty}) -> bool {{ return a == a; }} pub fn f(x: {ty}) -> bool {{ g(x); if h(g(x)) {{ return g(x) == x; }} return false; }}"),
-                    format!("fn g(x: {ty}) -> [{ty}; 2] {{ let r: [{ty}; 2] = [x, x]; return r; }} fn h(a: [{ty}; 2]) -> bool {{ return true; }} pub fn f(x: {ty}) -> bool {{ return h(g(x)); }}"),
-                ),
-                (
-                    "A017",
-                    format!("fn g(x: {ty}) -> {ty} {{ return x; }} pub fn f(x: {ty}) -> bool {{ let mut y: {ty} = 0; y = g(x); return y == x; }}"),
-                    format!("fn g(x: {ty}) -> [{ty}; 2] {{ let r: [{ty}; 2] = [x, x]; return r; }} pub fn f(x: {ty}) -> bool {{ let mut y: [{ty}; 2] = [0, 0]; y = g(x); return true; }}"),
-                ),
             ];
-            for (rule, scalar, control) in wide {
+            for (rule, scalar, control) in wide.into_iter().chain(wide_call_programs(ty)) {
                 let ids = wide_rule_ids(&scalar);
                 assert!(!ids.contains(&rule), "{rule} must not fire on `{ty}`: {ids:?}\n{scalar}");
                 let ids = wide_rule_ids(&control);

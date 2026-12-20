@@ -217,6 +217,48 @@ labelled, that each label names a parameter of the callee, and that it names the
 declared at that same position. A label therefore never selects a parameter: it is checked
 for agreement with the declaration, and lowering stays purely positional.
 
+## 128-bit Results
+
+WebAssembly 1.0 returns at most one value, and a `u128` or `i128` is two `i64` words, so a
+function declared `-> u128` or `-> i128` declares an empty result list and takes a hidden
+leading `i32` result pointer instead — the parameter slot a struct or array result uses, so
+a method's receiver sits behind it at local 1. `return e` pushes the pointer, lowers `e` to
+`[lo, hi]` (any expression is legal here, unlike a compound return), and stores the low
+word at `+0` and the high word at `+8` with two `i64.store` at alignment 8.
+
+Each function has one result class, `ResultClass::{None, One(ValType), WideSret,
+CompoundSret}`, which decides its WebAssembly signature, whether its body ends in explicit
+`return`s, and what `return` lowers to. The two pointer classes share the parameter slot
+and nothing else: the 128-bit callees are registered in `func_wide_returns`, apart from the
+compound maps, because a compound call needs a destination slot and may not stand alone,
+while a 128-bit call is a scalar that may stand anywhere.
+
+A caller of such a function — in any expression position, through any of the four callee
+shapes — passes the address of its frame's **result staging region**, a 16-byte region
+aligned to 8 that `compute_frame_layout` appends after every other slot
+(`FrameLayout::wide_ret_offset`), then the receiver and the arguments, calls, and loads both
+words straight back:
+
+```text
+local.get $__frame_ptr
+i32.const <wide_ret_offset>   ; this and the i32.add are omitted when the offset is 0
+i32.add
+<receiver and arguments>
+call $f
+local.get $__frame_ptr
+i64.load offset=<wide_ret_offset>
+local.get $__frame_ptr
+i64.load offset=<wide_ret_offset + 8>
+```
+
+One region serves every such call in the function, because no other call runs between a
+call's store and its load: in `f(g(x), h(y))` the result of `g` is on the operand stack
+before `h` writes the region. The region exists only when the body contains a call typed as
+a 128-bit integer, so every other function keeps its frame byte for byte; one that has it
+gets a frame — a `__frame_ptr`, a prologue and an epilogue — even with no compound slot.
+A standalone `f(x);` passes the pointer and loads nothing. Analysis rule A036 charges the
+region by the same question, and A055 counts the hidden pointer as one parameter word.
+
 ## Drop Emission Rules
 
 WebAssembly is a stack machine. A value-returning function call leaves its return value on
@@ -252,6 +294,7 @@ Statement::Expression(expression) => {
 | non-void | last stmt of non-det block | No | Value is the block's result, consumed by enclosing context |
 | non-void | RHS of `let` | No | `local.set` consumes the value (different code path) |
 | non-void | RHS of `return` | No | `return` consumes the value |
+| `u128`/`i128` | anywhere | No | The result stays in the staging region; nothing is loaded |
 
 ## Extern Function Calls
 
@@ -414,6 +457,9 @@ position supplies none.
 | `wasm_codegen_param_by_reference` | varies | A compound parameter or receiver is neither assigned through nor forwarded to an `external fn` that declares a `mut` parameter, so it gets no frame slot and no entry copy |
 | `wasm_codegen_emit_import_section` | 1+ | Import section emitted (fires whenever at least one bound `external fn` is present, or the layout imports its memory) |
 | `wasm_codegen_emit_extern_call` | 1+ | Extern call lowered to `call <import_idx>` (fires in `single_import_test`) |
+| `wasm_codegen_emit_wide_result_call` | varies | A call to a 128-bit-returning function passes the frame's staging region as its result pointer |
+| `wasm_codegen_discarded_wide_result_call` | varies | Such a call is a statement of its own, so its result is not loaded |
+| `wasm_codegen_emit_wide_result_return` | varies | A `return` in a 128-bit-returning function stores both words through the result pointer |
 | `wasm_codegen_extern_out_of_scope` | varies | A callee name that is a bound `external fn` elsewhere in the program is not one in the calling scope, so the call resolves as a local function instead |
 
 The `fn_params_test` verifies `wasm_codegen_emit_function_params` fires exactly 7 times

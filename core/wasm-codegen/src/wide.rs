@@ -23,6 +23,12 @@ use crate::memory::MEMORY_INDEX;
 /// The byte offset of the high word of a 128-bit value in memory.
 const HIGH_WORD_OFFSET: u64 = 8;
 
+/// The bytes a 128-bit value occupies in memory.
+pub(crate) const BYTES: u32 = 16;
+
+/// The alignment of a 128-bit value in memory: that of its widest access.
+pub(crate) const ALIGN: u32 = 8;
+
 /// The scratch locals a function's 128-bit sequences write.
 ///
 /// `a_lo`/`a_hi` and `b_lo`/`b_hi` hold the two operands of a binary sequence,
@@ -95,6 +101,15 @@ pub(crate) fn emit_load(func: &mut Function, scratch: WideScratch) {
     func.instruction(&Instruction::I64Load(word_memarg(0)));
     func.instruction(&Instruction::LocalGet(scratch.address));
     func.instruction(&Instruction::I64Load(word_memarg(HIGH_WORD_OFFSET)));
+}
+
+/// `[] -> [lo, hi]`: the 128-bit value stored at `offset` past the address the
+/// local `base` holds. Reading the address from a local twice needs no scratch.
+pub(crate) fn emit_load_at(func: &mut Function, base: u32, offset: u64) {
+    func.instruction(&Instruction::LocalGet(base));
+    func.instruction(&Instruction::I64Load(word_memarg(offset)));
+    func.instruction(&Instruction::LocalGet(base));
+    func.instruction(&Instruction::I64Load(word_memarg(offset + HIGH_WORD_OFFSET)));
 }
 
 /// `[addr, lo, hi] -> []`: stores the value at `addr`, low word first.

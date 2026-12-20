@@ -529,6 +529,15 @@ counter or a mode flag in a global.
 Merge cost: copy the body, dedup the type, rewrite `call` targets and global
 indices. No address relocation needed.
 
+An Inference-built function is Tier A only while it has no shadow-stack frame:
+a frame is addressed through `__stack_pointer`, a global, which provenance
+rejects as `LinkError::RequiresRelocatableBuild`. A compound binding gives a
+function a frame, and so does a call to a function returning a struct or an
+array, or a `u128` or `i128`, whose result the caller stages in its frame. A
+library export that takes two `u64`s and does 64-bit arithmetic is Tier A; the
+same export stops being Tier A once it calls a 128-bit-returning helper
+internally, exactly as it would by calling a struct-returning one.
+
 ```wat
 ;; Tier A: pure arithmetic — trivially mergeable
 (func $sum (param i32 i32) (result i32)

@@ -208,6 +208,8 @@ Frame alignment is 16 bytes, matching the LLVM and Rust WASM convention. A funct
 
 Each array within the frame is aligned to its element type's natural alignment — the same convention used by LLVM, Rust, and BasicCABI. A `[bool; 3]` (1-byte elements) followed by a `[i32; 2]` (4-byte elements) gets 1 byte of padding inserted between them so the i32 array starts at a 4-byte-aligned offset. The padding bytes are automatically zeroed by `memory.fill` in the prologue. This makes the `MemArg` alignment hints in load/store instructions truthful, which allows runtimes to use optimized aligned load paths where available.
 
+Two staging regions follow every named slot, each only in a function that needs it, so every other frame is unchanged: one for a self-referential compound reassignment (`p = P { x: p.y, y: p.x }`), sized to the largest one, and a 16-byte region aligned to 8 (`FrameLayout::wide_ret_offset`) in a function that calls a function returning `u128` or `i128`. Such a callee has no WebAssembly result; it takes the region's address as a hidden leading result pointer and stores the low word at `+0` and the high word at `+8`, and the caller loads both words back at once, so one region serves every such call in the function. Calling one is therefore enough to give a function a frame.
+
 The frame pointer is stored in a synthetic WASM local named `__frame_ptr`. This local is added during the local pre-scan phase alongside the user's declared locals.
 
 ## Function Prologue and Epilogue

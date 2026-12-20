@@ -1,10 +1,12 @@
 //! Shared harness for the 128-bit integer test families (#559).
 //!
 //! A `u128` or `i128` crosses an exported signature as two `i64` parameters,
-//! low word first, and no function can return one yet. The harness passes a
-//! 128-bit argument as that pair and reads every result as the machine word the
-//! export declares, so a test speaks in Rust's own `u128`/`i128` and the
-//! two-word ABI is stated once, here.
+//! low word first, and a 128-bit result through a leading result pointer the
+//! callee stores both words through, low word first. The harness passes a
+//! 128-bit argument as that pair, reads a narrower result as the machine word
+//! the export declares, and reads a 128-bit one out of exported memory, so a
+//! test speaks in Rust's own `u128`/`i128` and the two-word ABI is stated
+//! once, here.
 //!
 //! It also holds the golden checks the `u128_plumbing` and `i128_plumbing`
 //! families share: the four tiers over one fixture, at both instruction levels.
@@ -129,7 +131,91 @@ pub(crate) mod wide_harness_support {
                 "`{name}{args:?}` must trap through the guard's `unreachable`"
             );
         }
+
+        /// The current value of the exported `__stack_pointer` global.
+        pub(crate) fn stack_pointer(&mut self) -> i32 {
+            self.instance
+                .get_global(&mut self.store, "__stack_pointer")
+                .expect("the module exports `__stack_pointer`")
+                .get(&mut self.store)
+                .i32()
+                .expect("`__stack_pointer` is an `i32` global")
+        }
+
+        /// Calls `name`, which returns a 128-bit value through a result
+        /// pointer, the way a host does: the export declares no result and a
+        /// leading `i32` parameter ahead of the declared ones, and the host
+        /// passes [`RESULT_ADDR`], an address in exported memory below the
+        /// shadow stack, and reads 16 little-endian bytes back from it.
+        ///
+        /// Every call also checks what the convention promises around those
+        /// 16 bytes: the [`GUARD_BYTES`] on either side keep the pattern the
+        /// host wrote, and `__stack_pointer` is back where it was.
+        pub(crate) fn wide_call(&mut self, name: &str, args: &[Arg]) -> Result<u128, Trap> {
+            let f = self
+                .instance
+                .get_func(&mut self.store, name)
+                .unwrap_or_else(|| panic!("the module exports no function `{name}`"));
+            let ty = f.ty(&self.store);
+            let mut params = vec![Val::I32(i32::try_from(RESULT_ADDR).expect("a low address"))];
+            params.extend(lower_args(args));
+            assert_eq!(ty.params().len(), params.len(), "`{name}` parameter count for {args:?}");
+            assert!(
+                matches!(ty.params().next(), Some(ValType::I32)),
+                "`{name}` takes the result pointer as its leading `i32`"
+            );
+            assert_eq!(ty.results().len(), 0, "`{name}` returns through its pointer alone");
+            let memory = self
+                .instance
+                .get_memory(&mut self.store, "memory")
+                .expect("the module exports `memory`");
+            let start = RESULT_ADDR - GUARD_BYTES;
+            let region = GUARD_BYTES + 16 + GUARD_BYTES;
+            let pattern: Vec<u8> = (0..region).map(|i| (i * 7 + 3) as u8 | 0x80).collect();
+            memory
+                .write(&mut self.store, start, &pattern)
+                .expect("the result region is in bounds");
+            let before = self.stack_pointer();
+            if let Err(error) = f.call(&mut self.store, &params, &mut []) {
+                return Err(*error.downcast_ref::<Trap>().unwrap_or_else(|| {
+                    panic!("`{name}{args:?}` failed without a wasm trap: {error}")
+                }));
+            }
+            assert_eq!(self.stack_pointer(), before, "`{name}{args:?}` restores `__stack_pointer`");
+            let mut bytes = vec![0u8; region];
+            memory
+                .read(&self.store, start, &mut bytes)
+                .expect("the result region is in bounds");
+            assert_eq!(
+                bytes[..GUARD_BYTES],
+                pattern[..GUARD_BYTES],
+                "`{name}{args:?}` wrote below its result pointer"
+            );
+            assert_eq!(
+                bytes[GUARD_BYTES + 16..],
+                pattern[GUARD_BYTES + 16..],
+                "`{name}{args:?}` wrote past the 16 bytes of its result"
+            );
+            let word: [u8; 16] = bytes[GUARD_BYTES..GUARD_BYTES + 16]
+                .try_into()
+                .expect("sixteen bytes");
+            Ok(u128::from_le_bytes(word))
+        }
+
+        /// Calls a 128-bit-returning `name`, which must not trap, and returns
+        /// its value's bits.
+        pub(crate) fn wide(&mut self, name: &str, args: &[Arg]) -> u128 {
+            self.wide_call(name, args)
+                .unwrap_or_else(|trap| panic!("`{name}{args:?}` must not trap: {trap:?}"))
+        }
     }
+
+    /// The address a host passes as a 128-bit result pointer: 8-aligned, low
+    /// in the one page of memory, far below the shadow stack at its top.
+    pub(crate) const RESULT_ADDR: usize = 1024;
+
+    /// The bytes on each side of the result that a call must leave alone.
+    pub(crate) const GUARD_BYTES: usize = 16;
 
     /// A fixture's source, read through the module-path convention.
     pub(crate) fn fixture_source(module_path: &str, name: &str) -> String {

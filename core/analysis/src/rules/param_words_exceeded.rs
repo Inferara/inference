@@ -24,8 +24,9 @@
 //!   an argument for it. A bare positional `T`, which A050 rejects, counts as
 //!   the `_: T` that repairs it;
 //! - a `self` receiver, which is the address of its struct: one word;
-//! - the hidden pointer a struct or array *result* is written through, which
-//!   the caller passes ahead of every declared parameter: one word.
+//! - the hidden pointer a struct, array or 128-bit integer *result* is written
+//!   through, which the caller passes ahead of every declared parameter: one
+//!   word.
 //!
 //! A parameter whose type has no lowering adds nothing, and each such type is
 //! refused somewhere else: `()` by A049, `string` by A048, a type parameter or
@@ -77,7 +78,7 @@ use inference_ast::ids::{DefId, TypeId};
 use inference_ast::nodes::{ArgData, ArgKind, Def, Location, SimpleTypeKind, TypeNode};
 use inference_compiler_interface::TargetName;
 use inference_fn_key::FnKey;
-use inference_type_checker::type_info::{TypeInfo, TypeInfoKind};
+use inference_type_checker::type_info::{NumberType, TypeInfo, TypeInfoKind};
 use inference_type_checker::typed_context::TypedContext;
 use rustc_hash::FxHashMap;
 
@@ -323,12 +324,15 @@ fn innermost_array_element(arena: &AstArena, ty: TypeId) -> TypeId {
 /// Whether a function returning `ty` receives the result through a hidden
 /// pointer rather than as a value.
 ///
-/// Mirrors `Compiler::register_sret_if_compound` in `inference-wasm-codegen`: an
-/// array, and a bare or `::`-qualified name that resolves to a struct. An enum is
-/// returned as its tag.
+/// Mirrors `Compiler::register_pointer_return` in `inference-wasm-codegen`: an
+/// array, a bare or `::`-qualified name that resolves to a struct, and a 128-bit
+/// integer, which is two words and WebAssembly 1.0 returns at most one value.
+/// An enum is returned as its tag.
 fn returns_through_pointer(ctx: &TypedContext, ty: TypeId, module_path: &[String]) -> bool {
     match &TypeInfo::from_type_id(ctx.arena(), ty).kind {
-        TypeInfoKind::Array(..) => true,
+        TypeInfoKind::Array(..) | TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => {
+            true
+        }
         TypeInfoKind::Custom(name) => ctx.lookup_struct_in(name, module_path).is_some(),
         TypeInfoKind::Qualified(path) | TypeInfoKind::QualifiedName(path) => {
             let segments: Vec<String> = path.split("::").map(ToString::to_string).collect();

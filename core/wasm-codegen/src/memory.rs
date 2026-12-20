@@ -53,6 +53,7 @@
 use crate::compiler::Compiler;
 use crate::errors::CodegenError;
 use crate::target::EmitFeatures;
+use crate::wide;
 use inference_ast::arena::AstArena;
 use inference_ast::ids::TypeId;
 use inference_ast::nodes::Def;
@@ -514,6 +515,16 @@ pub(crate) struct FrameLayout {
     /// each build-then-copy is sequential and the region is dead after each copy,
     /// so it is sized to the largest such destination.
     pub scratch_offset: Option<u32>,
+    /// Byte offset of the 16-byte, 8-aligned region a call to a function
+    /// returning a 128-bit integer passes as its result pointer. `None` unless
+    /// the body contains such a call, so every other function stays
+    /// byte-identical.
+    ///
+    /// One region serves every such call in the body: a call's two words are
+    /// loaded back onto the operand stack as soon as it returns, before any
+    /// other call can run, so no result is ever live in the region while
+    /// another call writes it.
+    pub wide_ret_offset: Option<u32>,
 }
 
 /// Returns the byte size of a single element for the given type.
@@ -535,7 +546,7 @@ pub(crate) fn element_size(kind: &TypeInfoKind) -> u32 {
         TypeInfoKind::Number(NumberType::I16 | NumberType::U16) => 2,
         TypeInfoKind::Number(NumberType::I32 | NumberType::U32) | TypeInfoKind::Enum(_, _) => 4,
         TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => 8,
-        TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => 16,
+        TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => wide::BYTES,
         // The scalar widths above are exactly what the two layout wrappers,
         // [`type_byte_size`] and [`natural_alignment_for_type`], delegate here
         // for. Those wrappers are exhaustive over `TypeInfoKind`: they size a
@@ -2009,6 +2020,7 @@ mod tests {
             struct_offsets: FxHashMap::default(),
             frame_ptr_local: 0,
             scratch_offset: None,
+            wide_ret_offset: None,
         };
         assert_eq!(layout.total_size, 16);
         assert!(layout.array_offsets.is_empty());
@@ -2857,6 +2869,7 @@ mod tests {
             struct_offsets: FxHashMap::default(),
             frame_ptr_local,
             scratch_offset: None,
+            wide_ret_offset: None,
         }
     }
 

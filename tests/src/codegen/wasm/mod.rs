@@ -63,3 +63,4 @@ mod validation;
 mod void_forms;
 mod wide_harness;
 mod wide_integer;
+mod wide_results;

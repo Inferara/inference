@@ -2,10 +2,10 @@
 // stored in structs and arrays, read from module constants, passed as a
 // parameter, compared, combined bitwise and converted.
 //
-// A function cannot return a `i128` yet, so every export reports through a
-// `bool`, the low word (`wrapping(x as u64)`) or a narrower value, and takes
-// the value it expects as a further `i128` parameter, which a host passes as
-// two `i64` words, low word first.
+// No export here returns a `i128`, which a host would read through a result
+// pointer, so every export reports through a `bool`, the low word (`wrapping(x
+// as u64)`) or a narrower value, and takes the value it expects as a further
+// `i128` parameter, which a host passes as two `i64` words, low word first.
 
 const MIN: i128 = -170141183460469231731687303715884105728;
 const MIXED: i128 = -1512366075204170947332355369683137040;

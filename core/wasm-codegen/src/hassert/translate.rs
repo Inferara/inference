@@ -2508,7 +2508,20 @@ impl<'a> SpecFnTranslator<'a> {
     }
 
     /// A bare statement call, realized as `HA_app_ok` at any result arity.
+    ///
+    /// A call returning a 128-bit integer is refused: its callee takes a hidden
+    /// leading result pointer the source does not write, so an application over
+    /// the written arguments would name the function one argument short.
     fn app_ok(&mut self, call_expr: ExprId, mode: Mode) -> HAssert {
+        if let Some(number) = self.number_type_of(call_expr).and_then(wide_number) {
+            cov_mark::hit!(wasm_codegen_hassert_wide_result_call_rejected);
+            self.error(
+                PCode::P004,
+                self.arena[call_expr].location,
+                wide_result_call_message(number),
+            );
+            return HAssert::True;
+        }
         let (function, args) = self.call_parts(call_expr);
         match self.resolve_callee(function) {
             Ok(callee) => {
@@ -5369,6 +5382,16 @@ fn wide_integer_term_message(number: NumberType) -> String {
         "type `{}` cannot appear in a specification term yet: a 128-bit integer is two machine \
          words, and the proof translation does not represent one as a term — tracked under \
          issue #559",
+        number.as_str()
+    )
+}
+
+/// The diagnostic for a statement call returning a 128-bit integer in a
+/// specification, which has no value to call a term.
+fn wide_result_call_message(number: NumberType) -> String {
+    format!(
+        "this call returns `{}` through a hidden result pointer, which a specification \
+         obligation cannot name yet — tracked under issue #559",
         number.as_str()
     )
 }

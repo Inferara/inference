@@ -293,7 +293,7 @@ This module contains all memory-related helpers:
 
 | Function/Type | Purpose |
 |---|---|
-| `FrameLayout` | Data structure: `total_size`, `array_offsets`, `struct_offsets`, `frame_ptr_local` |
+| `FrameLayout` | Data structure: `total_size`, `array_offsets`, `struct_offsets`, `frame_ptr_local`, `scratch_offset` (the self-referential reassignment staging region), `wide_ret_offset` (the 128-bit result staging region) |
 | `ArraySlot` | Per-array metadata: `offset`, `elem_size`, `length`, `element_layout` (optional inner struct layout for struct-element arrays) |
 | `StructSlot` | Per-struct metadata: `offset`, `total_size`, `fields` (Vec of `StructFieldSlot`) |
 | `StructFieldSlot` | Per-field metadata: `name`, `offset` (from struct base), `type_kind`, `layout` (`CompoundFieldLayout`) |

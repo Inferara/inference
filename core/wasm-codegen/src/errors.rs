@@ -445,8 +445,6 @@ pub(crate) enum WideIntegerSite {
     /// An arithmetic or shift operator, spelled as the source spells it: `+`,
     /// `-`, `*`, `/`, `%`, `<<`, `>>`, or `-` for the unary negation.
     Operator(&'static str),
-    /// A function, method or specification function declared to return one.
-    Result,
     /// An `external fn` parameter or result holding one, directly or as an
     /// array element or a struct field.
     ExternSignature,
@@ -458,14 +456,9 @@ impl WideIntegerSite {
         match self {
             WideIntegerSite::Operator(operator) => format!(
                 "the operator `{operator}` on `{ty}` cannot be lowered to WebAssembly yet: a \
-                 128-bit value can be stored, passed, compared, combined with `&`, `|`, `^` \
-                 and `~`, and converted with `as`, but its arithmetic and shifts are not \
-                 implemented — tracked under issue #559"
-            ),
-            WideIntegerSite::Result => format!(
-                "a function returning `{ty}` cannot be lowered to WebAssembly yet: a 128-bit \
-                 result has no single WebAssembly value type, and returning one through a \
-                 hidden result pointer is not implemented — tracked under issue #559"
+                 128-bit value can be stored, passed, returned, compared, combined with `&`, \
+                 `|`, `^` and `~`, and converted with `as`, but its arithmetic and shifts are \
+                 not implemented — tracked under issue #559"
             ),
             WideIntegerSite::ExternSignature => format!(
                 "`{ty}` cannot appear in an `external fn` signature yet, directly or inside an \

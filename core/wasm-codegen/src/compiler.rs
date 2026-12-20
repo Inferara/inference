@@ -401,28 +401,55 @@ struct ImportEntry {
     type_idx: u32,
 }
 
-/// An exported function the export descriptor has no entry for, and the part
-/// of its signature that is why: the first parameter whose type holds a
-/// 128-bit integer, or else its return type, which does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UndescribedExport {
-    /// The exported name.
-    pub(crate) function: String,
-    /// Which part of the signature holds the 128-bit integer.
-    pub(crate) holder: WideHolder,
-    /// That part's type, as the source spells it.
-    pub(crate) declared: String,
+/// How a function hands its result back to its caller.
+///
+/// The two pointer classes share the hidden leading `i32` parameter that
+/// addresses the caller's memory, and nothing else: a compound result is
+/// built in place in a destination slot the caller names, while a 128-bit
+/// result is a scalar the caller reads back from its staging region at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultClass {
+    /// No result: the empty result list.
+    None,
+    /// One WebAssembly result of this type.
+    One(ValType),
+    /// A 128-bit integer, stored through the result pointer: the low word at
+    /// `+0`, the high word at `+8`.
+    WideSret,
+    /// An array or a struct, built through the result pointer.
+    CompoundSret,
 }
 
-/// The part of an exported function's signature that holds a 128-bit integer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum WideHolder {
-    /// A parameter: its zero-based position among the declared parameters, and
-    /// its name, or `None` for one written `_`.
-    Parameter { position: usize, name: Option<String> },
-    /// The return type — an array or a struct returned through a result
-    /// pointer, since a bare 128-bit result is refused outright.
-    Return,
+impl ResultClass {
+    /// Whether the function takes the hidden leading result pointer.
+    fn has_result_pointer(self) -> bool {
+        matches!(self, ResultClass::WideSret | ResultClass::CompoundSret)
+    }
+
+    /// Whether every path out of the function returns a value, so the body ends
+    /// in explicit `return`s rather than falling off its end.
+    fn returns_value(self) -> bool {
+        self != ResultClass::None
+    }
+
+    /// The function type's result list.
+    fn wasm_results(self) -> Vec<ValType> {
+        match self {
+            ResultClass::One(val_type) => vec![val_type],
+            ResultClass::None | ResultClass::WideSret | ResultClass::CompoundSret => vec![],
+        }
+    }
+}
+
+/// What a call to a 128-bit-returning function does with the two words its
+/// callee stored in the staging region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideResult {
+    /// Loads them onto the operand stack: the call stands for a value.
+    Load,
+    /// Leaves them there: the call is a statement of its own, and its value is
+    /// discarded.
+    Discard,
 }
 
 /// Metadata about a function that returns an array type.
@@ -550,13 +577,6 @@ pub(crate) struct Compiler {
     /// finished module, and a module's bytes are the same whether or not
     /// anybody asks for it.
     export_signatures: Vec<ExportSignature>,
-    /// The exported functions [`Self::export_signatures`] has no entry for,
-    /// because a parameter or the return type of theirs holds a 128-bit
-    /// integer, which the descriptor has no type for yet. They are exported all
-    /// the same — a host passes each such parameter as two `i64` words — and the
-    /// Stellar gate refuses them by this record rather than by a missing
-    /// descriptor entry.
-    undescribed_exports: Vec<UndescribedExport>,
     bodies: Vec<Function>,
     func_names: Vec<(u32, String)>,
     local_names: Vec<(u32, Vec<(u32, String)>)>,
@@ -590,6 +610,12 @@ pub(crate) struct Compiler {
     func_array_returns: FxHashMap<FnKey, ArrayReturnInfo>,
     /// Maps function keys to their struct return type metadata.
     func_struct_returns: FxHashMap<FnKey, StructReturnInfo>,
+    /// The functions returning a 128-bit integer, through a hidden result
+    /// pointer. A set of their own rather than a third compound map: the two
+    /// compound maps carry compound-only invariants (no standalone call, a
+    /// destination slot at every call), and a 128-bit result is a scalar a
+    /// call may stand anywhere for.
+    func_wide_returns: FxHashSet<FnKey>,
     /// Structured key for the function currently being compiled. Set to
     /// `Some(_)` while entering [`Self::visit_function_definition`] and used
     /// as the lookup key for sret return-emission so we don't have to
@@ -825,12 +851,12 @@ pub(crate) struct Compiler {
     ///
     /// Reset per function alongside the rest of the per-function state.
     poisoned: Option<CodegenError>,
-    /// Whether the function being compiled leaves a value on the operand stack
-    /// when it returns — an sret pointer counts, a unit return does not. Read by
-    /// the `return` lowering to refuse a unit expression in a function that
-    /// declares a result, a shape the type checker reports as a type mismatch and
+    /// How the function being compiled hands back its result. Read by the
+    /// `return` lowering, which stores through the result pointer for the two
+    /// pointer classes, and which refuses a unit expression in a function that
+    /// returns a value — a shape the type checker reports as a type mismatch and
     /// which would otherwise emit `return` on an empty stack. Reset per function.
-    current_fn_returns_value: bool,
+    current_result: ResultClass,
     /// The `(slot, declared type)` of each parameter written `_: T` in the
     /// function being compiled, in declaration order.
     ///
@@ -1017,7 +1043,6 @@ impl Compiler {
             functions: Vec::new(),
             exports: Vec::new(),
             export_signatures: Vec::new(),
-            undescribed_exports: Vec::new(),
             bodies: Vec::new(),
             func_names: Vec::new(),
             local_names: Vec::new(),
@@ -1030,6 +1055,7 @@ impl Compiler {
             has_memory: false,
             func_array_returns: FxHashMap::default(),
             func_struct_returns: FxHashMap::default(),
+            func_wide_returns: FxHashSet::default(),
             current_fn_key: None,
             current_spec: None,
             current_module_path: Vec::new(),
@@ -1063,7 +1089,7 @@ impl Compiler {
             static_data: Vec::new(),
             region_emit: RegionEmit::new(0, EmitFeatures::default()),
             poisoned: None,
-            current_fn_returns_value: false,
+            current_result: ResultClass::None,
             unnamed_params: Vec::new(),
         }
     }
@@ -1262,10 +1288,7 @@ impl Compiler {
     /// [`Self::export_signature`] declines fail-closed when a parameter or
     /// return has no source-type description, and every export is registered by
     /// the same code that records the descriptor, so the two counts agree for
-    /// every input the compiler accepts today — counting, beside the entries,
-    /// the exports [`Self::undescribed_exports`] records, whose signature holds
-    /// a 128-bit integer — in a parameter or in the return type — that the
-    /// descriptor has no type for. They are nevertheless produced by
+    /// every input the compiler accepts today. They are nevertheless produced by
     /// two walks over two different representations — the descriptor over
     /// [`TypeInfoKind`], the value types over [`TypeNode`] — whose acceptance
     /// sets nothing but this check ties together. A nominal form taught to one
@@ -1275,7 +1298,7 @@ impl Compiler {
     /// build. Trip here instead, where the divergence is.
     pub(crate) fn export_signatures(&self) -> Vec<ExportSignature> {
         debug_assert_eq!(
-            self.export_signatures.len() + self.undescribed_exports.len(),
+            self.export_signatures.len(),
             self.exports
                 .iter()
                 .filter(|(_, kind, _)| matches!(kind, ExportKind::Func))
@@ -1285,13 +1308,6 @@ impl Compiler {
              disagree about which types an export may carry"
         );
         self.export_signatures.clone()
-    }
-
-    /// The exported functions [`Self::export_signatures`] has no entry for, each
-    /// with the part of its signature holding the 128-bit integer that is why.
-    /// Read out at the same point.
-    pub(crate) fn undescribed_exports(&self) -> Vec<UndescribedExport> {
-        self.undescribed_exports.clone()
     }
 
     /// The arithmetic mode this module's unannotated operators are compiled at.
@@ -1541,13 +1557,14 @@ impl Compiler {
         self.func_name_to_idx.keys().cloned().collect()
     }
 
-    /// Registers sret metadata for a function that returns a compound type (array or struct).
+    /// Registers the result-pointer metadata of a function whose result travels
+    /// through a hidden leading pointer parameter.
     ///
     /// If the return type is an array, inserts into `func_array_returns`.
     /// If the return type is a custom (struct), computes the field layout and inserts
-    /// into `func_struct_returns`. A 128-bit integer return is refused, and every
-    /// other return type does nothing.
-    fn register_sret_if_compound(
+    /// into `func_struct_returns`. A 128-bit integer return joins
+    /// `func_wide_returns`, and every other return type does nothing.
+    fn register_pointer_return(
         &mut self,
         key: FnKey,
         return_ty_id: TypeId,
@@ -1605,20 +1622,50 @@ impl Compiler {
                 }
             }
             // A 128-bit result is two words and WebAssembly 1.0 returns at
-            // most one value, so it needs a hidden result pointer of its own,
-            // which does not exist yet. Refused here, at registration, so no
-            // body is compiled against a callee nothing can return from.
-            TypeInfoKind::Number(number @ (NumberType::I128 | NumberType::U128)) => {
-                cov_mark::hit!(wasm_codegen_wide_result_rejected);
-                return Err(CodegenError::WideIntegerNotLowered {
-                    ty: number.as_str(),
-                    site: WideIntegerSite::Result,
-                    location: arena[return_ty_id].location,
-                });
+            // most one value, so the callee stores both through a hidden
+            // result pointer, in the parameter slot a compound result uses.
+            TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => {
+                self.func_wide_returns.insert(key);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// How the function registered as `key`, declaring the return type
+    /// `returns`, hands back its result.
+    ///
+    /// The two pointer classes are read from the registration its callers read
+    /// too, so a callee and its callers cannot disagree about whether a hidden
+    /// pointer comes first; every other result is the declared type's own
+    /// value list.
+    fn result_class(
+        &self,
+        key: &FnKey,
+        returns: Option<TypeId>,
+        arena: &AstArena,
+        ctx: &TypedContext,
+        module_path: &[String],
+    ) -> Result<ResultClass, CodegenError> {
+        if self.func_array_returns.contains_key(key) || self.func_struct_returns.contains_key(key) {
+            return Ok(ResultClass::CompoundSret);
+        }
+        if self.func_wide_returns.contains(key) {
+            return Ok(ResultClass::WideSret);
+        }
+        let Some(ty_id) = returns else {
+            return Ok(ResultClass::None);
+        };
+        let class = match Self::wasm_values_from_type_id(arena, ty_id, ctx, module_path)? {
+            WasmValues::Empty => ResultClass::None,
+            WasmValues::One(val_type) => ResultClass::One(val_type),
+            WasmValues::Wide => unreachable!(
+                "`{key}` returns a 128-bit integer but was not registered as returning one \
+                 through a result pointer; registration and body compilation key the function \
+                 differently"
+            ),
+        };
+        Ok(class)
     }
 
     /// Registers a function import for every `external fn` reachable from the
@@ -1775,7 +1822,7 @@ impl Compiler {
     /// `visited` holds the structs already entered, by their defining file and
     /// name, so a layout cycle the type checker let through ends the walk
     /// instead of recursing forever.
-    pub(crate) fn wide_integer_held_by(
+    fn wide_integer_held_by(
         kind: &TypeInfoKind,
         ctx: &TypedContext,
         module_path: &[String],
@@ -1870,7 +1917,7 @@ impl Compiler {
             if let Def::Function { returns, .. } = &arena[entry.def_id].kind
                 && let Some(return_ty_id) = returns
             {
-                self.register_sret_if_compound(
+                self.register_pointer_return(
                     key,
                     *return_ty_id,
                     arena,
@@ -1914,7 +1961,7 @@ impl Compiler {
             if let Def::Function { returns, .. } = &arena[entry.def_id].kind
                 && let Some(return_ty_id) = returns
             {
-                self.register_sret_if_compound(
+                self.register_pointer_return(
                     key,
                     *return_ty_id,
                     arena,
@@ -1932,7 +1979,8 @@ impl Compiler {
     /// 1. Computes a mangled name `"{struct_name}.{method_name}"` for each method
     /// 2. Inserts the mangled name into `func_name_to_idx` with the next available index
     /// 3. Records the `(struct_name, method_name) -> mangled_name` mapping
-    /// 4. Detects sret return types and populates `func_array_returns`/`func_struct_returns`
+    /// 4. Detects result-pointer return types and populates `func_array_returns`,
+    ///    `func_struct_returns` and `func_wide_returns`
     ///
     /// Must be called after `build_func_name_to_idx` so that method indices follow
     /// top-level function indices. Must be called before any body compilation so that
@@ -1964,7 +2012,7 @@ impl Compiler {
             if let Def::Function { returns, .. } = &arena[entry.def_id].kind
                 && let Some(return_ty_id) = returns
             {
-                self.register_sret_if_compound(
+                self.register_pointer_return(
                     key,
                     *return_ty_id,
                     arena,
@@ -2012,7 +2060,7 @@ impl Compiler {
             if let Def::Function { returns, .. } = &arena[entry.def_id].kind
                 && let Some(return_ty_id) = returns
             {
-                self.register_sret_if_compound(
+                self.register_pointer_return(
                     key,
                     *return_ty_id,
                     arena,
@@ -2056,8 +2104,8 @@ impl Compiler {
     ///
     /// A 128-bit integer is [`WasmValues::Wide`]: two `i64` parameters, low word
     /// first, so a parameter after one sits two Wasm parameters further on. As
-    /// a result it has no lowering yet, and a function declaring one is refused
-    /// when it is registered.
+    /// a result it is not a result list at all: the function takes a hidden
+    /// result pointer instead, which [`Self::result_class`] decides.
     ///
     /// Struct and enum types are named the same two ways — by `TypeNode::Custom`
     /// or by a `::`-qualified path, each resolved against `TypedContext` — and
@@ -2203,9 +2251,9 @@ impl Compiler {
     /// The source-level signature of an exported function, or `None` when one of
     /// its parameters or its return type has no source-type description.
     ///
-    /// The `sret` pointer of a compound return is deliberately not a parameter
-    /// here: it is a lowering artifact, and the caller of an exported function
-    /// asks what the source declared. It is the return that records the
+    /// The `sret` pointer of a compound or 128-bit return is deliberately not a
+    /// parameter here: it is a lowering artifact, and the caller of an exported
+    /// function asks what the source declared. It is the return that records the
     /// convention, as [`AbiReturn::Sret`].
     ///
     /// Declining is the fail-closed answer. Every type that reaches this point
@@ -2214,11 +2262,6 @@ impl Compiler {
     /// consumer that finds no entry for an export has to treat that export as
     /// one it does not understand, which is the safe reading, rather than
     /// receive a signature that describes it wrongly.
-    ///
-    /// One shape declines on purpose: a parameter or a return holding a 128-bit
-    /// integer, which lowers but has no [`AbiType`] yet. The caller records such an
-    /// export as an [`UndescribedExport`] instead (see
-    /// [`Self::undescribed_export`]).
     fn export_signature(
         arena: &AstArena,
         ctx: &TypedContext,
@@ -2332,11 +2375,8 @@ impl Compiler {
                 NumberType::U32 => AbiType::U32,
                 NumberType::I64 => AbiType::I64,
                 NumberType::U64 => AbiType::U64,
-                // A 128-bit integer lowers to two `i64` words, and no
-                // descriptor type says so yet: declining keeps the export out
-                // of the descriptor, and the export is recorded as an
-                // `UndescribedExport` instead.
-                NumberType::I128 | NumberType::U128 => return None,
+                NumberType::I128 => AbiType::I128,
+                NumberType::U128 => AbiType::U128,
             }),
             TypeInfoKind::Array(element, len) => Some(AbiType::Array {
                 elem: Box::new(Self::abi_type_from_kind(&element.kind, ctx, module_path)?),
@@ -2378,51 +2418,6 @@ impl Compiler {
             | TypeInfoKind::Function(_)
             | TypeInfoKind::Spec(_) => None,
         }
-    }
-
-    /// The record of an export [`Self::export_signature`] declined because its
-    /// signature holds a 128-bit integer — in the first parameter that does,
-    /// or else in its return type — or `None` when nothing in it does, which
-    /// leaves the decline unexplained.
-    ///
-    /// A holder is one the descriptor itself declined: a struct is described
-    /// by its name alone, so one with a 128-bit field is described, and the
-    /// export is not blamed on it when another type is what the descriptor
-    /// could not say.
-    fn undescribed_export(
-        arena: &AstArena,
-        ctx: &TypedContext,
-        module_path: &[String],
-        function: &str,
-        args: &[ArgData],
-        returns: Option<TypeId>,
-    ) -> Option<UndescribedExport> {
-        let holds_wide = |ty: TypeId| {
-            if Self::abi_type_from_type_id(arena, ty, ctx, module_path).is_some() {
-                return None;
-            }
-            let declared = TypeInfo::from_type_id(arena, ty);
-            Self::wide_integer_held_by(&declared.kind, ctx, module_path, &mut FxHashSet::default())
-                .map(|_| declared.to_string())
-        };
-        let parameter = args.iter().enumerate().find_map(|(position, arg)| {
-            let (name, ty) = match &arg.kind {
-                ArgKind::Named { name, ty, .. } => (Some(arena[*name].name.clone()), *ty),
-                ArgKind::Ignored { ty } | ArgKind::TypeOnly(ty) => (None, *ty),
-                ArgKind::SelfRef { .. } => return None,
-            };
-            let declared = holds_wide(ty)?;
-            Some((WideHolder::Parameter { position, name }, declared))
-        });
-        let (holder, declared) = parameter.or_else(|| {
-            let declared = holds_wide(returns?)?;
-            Some((WideHolder::Return, declared))
-        })?;
-        Some(UndescribedExport {
-            function: function.to_string(),
-            holder,
-            declared,
-        })
     }
 
     /// The definitions the scope `site` contains: a named `spec` block's own when
@@ -2560,7 +2555,7 @@ impl Compiler {
         self.nondet_block_opcodes = 0;
         self.uzumaki_draw_opcodes = 0;
         self.poisoned = None;
-        self.current_fn_returns_value = false;
+        self.current_result = ResultClass::None;
         self.unnamed_params.clear();
 
         // A function declared with type parameters has no code generation:
@@ -2624,34 +2619,9 @@ impl Compiler {
         let name_section_symbol = current_fn_key.name_section_symbol();
         self.current_fn_key = Some(current_fn_key.clone());
 
-        let is_array_return = self.func_array_returns.contains_key(&current_fn_key);
-        let is_struct_return = self.func_struct_returns.contains_key(&current_fn_key);
-        let is_sret = is_array_return || is_struct_return;
-
-        let results: Vec<ValType> = match returns {
-            Some(ty_id) if !is_sret => {
-                match Self::wasm_values_from_type_id(arena, ty_id, ctx, module_path)? {
-                    WasmValues::Empty => vec![],
-                    WasmValues::One(val_type) => vec![val_type],
-                    // Registration refuses a 128-bit result before any body is
-                    // compiled; refusing again keeps the two-value result list
-                    // WebAssembly 1.0 cannot declare out of reach regardless.
-                    WasmValues::Wide => {
-                        let TypeInfoKind::Number(number) =
-                            TypeInfo::from_type_id(arena, ty_id).kind
-                        else {
-                            unreachable!("only a 128-bit integer type lowers to two words")
-                        };
-                        return Err(CodegenError::WideIntegerNotLowered {
-                            ty: number.as_str(),
-                            site: WideIntegerSite::Result,
-                            location: arena[ty_id].location,
-                        });
-                    }
-                }
-            }
-            Some(_) | None => vec![],
-        };
+        let result = self.result_class(&current_fn_key, returns, arena, ctx, module_path)?;
+        let is_sret = result.has_result_pointer();
+        let results = result.wasm_results();
 
         let mut params: Vec<ValType> = vec![];
         self.locals_map.clear();
@@ -2847,8 +2817,8 @@ impl Compiler {
         }
 
         let param_count = local_idx;
-        let has_return_value = is_sret || !results.is_empty();
-        self.current_fn_returns_value = has_return_value;
+        let has_return_value = result.returns_value();
+        self.current_result = result;
 
         #[allow(clippy::cast_possible_truncation)]
         let type_idx = self.types.len() as u32;
@@ -2881,19 +2851,11 @@ impl Compiler {
             self.exports
                 .push((fn_name.clone(), ExportKind::Func, self.func_idx));
         }
-        if is_exportable_position {
-            match Self::export_signature(arena, ctx, module_path, &fn_name, &args, returns, is_sret)
-            {
-                Some(signature) => self.export_signatures.push(signature),
-                None => self.undescribed_exports.extend(Self::undescribed_export(
-                    arena,
-                    ctx,
-                    module_path,
-                    &fn_name,
-                    &args,
-                    returns,
-                )),
-            }
+        if is_exportable_position
+            && let Some(signature) =
+                Self::export_signature(arena, ctx, module_path, &fn_name, &args, returns, is_sret)
+        {
+            self.export_signatures.push(signature);
         }
 
         let choice_suffix_base = self.choice_suffix_base;
@@ -3743,6 +3705,24 @@ impl Compiler {
         })
     }
 
+    /// Whether the body calls a function returning a 128-bit integer — the
+    /// condition for the frame's result staging region,
+    /// [`FrameLayout::wide_ret_offset`].
+    ///
+    /// A call has its callee's return type, so a call typed as a 128-bit
+    /// integer is exactly a call to such a function, whichever of the four
+    /// call shapes names it. Analysis rule A036 charges the region by the same
+    /// question, and its frame estimate stays an upper bound of this frame only
+    /// while the two agree.
+    fn body_calls_wide_returning(arena: &AstArena, block_id: BlockId, ctx: &TypedContext) -> bool {
+        Self::body_has_expr(arena, block_id, &mut |arena, expr_id| {
+            matches!(arena[expr_id].kind, Expr::FunctionCall { .. })
+                && ctx
+                    .get_node_typeinfo(NodeId::Expr(expr_id))
+                    .is_some_and(|info| ScalarRepr::of(&info.kind) == ScalarRepr::Wide)
+        })
+    }
+
     /// The overflow-guard scratch this body needs.
     ///
     /// The scan carries the arithmetic mode down the expression tree exactly as
@@ -4191,7 +4171,8 @@ impl Compiler {
     /// Computes the stack frame layout for a function.
     ///
     /// Parameter slots are laid out first, from offset 0, then the body's own
-    /// compound bindings, then the self-referential staging region. A compound
+    /// compound bindings, then the self-referential staging region, then the
+    /// staging region of a call to a 128-bit-returning function. A compound
     /// parameter earns a slot exactly when it is *not* by reference — see
     /// [`Self::compound_param_is_by_reference`], which is evaluated here and
     /// nowhere else. Slot presence is therefore the single source of truth for
@@ -4376,6 +4357,19 @@ impl Compiler {
             None
         };
 
+        // The result staging region of a call to a 128-bit-returning function,
+        // appended last for the same reason: a body that makes no such call
+        // keeps every offset and its total size.
+        let wide_ret_offset = if Self::body_calls_wide_returning(arena, block_id, ctx) {
+            let aligned = align_to(current_offset, wide::ALIGN);
+            current_offset = aligned.checked_add(wide::BYTES).expect(
+                "Frame offset overflow: 128-bit result staging exceeds u32::MAX",
+            );
+            Some(aligned)
+        } else {
+            None
+        };
+
         if current_offset == 0 {
             return Ok(None);
         }
@@ -4400,6 +4394,7 @@ impl Compiler {
             struct_offsets,
             frame_ptr_local: input.frame_ptr_local_idx,
             scratch_offset,
+            wide_ret_offset,
         }))
     }
 
@@ -4734,7 +4729,7 @@ impl Compiler {
             Stmt::Expr(expr_id) => {
                 // The type checker rejects standalone calls to compound-returning
                 // functions/methods, so these paths should be unreachable.
-                if let Expr::FunctionCall { function, .. } = &arena[expr_id].kind
+                if let Expr::FunctionCall { function, args, .. } = &arena[expr_id].kind
                     && let Some(resolved) = self.resolve_function_callee(arena, *function, ctx)
                 {
                     let name = resolved.display_name();
@@ -4743,6 +4738,14 @@ impl Compiler {
                         "standalone call to compound-returning function/method '{name}' \
                          should have been rejected by the type checker",
                     );
+                    // A discarded 128-bit result is left where the callee stored
+                    // it: there is nothing to load and then drop.
+                    if self.callee_returns_wide(&resolved, ctx) {
+                        cov_mark::hit!(wasm_codegen_discarded_wide_result_call);
+                        let args: Vec<_> = args.iter().map(|(l, e)| (*l, *e)).collect();
+                        self.lower_call(arena, expr_id, *function, &args, ctx, WideResult::Discard);
+                        return;
+                    }
                 }
                 self.lower_expression(arena, expr_id, ctx, None);
                 if let Some(ti) = ctx.get_node_typeinfo(NodeId::Expr(expr_id)) {
@@ -4758,7 +4761,7 @@ impl Compiler {
                 // operand stack — a malformed body rather than a diagnostic. The
                 // type checker reports the shape as a type mismatch; this is the
                 // defense for a caller that ignored it.
-                if self.current_fn_returns_value
+                if self.current_result.returns_value()
                     && matches!(
                         arena[arena.peel_transparent(expr)].kind,
                         Expr::UnitLiteral
@@ -4773,14 +4776,28 @@ impl Compiler {
                     });
                     return;
                 }
-                let sret_local = self.locals_map.get("sret").map(|slot| slot.single());
-                if let Some(sret_idx) = sret_local {
-                    if let Err(e) = self.lower_sret_return(arena, expr, sret_idx, ctx, fn_name) {
-                        self.poison(e);
-                        return;
+                match self.current_result {
+                    ResultClass::CompoundSret => {
+                        let sret_idx = self.result_pointer_local();
+                        if let Err(e) = self.lower_sret_return(arena, expr, sret_idx, ctx, fn_name)
+                        {
+                            self.poison(e);
+                            return;
+                        }
                     }
-                } else {
-                    self.lower_expression(arena, expr, ctx, None);
+                    // Any 128-bit expression is returned the same way: both
+                    // words go through the result pointer, low word first.
+                    ResultClass::WideSret => {
+                        cov_mark::hit!(wasm_codegen_emit_wide_result_return);
+                        let sret_idx = self.result_pointer_local();
+                        self.func().instruction(&Instruction::LocalGet(sret_idx));
+                        self.lower_expression(arena, expr, ctx, None);
+                        let scratch = self.wide_scratch();
+                        wide::emit_store(self.func(), scratch);
+                    }
+                    ResultClass::None | ResultClass::One(_) => {
+                        self.lower_expression(arena, expr, ctx, None);
+                    }
                 }
                 if let (Some(layout), Some(func)) = (&self.frame_layout, &mut self.func) {
                     emit_stack_epilogue(func, layout);
@@ -4842,6 +4859,15 @@ impl Compiler {
                 }
             }
         }
+    }
+
+    /// The local holding the hidden result pointer of the function being
+    /// compiled, which only a function of a pointer result class has.
+    fn result_pointer_local(&self) -> u32 {
+        self.locals_map
+            .get("sret")
+            .expect("a function returning through a result pointer binds it as `sret`")
+            .single()
     }
 
     /// Lowers the initializer of a `let`/`const` binding, dispatching among the
@@ -5347,57 +5373,7 @@ impl Compiler {
             }
             Expr::FunctionCall { function, args, .. } => {
                 let args: Vec<_> = args.iter().map(|(l, e)| (*l, *e)).collect();
-                match self.resolve_function_callee(arena, function, ctx) {
-                    Some(ResolvedCallee::InstanceMethod {
-                        receiver_expr_id,
-                        method_name_id,
-                        ..
-                    }) => {
-                        self.lower_instance_method_call(
-                            arena,
-                            receiver_expr_id,
-                            method_name_id,
-                            &args,
-                            ctx,
-                            None,
-                        );
-                    }
-                    Some(ResolvedCallee::AssociatedFunction { key, .. }) => {
-                        self.lower_associated_function_call(arena, &key, &args, ctx, None);
-                    }
-                    // Call lowering already reports its failures as typed errors,
-                    // each naming the type-checker guarantee it rests on, so the
-                    // error value itself is what gets recorded — folding them into
-                    // one message would lose the distinctions they draw.
-                    Some(ResolvedCallee::Function(ref name)) => {
-                        if let Err(e) = self.lower_function_call(arena, expr_id, name, &args, ctx) {
-                            self.poison(e);
-                        }
-                    }
-                    Some(ResolvedCallee::QualifiedFunction(ref key)) => {
-                        if let Err(e) = self.lower_qualified_function_call(arena, key, &args, ctx) {
-                            self.poison(e);
-                        }
-                    }
-                    None => {
-                        // The callee did not resolve to any known call form. The
-                        // only way to reach here is a call the type-checker should
-                        // have rejected — notably a qualified path to a proof-only
-                        // `spec`-inner function or `spec`-inner-struct associated
-                        // function, which has no executable index. Higher-order
-                        // calls are not a language feature, so this is never valid
-                        // input; refuse rather than emit a malformed module.
-                        cov_mark::hit!(wasm_codegen_unresolved_callee_rejected);
-                        self.poison(CodegenError::UnsupportedConstruct {
-                            construct: "a call whose callee resolves to no lowerable form (a \
-                                        qualified path to a proof-only specification function \
-                                        has no executable index)"
-                                .to_string(),
-                            rule: "the type checker",
-                            location: Some(arena[expr_id].location),
-                        });
-                    }
-                }
+                self.lower_call(arena, expr_id, function, &args, ctx, WideResult::Load);
             }
             Expr::StructLiteral { name: _, fields } => {
                 cov_mark::hit!(wasm_codegen_emit_struct_literal);
@@ -5678,6 +5654,112 @@ impl Compiler {
                 }
             }
         }
+    }
+
+    /// Lowers the call `call_expr_id`, whose callee expression is `function`.
+    ///
+    /// A callee returning a 128-bit integer takes the frame's staging region as
+    /// its hidden result pointer, pushed ahead of the receiver and the written
+    /// arguments, and the two words it stored there are loaded back onto the
+    /// operand stack straight after the call, unless `wide_result` discards
+    /// them. Loading at once is what lets one region serve every such call in
+    /// the body: no other call runs between the store and the load.
+    fn lower_call(
+        &mut self,
+        arena: &AstArena,
+        call_expr_id: ExprId,
+        function: ExprId,
+        args: &[(Option<IdentId>, ExprId)],
+        ctx: &TypedContext,
+        wide_result: WideResult,
+    ) {
+        let resolved = self.resolve_function_callee(arena, function, ctx);
+        let staging = resolved
+            .as_ref()
+            .is_some_and(|callee| self.callee_returns_wide(callee, ctx))
+            .then(|| self.wide_result_staging());
+        if let Some((frame_ptr_local, offset)) = staging {
+            cov_mark::hit!(wasm_codegen_emit_wide_result_call);
+            self.func().instruction(&Instruction::LocalGet(frame_ptr_local));
+            if offset > 0 {
+                #[allow(clippy::cast_possible_wrap)]
+                self.func().instruction(&Instruction::I32Const(offset as i32));
+                self.func().instruction(&Instruction::I32Add);
+            }
+        }
+        match resolved {
+            Some(ResolvedCallee::InstanceMethod {
+                receiver_expr_id,
+                method_name_id,
+                ..
+            }) => {
+                self.lower_instance_method_call(
+                    arena,
+                    receiver_expr_id,
+                    method_name_id,
+                    args,
+                    ctx,
+                    None,
+                );
+            }
+            Some(ResolvedCallee::AssociatedFunction { key, .. }) => {
+                self.lower_associated_function_call(arena, &key, args, ctx, None);
+            }
+            // Call lowering already reports its failures as typed errors,
+            // each naming the type-checker guarantee it rests on, so the
+            // error value itself is what gets recorded — folding them into
+            // one message would lose the distinctions they draw.
+            Some(ResolvedCallee::Function(ref name)) => {
+                if let Err(e) = self.lower_function_call(arena, call_expr_id, name, args, ctx) {
+                    self.poison(e);
+                }
+            }
+            Some(ResolvedCallee::QualifiedFunction(ref key)) => {
+                if let Err(e) = self.lower_qualified_function_call(arena, key, args, ctx) {
+                    self.poison(e);
+                }
+            }
+            None => {
+                // The callee did not resolve to any known call form. The
+                // only way to reach here is a call the type-checker should
+                // have rejected — notably a qualified path to a proof-only
+                // `spec`-inner function or `spec`-inner-struct associated
+                // function, which has no executable index. Higher-order
+                // calls are not a language feature, so this is never valid
+                // input; refuse rather than emit a malformed module.
+                cov_mark::hit!(wasm_codegen_unresolved_callee_rejected);
+                self.poison(CodegenError::UnsupportedConstruct {
+                    construct: "a call whose callee resolves to no lowerable form (a \
+                                qualified path to a proof-only specification function \
+                                has no executable index)"
+                        .to_string(),
+                    rule: "the type checker",
+                    location: Some(arena[call_expr_id].location),
+                });
+            }
+        }
+
+        if let (Some((frame_ptr_local, offset)), WideResult::Load) = (staging, wide_result) {
+            wide::emit_load_at(self.func(), frame_ptr_local, u64::from(offset));
+        }
+    }
+
+    /// The frame-pointer local and the frame offset of the staging region a
+    /// call to a 128-bit-returning function passes as its result pointer.
+    ///
+    /// # Panics
+    ///
+    /// When the function has no such region, which means the frame scan and
+    /// call lowering disagree about whether the body calls such a function.
+    fn wide_result_staging(&self) -> (u32, u32) {
+        let layout = self.frame_layout.as_ref().expect(
+            "a body calling a 128-bit-returning function has a frame for its result staging",
+        );
+        let offset = layout.wide_ret_offset.expect(
+            "the frame scan reserves result staging in every body calling a 128-bit-returning \
+             function",
+        );
+        (layout.frame_ptr_local, offset)
     }
 
     /// Resolves the callee of a `FunctionCall` expression into a [`ResolvedCallee`].
@@ -6017,13 +6099,37 @@ impl Compiler {
         }
     }
 
-    /// Returns `true` if a [`ResolvedCallee`] resolves to an sret function.
+    /// Returns `true` if a [`ResolvedCallee`] resolves to a function with sret
+    /// (array or struct) return.
     fn callee_is_sret(&self, resolved: &ResolvedCallee) -> bool {
         match resolved {
             ResolvedCallee::Function(name) => self.is_sret_free(name),
             ResolvedCallee::QualifiedFunction(key)
             | ResolvedCallee::AssociatedFunction { key, .. }
             | ResolvedCallee::InstanceMethod { key, .. } => self.is_sret_by_key(key),
+        }
+    }
+
+    /// Whether a [`ResolvedCallee`] returns a 128-bit integer through a result
+    /// pointer.
+    ///
+    /// A bare name resolves the way [`Self::lower_function_call`] resolves it:
+    /// to the `external fn` it binds in this scope first — which never returns
+    /// one, since an `external fn` declaring a 128-bit result is refused at
+    /// registration — and to the free function otherwise.
+    fn callee_returns_wide(&self, resolved: &ResolvedCallee, ctx: &TypedContext) -> bool {
+        match resolved {
+            ResolvedCallee::Function(name) => {
+                self.extern_call_scope(ctx).import_target(name).is_none()
+                    && self.func_wide_returns.contains(&Self::free_callee_key_in(
+                        self.scope(),
+                        name,
+                        &|key| self.func_name_to_idx.contains_key(key),
+                    ))
+            }
+            ResolvedCallee::QualifiedFunction(key)
+            | ResolvedCallee::AssociatedFunction { key, .. }
+            | ResolvedCallee::InstanceMethod { key, .. } => self.func_wide_returns.contains(key),
         }
     }
 
@@ -11230,6 +11336,7 @@ fn subject(mut g: Holder, mut arr: [i32; 4], mut n: i32) -> i32 {{
                 struct_offsets,
                 frame_ptr_local: 0,
                 scratch_offset: None,
+                wide_ret_offset: None,
             };
             staged_with_layout(Some(layout)).assert_assign_target_has_slot(&arena, left);
         }
@@ -12564,11 +12671,11 @@ fn f(p: S, q: S) -> i32 {{
         drop(compiler.export_signatures());
     }
 
-    /// The export description declines a 128-bit integer, alone or as an array
-    /// element, and describes every narrower one: the descriptor has no type
-    /// for the two `i64` words one lowers to yet (#559).
+    /// The export description describes every integer, alone and as an array
+    /// element, by its own width and signedness — a 128-bit one included, as
+    /// the type the two `i64` words it lowers to stand for (#559).
     #[test]
-    fn abi_type_from_kind_declines_only_the_wide_integers() {
+    fn abi_type_from_kind_describes_every_integer() {
         let (ctx, _) = typed_body_of_f("fn f() {}");
         for &number in NumberType::ALL {
             let kind = TypeInfoKind::Number(number);
@@ -12577,15 +12684,31 @@ fn f(p: S, q: S) -> i32 {{
                 type_params: vec![],
             };
             let array = TypeInfoKind::Array(Box::new(element), 2);
-            let described = Compiler::abi_type_from_kind(&kind, &ctx, &[]);
-            let array_described = Compiler::abi_type_from_kind(&array, &ctx, &[]);
-            if number.bits() == 128 {
-                assert_eq!(described, None, "{number:?}");
-                assert_eq!(array_described, None, "[{number:?}; 2]");
-            } else {
-                assert!(described.is_some(), "{number:?}");
-                assert!(array_described.is_some(), "[{number:?}; 2]");
-            }
+            let want = match number {
+                NumberType::I8 => AbiType::I8,
+                NumberType::U8 => AbiType::U8,
+                NumberType::I16 => AbiType::I16,
+                NumberType::U16 => AbiType::U16,
+                NumberType::I32 => AbiType::I32,
+                NumberType::U32 => AbiType::U32,
+                NumberType::I64 => AbiType::I64,
+                NumberType::U64 => AbiType::U64,
+                NumberType::I128 => AbiType::I128,
+                NumberType::U128 => AbiType::U128,
+            };
+            assert_eq!(
+                Compiler::abi_type_from_kind(&kind, &ctx, &[]),
+                Some(want.clone()),
+                "{number:?}"
+            );
+            assert_eq!(
+                Compiler::abi_type_from_kind(&array, &ctx, &[]),
+                Some(AbiType::Array {
+                    elem: Box::new(want),
+                    len: 2
+                }),
+                "[{number:?}; 2]"
+            );
         }
     }
 

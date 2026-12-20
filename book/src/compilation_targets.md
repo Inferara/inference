@@ -717,8 +717,8 @@ property of a declaration: a function's parameter words follow from its
 signature. Analysis rule A055 asks it of every function the program defines,
 before code generation runs, and refuses one over 255 on its parameter list,
 saying where the words went — so many for each parameter type, one for a
-`self` receiver, one for the hidden pointer a struct or array result is
-written through. For a `wide.inf` declaring
+`self` receiver, one for the hidden pointer a struct, array or 128-bit
+integer result is written through. For a `wide.inf` declaring
 `fn wide(p0: u32, p1: u32, …, p255: u32) -> u32` on its first line:
 
 ```text

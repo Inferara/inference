@@ -350,9 +350,9 @@ mod cast_lattice {
     }
 
     /// The module for one pair: a checked conversion `c` and, when the pair
-    /// can lose a value, a wrapping one `w`. A 128-bit result cannot be
-    /// returned, so a 128-bit target is observed by comparing it with an
-    /// expected value passed as a second argument.
+    /// can lose a value, a wrapping one `w`. A 128-bit target is observed by
+    /// comparing it with an expected value passed as a second argument, which
+    /// checks both words through the comparison.
     fn source(from: Int, to: Int, lossy: bool) -> String {
         let (f, t) = (from.name, to.name);
         let mut text = String::new();
@@ -574,6 +574,12 @@ fn position_of(source: &str, needle: &str) -> String {
 /// | array parameter copy with wide elements | `an_array_of_them_is_copied_on_entry_as_a_region` |
 /// | scalar module constant | `a_module_constant_is_two_immediates_low_first` |
 /// | choice entry arity | `wide_refusals::a_reachability_function_with_a_wide_parameter_is_p004` |
+/// | call to a function returning one: staging address, reload | `wide_results::shapes::a_call_passes_its_staging_address_and_reloads_both_words` |
+/// | result staging region after other frame slots | `wide_results::shapes::a_staging_region_after_other_slots_is_addressed_by_its_offset` |
+/// | `return` through the result pointer | `wide_results::shapes::the_callee_stores_both_words_through_its_leading_pointer`, `wide_results::results` |
+/// | discarded call to a function returning one | `wide_results::shapes::a_discarded_call_loads_and_drops_nothing` |
+/// | export prologue behind a result pointer | `wide_results::host_sret::narrow_parameters_after_the_pointer_are_normalized_in_place` |
+/// | `self` receiver behind a result pointer | `wide_results::results::calls_in_every_position_return_both_words` (`method`) |
 #[cfg(test)]
 mod value_arity_sites {
     use crate::codegen::wasm::wide_harness::wide_harness_support::{
@@ -1176,6 +1182,7 @@ pub fn f() { forall { let s: S = S { t: 1, w: @ }; let a: [i128; 2] = [@, 5]; } 
 #[cfg(test)]
 mod wide_refusals {
     use super::position_of;
+    use crate::codegen::wasm::wide_harness::wide_harness_support::{Arg, Runner};
     use crate::utils::{AnalysisMode, CodegenAttempt, codegen_attempt, codegen_attempt_with_mode};
     use inference_wasm_codegen::CompilationMode;
 
@@ -1188,41 +1195,42 @@ mod wide_refusals {
         }
     }
 
+    /// Every function shape that declares a 128-bit result compiles through
+    /// the full pipeline, and a call to one returns the value its callee
+    /// computed.
     #[test]
-    fn a_function_returning_a_wide_integer_is_refused_at_its_return_type() {
+    fn a_function_returning_a_wide_integer_compiles_and_returns_its_value() {
         for ty in ["u128", "i128"] {
-            for (source, returned) in [
-                (format!("pub fn f() -> {ty} {{ return 1; }}"), format!("{ty} {{")),
-                (
-                    format!(
-                        "struct S {{ a: i32;\n    fn m(self) -> {ty} {{ return 1; }}\n}}\npub fn f() -> i32 {{ return 0; }}"
-                    ),
-                    format!("{ty} {{ return 1"),
+            for source in [
+                format!("pub fn f() -> {ty} {{ return 1; }}"),
+                format!(
+                    "struct S {{ a: i32;\n    fn m(self) -> {ty} {{ return 1; }}\n}}\npub fn f() -> i32 {{ return 0; }}"
                 ),
-                (
-                    format!(
-                        "struct S {{ a: i32;\n    fn n(a: i32) -> {ty} {{ return 1; }}\n}}\npub fn f() -> i32 {{ return 0; }}"
-                    ),
-                    format!("{ty} {{ return 1"),
+                format!(
+                    "struct S {{ a: i32;\n    fn n(a: i32) -> {ty} {{ return 1; }}\n}}\npub fn f() -> i32 {{ return 0; }}"
                 ),
-                (
-                    format!("fn g(x: {ty}) -> {ty} {{ return x; }}\npub fn f(x: {ty}) -> bool {{ return g(x) == x; }}"),
-                    format!("{ty} {{ return x"),
-                ),
+                format!("fn g(x: {ty}) -> {ty} {{ return x; }}\npub fn f(x: {ty}) -> bool {{ return g(x) == x; }}"),
             ] {
-                let message = {
-                    cov_mark::check!(wasm_codegen_wide_result_rejected);
-                    refusal(&source, CompilationMode::Compile)
-                };
-                let at = position_of(&source, &returned);
-                assert!(
-                    message.contains(&format!(
-                        "{at}: a function returning `{ty}` cannot be lowered to WebAssembly yet"
-                    )),
-                    "{source}: {message}"
-                );
-                assert!(message.contains("#559"), "{source}: {message}");
+                let attempt =
+                    codegen_attempt_with_mode(&source, AnalysisMode::Run, CompilationMode::Compile);
+                match attempt {
+                    CodegenAttempt::Ok(_) => {}
+                    CodegenAttempt::Rejected(message) => {
+                        panic!("`{source}` was refused: {message}")
+                    }
+                    CodegenAttempt::Panicked(payload) => panic!("`{source}` panicked: {payload}"),
+                }
             }
+        }
+        let source = "fn g(x: u128) -> u128 { return x; }\npub fn f(x: u128) -> bool { return g(x) == x; }";
+        let CodegenAttempt::Ok(output) =
+            codegen_attempt_with_mode(source, AnalysisMode::Run, CompilationMode::Compile)
+        else {
+            panic!("`{source}` must compile");
+        };
+        let mut runner = Runner::new(output.wasm());
+        for value in [0, 1, u128::from(u64::MAX), u128::MAX, 1 << 64 | 7] {
+            assert!(runner.truth("f", &[Arg::W(value)]), "g({value}) == {value}");
         }
     }
 
