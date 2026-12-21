@@ -1,0 +1,6 @@
+// A 128-bit shift in a `forall` body. A compile build strips the
+// specification, so it runs to a module; a proof build refuses the shift with
+// P002, since the obligation vocabulary states no 128-bit shift, and the sweep
+// runs both.
+spec S { fn f(x: u128, k: u128) forall { assert((x << k) >= 0); } }
+pub fn g() -> i32 { return 0; }

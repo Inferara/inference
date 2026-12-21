@@ -41,7 +41,7 @@ Two logical namespaces, mapped by `_CoqProject`:
 | Directory | Namespace | Mirrors |
 | --- | --- | --- |
 | `wasm/` | `Wasm.*` | Vanilla **WasmCert-Coq v2.2.0** — the WASM datatypes, no fork extensions |
-| `wasm_verifier/` | `WasmVerifier.*` | wasm-verifier (a private Inferara repository; this stub declares, in-repo, the subset of its interface the emitter can print) — the `hassert` assertion language and the proof-obligation predicates (`ValidModule`/`ValidSpec`, plus the `ValidExistsSpec`/`ValidUniqueSpec` reachability pair) |
+| `wasm_verifier/` | `WasmVerifier.*` | wasm-verifier (a private Inferara repository; this stub declares, in-repo, the subset of its interface the emitter can print) — the `hassert` assertion language and the proof-obligation predicates (`ValidModule`/`ValidSpec`, plus the `ValidExistsSpec`/`ValidUniqueSpec` reachability pair, and the 128-bit vocabulary) |
 
 | File | Provides | Mirrors |
 | --- | --- | --- |
@@ -52,6 +52,7 @@ Two logical namespaces, mapped by `_CoqProject`:
 | `wasm_verifier/Assertions.v` | The `term`/`hassert` inductives and the `term_eq`/`Himpl`/`Hor`/`Hall` sugar — the emittable subset of wasm-verifier's `Assertions.v`, see [Narrowed to what the emitter can print](#narrowed-to-what-the-emitter-can-print) | wasm-verifier, `Assertions.v` |
 | `wasm_verifier/Verifier.v` | `Parameter ValidModule : module -> Prop` and `Parameter ValidSpec : forall `{ho:host}, module -> list hassert -> Prop`, the two predicates every emitted module's theorems reference (the reachability pair lives in `Exists.v`) | wasm-verifier, `Verifier.v` |
 | `wasm_verifier/Exists.v` | The concrete `Record reachability_spec` (a `Parameter` type has no fields to elaborate the emitted `{| … |}` literals against) and the `ValidExistsSpec`/`ValidUniqueSpec` predicates the kind-selected theorems for `exists`/`unique`-bodied spec functions reference | wasm-verifier, `theories/Exists.v` |
+| `wasm_verifier/Wide.v` | The 128-bit vocabulary an obligation over a `u128` or `i128` value is printed in: the transparent `wterm` pair type, the `wbinop`/`wrelop` inductives, the `W_const`/`W_ext`/`W_ext32` operands, `W_rel`, the `W_true`/`W_false` atoms, `W_def`, and the four division forms. Narrowed like `Assertions.v`, see [The 128-bit vocabulary, narrowed](#the-128-bit-vocabulary-narrowed) | wasm-verifier, `theories/Wide.v` and the three files it re-exports: `WideDivision.v`, `WideTerms.v`, `WideWords.v` |
 | `_CoqProject` | Maps both physical directories to their logical library names | — |
 
 Compile manually from this directory, `Wasm` first (`WasmVerifier` imports
@@ -68,6 +69,7 @@ coqc -Q wasm Wasm wasm/host.v
 coqc -Q wasm Wasm -Q wasm_verifier WasmVerifier wasm_verifier/Assertions.v
 coqc -Q wasm Wasm -Q wasm_verifier WasmVerifier wasm_verifier/Verifier.v
 coqc -Q wasm Wasm -Q wasm_verifier WasmVerifier wasm_verifier/Exists.v
+coqc -Q wasm Wasm -Q wasm_verifier WasmVerifier wasm_verifier/Wide.v
 ```
 
 This writes a `.vo`, a `.glob` and a `.<module>.aux` beside each source, in
@@ -274,7 +276,7 @@ longer keeps any name off this stub.
 "Cannot produce" is three mechanical facts per row, not a judgement
 call. `core/hassert/src/ir.rs` has no `HTerm`/`HAssert` variant for any
 of the six. `core/hassert/src/codec.rs` decodes a **closed** tag table
-— assertions `0x00`–`0x0B`, terms `0x00`–`0x06`, anything else is a
+— assertions `0x00`–`0x0D`, terms `0x00`–`0x07`, anything else is a
 `DecodeError::UnknownHassertTag`/`UnknownTermTag` — and no tag in it
 yields one. `core/wasm-to-v/src/hassert_print.rs` matches both IR enums
 exhaustively and has no arm that could write one of these names. The
@@ -291,6 +293,25 @@ either name. `term_eq`, which it writes constantly, is defined as
 this file itself from compiling. They are covered by the gate exactly
 like any other reachable name; they are simply reached through their
 sugar rather than by name.
+
+### The 128-bit vocabulary, narrowed
+
+`Wide.v` was narrowed when it was written rather than after: it declares
+the names an obligation over a 128-bit value can print, and nothing else
+from the four upstream files it mirrors.
+
+| Upstream declaration left out | Kind | Why the emitter cannot produce it |
+| --- | --- | --- |
+| `W_add`, `W_sub`, `W_mul`, `W_and`, `W_or`, `W_xor` : `wterm -> wterm -> wterm` | pair arithmetic | An operand in the IR is a pair, a constant or an extension (`HWideOperand`), never an operation: every 128-bit result is a fresh pair pinned by a `W_def` or a division form, which carry the operator as a `wbinop` constructor instead. |
+| `W_mul_ovf : wterm -> wterm -> term` | multiplication overflow test | No IR node and no printer arm; an overflow obligation over a 128-bit product is not part of the vocabulary the emitter prints. |
+| `w_unsigned`, `w_signed : valuation -> wterm -> option Z` | readings of a pair | Applied by a proof about an obligation, never inside one, and their `valuation` argument is a type this stub does not declare. |
+
+`wterm` is the one name in the file no emitted module spells: every
+pair is written with the `( , )` notation and every operand position
+is typed by a `Parameter` that names it, so it is elaborated with every
+128-bit obligation without being written. It is a transparent
+`Definition` for the same reason it exists at all — an opaque type would
+not accept a pair.
 
 ### How the narrowing is pinned
 
@@ -331,7 +352,7 @@ exists to prevent.
 ## What holds this mirror to its originals
 
 The authoritative targets are the real `WasmCert-Coq` (v2.2.0, commit
-`0fd83fa`) and `wasm-verifier` (commit `2b7d50d`) libraries, recorded in
+`0fd83fa`) and `wasm-verifier` (commit `0ff6fec`) libraries, recorded in
 `../wasm-verifier-pin.txt`. Two gates hold this stub to them, and both
 read the upstream sources at the pinned revisions rather than from
 whatever a checkout happens to have on disk.

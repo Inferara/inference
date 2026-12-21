@@ -12,6 +12,8 @@
 //! accepts the custom opcodes, so it structurally cannot observe stock
 //! validity, and `wasmparser` is the stock decoder that can.
 
+use std::fmt::Write as _;
+
 use inference_type_checker::TypeCheckerBuilder;
 use inference_type_checker::typed_context::TypedContext;
 
@@ -652,5 +654,82 @@ fn codegen_rejects_a_return_statement_in_a_unique_body() {
     assert!(
         msg.contains("contains a `return` statement") && msg.contains("'unique'-quantified"),
         "expected the return-statement clause of the no-return rule: {msg}"
+    );
+}
+
+// ----- 128-bit choices ----------------------------------------------------
+
+/// A 128-bit `@` in a universal body takes two `i64` choice parameters, low
+/// word first, in every position: a scalar `let` reads both into its pair of
+/// locals, an array or struct leaf stores both words at its offsets, and an
+/// anonymous call argument passes both — and no draw survives, so the module
+/// is stock WebAssembly.
+#[test]
+fn a_wide_choice_is_two_i64_parameters_in_every_position() {
+    for ty in ["u128", "i128"] {
+        let wasm = compile_spec_module(&format!(
+            "fn g(a: {ty}) -> i32 {{ return 1; }}
+            struct W {{ a: {ty}; b: i32; }}
+            spec S {{
+              fn f() forall {{
+                let n: {ty} = @;
+                let v: [{ty}; 2] = @;
+                let w: W = @;
+                assert(g(@) == 1 && n == v[1] && w.a == 0);
+              }}
+            }}"
+        ));
+        assert_vanilla(&wasm);
+        let wat = flat(&wat_of(&wasm));
+        let params: String = (0..11)
+            .map(|k| if k == 8 { "i32" } else { "i64" })
+            .enumerate()
+            .fold(String::new(), |mut params, (k, class)| {
+                let _ = write!(params, "(param $__choice{k} {class}) ");
+                params
+            });
+        assert!(wat.contains(params.trim_end()), "{ty}: eleven choices:\n{wat}");
+        for sequence in [
+            "local.get $__choice0 local.get $__choice1 local.set $n.hi local.set $n.lo",
+            "i32.const 0 i32.add local.get $__choice2 i64.store local.get $__frame_ptr i32.const 0 \
+             i32.add local.get $__choice3 i64.store offset=8",
+            "i32.const 16 i32.add local.get $__choice4 i64.store local.get $__frame_ptr \
+             i32.const 16 i32.add local.get $__choice5 i64.store offset=8",
+            "i32.const 32 i32.add local.get $__choice6 i64.store local.get $__frame_ptr \
+             i32.const 32 i32.add local.get $__choice7 i64.store offset=8",
+            "i32.const 48 i32.add local.get $__choice8 i32.store",
+            "local.get $__choice9 local.get $__choice10 call $g",
+        ] {
+            assert!(wat.contains(sequence), "{ty}: `{sequence}` missing:\n{wat}");
+        }
+    }
+}
+
+/// A 128-bit `@` inside a nested `exists` or `forall` block of a universal
+/// body is a choice run too: the module stays stock WebAssembly.
+#[test]
+fn a_wide_choice_in_a_nested_block_is_lowered() {
+    let wasm = compile_spec_module(
+        "spec S {
+          fn f(a: u64) forall {
+            exists {
+              let q: u128 = @;
+              assert(q == (a as u128) + 1);
+              forall {
+                let r: i128 = @;
+                assert(r - r == 0);
+              }
+            }
+          }
+        }",
+    );
+    assert_vanilla(&wasm);
+    let wat = flat(&wat_of(&wasm));
+    assert!(
+        wat.contains(
+            "(param $a i64) (param $__choice0 i64) (param $__choice1 i64) \
+             (param $__choice2 i64) (param $__choice3 i64)"
+        ),
+        "the declared parameter, then two runs of two:\n{wat}"
     );
 }

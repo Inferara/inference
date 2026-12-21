@@ -70,6 +70,396 @@ pub enum HCvt {
     ExtendU,
 }
 
+/// Binary operator of a [`HAssert::WideDef`], mirroring the verifier's
+/// `wbinop` (`WasmVerifier.Wide`). Arithmetic wraps modulo 2^128, as all
+/// arithmetic in an obligation does; there is no shift or rotate, which the
+/// vocabulary does not have.
+///
+/// **Declaration order is the wire format** and follows upstream's
+/// `WB_add | WB_sub | WB_mul | WB_and | WB_or | WB_xor`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HWideOp {
+    /// `WB_add`.
+    Add,
+    /// `WB_sub`.
+    Sub,
+    /// `WB_mul`.
+    Mul,
+    /// `WB_and`.
+    And,
+    /// `WB_or`.
+    Or,
+    /// `WB_xor`.
+    Xor,
+}
+
+/// Comparison of a [`HTerm::WideRel`], mirroring the verifier's `wrelop`.
+/// Ordered comparisons carry their signedness, as [`HRelop`]'s do.
+///
+/// **Declaration order is the wire format** and follows upstream's
+/// `WR_eq | WR_ne | WR_ltu | WR_leu | WR_gtu | WR_geu | WR_lts | WR_les |
+/// WR_gts | WR_ges` — the unsigned four, then the signed four — which is not
+/// [`HRelop`]'s interleaved order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HWideRel {
+    /// `WR_eq`.
+    Eq,
+    /// `WR_ne`.
+    Ne,
+    /// `WR_ltu`.
+    LtU,
+    /// `WR_leu`.
+    LeU,
+    /// `WR_gtu`.
+    GtU,
+    /// `WR_geu`.
+    GeU,
+    /// `WR_lts`.
+    LtS,
+    /// `WR_les`.
+    LeS,
+    /// `WR_gts`.
+    GtS,
+    /// `WR_ges`.
+    GeS,
+}
+
+/// The bits of a 128-bit constant, held as two 64-bit words.
+///
+/// Words rather than a `u128` because a `u128` is 16-byte aligned: as a field
+/// it would align [`HTerm`] to 16 bytes and grow it, and every assertion with
+/// it, by half — enough to overflow a 2 MiB thread stack while the codec
+/// recurses through a tree at [`crate::MAX_TREE_DEPTH`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HWideBits {
+    lo: u64,
+    hi: u64,
+}
+
+impl HWideBits {
+    #[must_use = "builds a constant"]
+    pub fn new(bits: u128) -> HWideBits {
+        #[allow(clippy::cast_possible_truncation)]
+        HWideBits {
+            lo: bits as u64,
+            hi: (bits >> 64) as u64,
+        }
+    }
+
+    /// The two's-complement bits.
+    #[must_use = "returns the bits"]
+    pub fn get(self) -> u128 {
+        (u128::from(self.hi) << 64) | u128::from(self.lo)
+    }
+
+    /// The low 64-bit word.
+    #[must_use = "returns the word"]
+    pub fn lo(self) -> u64 {
+        self.lo
+    }
+
+    /// The high 64-bit word.
+    #[must_use = "returns the word"]
+    pub fn hi(self) -> u64 {
+        self.hi
+    }
+
+    /// The constant with the given low and high words.
+    #[must_use = "builds a constant"]
+    pub fn from_words(lo: u64, hi: u64) -> HWideBits {
+        HWideBits { lo, hi }
+    }
+}
+
+/// One operand of the 128-bit vocabulary: a verifier `wterm`, the pair
+/// `(lo, hi)` of two `i64` terms.
+///
+/// The wide layer is flat. There is no 128-bit term sort and no wide operator
+/// result can be an operand: a producer pins every result to a fresh witness
+/// pair ([`HAssert::WideDef`], [`HWideDiv`]) and uses that pair instead, so an
+/// operand is always one of the four leaf shapes below. That keeps the unfolded
+/// obligation linear in the size of the source, and it is why no traversal of
+/// [`HTerm`] needs a recursive wide case.
+///
+/// **Declaration order is the wire format.**
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum HWideOperand {
+    /// `(lo, hi)` — two `i64` terms, low half first: a slot pair, a
+    /// quantified variable pair, a witness pair. A producer guards BOTH halves
+    /// with `HA_has_type … T_i64` wherever the pair is bound; the verifier's
+    /// reading lemmas need it, and an untyped half makes false claims provable.
+    Pair(Box<HTerm>, Box<HTerm>),
+    /// `W_const z` — a 128-bit constant, stored as its two's-complement bits.
+    /// The same bits stand for an `i128` and a `u128`; signedness lives in the
+    /// operator that reads the constant, never in the constant.
+    Const(HWideBits),
+    /// `W_ext SX_S t` / `W_ext SX_U t` — an `i64` term sign- or zero-extended
+    /// to 128 bits.
+    Ext { signed: bool, of: Box<HTerm> },
+    /// `W_ext32 SX_S t` / `W_ext32 SX_U t` — an `i32` term sign- or
+    /// zero-extended to 128 bits.
+    Ext32 { signed: bool, of: Box<HTerm> },
+}
+
+impl HWideOperand {
+    /// The constant whose two's-complement bits are `bits`.
+    #[must_use = "builds an operand"]
+    pub fn constant(bits: u128) -> HWideOperand {
+        HWideOperand::Const(HWideBits::new(bits))
+    }
+
+    /// The pair `(lo, hi)`.
+    #[must_use = "builds an operand"]
+    pub fn pair(lo: HTerm, hi: HTerm) -> HWideOperand {
+        HWideOperand::Pair(Box::new(lo), Box::new(hi))
+    }
+
+    /// An `i64` term extended to 128 bits, by its sign when `signed`.
+    #[must_use = "builds an operand"]
+    pub fn ext(signed: bool, of: HTerm) -> HWideOperand {
+        HWideOperand::Ext {
+            signed,
+            of: Box::new(of),
+        }
+    }
+
+    /// An `i32` term extended to 128 bits, by its sign when `signed`.
+    #[must_use = "builds an operand"]
+    pub fn ext32(signed: bool, of: HTerm) -> HWideOperand {
+        HWideOperand::Ext32 {
+            signed,
+            of: Box::new(of),
+        }
+    }
+
+    /// The machine-word terms this operand is built from, in print order: both
+    /// halves of a pair, the extended term, nothing for a constant.
+    ///
+    /// The one place the operand's shape is taken apart for a traversal that
+    /// only visits terms, so such a traversal cannot skip a half.
+    pub fn terms(&self) -> impl Iterator<Item = &HTerm> {
+        let (first, second): (Option<&HTerm>, Option<&HTerm>) = match self {
+            HWideOperand::Pair(lo, hi) => (Some(lo), Some(hi)),
+            HWideOperand::Const(_) => (None, None),
+            HWideOperand::Ext { of, .. } | HWideOperand::Ext32 { of, .. } => (Some(of), None),
+        };
+        first.into_iter().chain(second)
+    }
+
+    /// Mutable [`Self::terms`], in the same order.
+    pub fn terms_mut(&mut self) -> impl Iterator<Item = &mut HTerm> {
+        let (first, second): (Option<&mut HTerm>, Option<&mut HTerm>) = match self {
+            HWideOperand::Pair(lo, hi) => (Some(lo), Some(hi)),
+            HWideOperand::Const(_) => (None, None),
+            HWideOperand::Ext { of, .. } | HWideOperand::Ext32 { of, .. } => (Some(of), None),
+        };
+        first.into_iter().chain(second)
+    }
+
+    /// The same operand with every term replaced by `f` of it, in
+    /// [`Self::terms`] order.
+    #[must_use = "builds an operand"]
+    pub fn map_terms(&self, mut f: impl FnMut(&HTerm) -> HTerm) -> HWideOperand {
+        match self {
+            HWideOperand::Pair(lo, hi) => {
+                let lo = f(lo);
+                HWideOperand::pair(lo, f(hi))
+            }
+            HWideOperand::Const(bits) => HWideOperand::Const(*bits),
+            HWideOperand::Ext { signed, of } => HWideOperand::ext(*signed, f(of)),
+            HWideOperand::Ext32 { signed, of } => HWideOperand::ext32(*signed, f(of)),
+        }
+    }
+}
+
+/// A 128-bit witness pair `(lo, hi)`: the result a [`HWideDef`] or a
+/// [`HWideDiv`] form pins. Unlike an [`HWideOperand`] it is never a constant
+/// or an extension — it names the binders the definition constrains.
+pub type HWidePair = (HTerm, HTerm);
+
+/// `W_def op a b out` — the witness pair `out` is `a op b`, wrapping modulo
+/// 2^128: the definition a producer pins every 128-bit `+ - * & | ^` result
+/// with, so the result is a leaf wherever it is used. Held by
+/// [`HAssert::WideDef`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HWideDef {
+    pub op: HWideOp,
+    pub a: HWideOperand,
+    pub b: HWideOperand,
+    pub out: HWidePair,
+}
+
+impl HWideDef {
+    /// Every term of the definition, in print order: `a`'s, `b`'s, then both
+    /// halves of `out`.
+    pub fn terms(&self) -> impl Iterator<Item = &HTerm> {
+        self.a
+            .terms()
+            .chain(self.b.terms())
+            .chain([&self.out.0, &self.out.1])
+    }
+
+    /// Mutable [`Self::terms`], in the same order.
+    pub fn terms_mut(&mut self) -> impl Iterator<Item = &mut HTerm> {
+        self.a
+            .terms_mut()
+            .chain(self.b.terms_mut())
+            .chain([&mut self.out.0, &mut self.out.1])
+    }
+
+    /// The same definition with every term replaced by `f` of it, in
+    /// [`Self::terms`] order.
+    #[must_use = "builds a definition"]
+    pub fn map_terms(&self, mut f: impl FnMut(&HTerm) -> HTerm) -> HWideDef {
+        let a = self.a.map_terms(&mut f);
+        let b = self.b.map_terms(&mut f);
+        HWideDef {
+            op: self.op,
+            a,
+            b,
+            out: map_pair(&self.out, &mut f),
+        }
+    }
+}
+
+/// A 128-bit division or remainder, as a relation on witness pairs, mirroring
+/// the verifier's four forms (`WasmVerifier.Wide`, its `WideDivision.v`).
+///
+/// Each form is UNDEFINED — holds in neither polarity — exactly where its
+/// source operator traps, so an obligation cannot be discharged through a
+/// division that would have trapped. That is why division is four forms and
+/// not one: the quotient forms trap where the source `/` does, and a remainder
+/// needs a co-witness of its own because the source `%` traps in fewer places
+/// (`MIN % -1` is `0` while `MIN / -1` traps).
+///
+/// **Declaration order is the wire format.**
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum HWideDiv {
+    /// `W_div_u n d q` — `q = n / d`, unsigned; undefined at `d = 0`.
+    DivU {
+        n: HWideOperand,
+        d: HWideOperand,
+        q: HWidePair,
+    },
+    /// `W_rem_u n d q r` — `q = n / d` and `r = n % d`, unsigned; undefined at
+    /// `d = 0`. `q` is the remainder's own quotient co-witness.
+    RemU {
+        n: HWideOperand,
+        d: HWideOperand,
+        q: HWidePair,
+        r: HWidePair,
+    },
+    /// `W_div_s n d q` — `q = n / d`, signed, truncating toward zero;
+    /// undefined at `d = 0` and at `n = MIN, d = -1`.
+    DivS {
+        n: HWideOperand,
+        d: HWideOperand,
+        q: HWidePair,
+    },
+    /// `W_rem_s n d m r` — `r = n % d`, signed, with the sign of the dividend;
+    /// undefined at `d = 0` only. The co-witness `m` is the quotient's
+    /// UNSIGNED MAGNITUDE `|n| / |d|`, not the signed quotient: at
+    /// `n = MIN, d = -1` the quotient does not exist, while `m = 2^127` and
+    /// `r = 0` do.
+    RemS {
+        n: HWideOperand,
+        d: HWideOperand,
+        m: HWidePair,
+        r: HWidePair,
+    },
+}
+
+impl HWideDiv {
+    /// The dividend and the divisor.
+    #[must_use = "returns the operands"]
+    pub fn operands(&self) -> (&HWideOperand, &HWideOperand) {
+        match self {
+            HWideDiv::DivU { n, d, .. }
+            | HWideDiv::RemU { n, d, .. }
+            | HWideDiv::DivS { n, d, .. }
+            | HWideDiv::RemS { n, d, .. } => (n, d),
+        }
+    }
+
+    /// Every term of the form, in print order: the dividend's, the divisor's,
+    /// then both halves of each witness pair.
+    pub fn terms(&self) -> impl Iterator<Item = &HTerm> {
+        let (n, d) = self.operands();
+        let (first, second): (&HWidePair, Option<&HWidePair>) = match self {
+            HWideDiv::DivU { q, .. } | HWideDiv::DivS { q, .. } => (q, None),
+            HWideDiv::RemU { q, r, .. } => (q, Some(r)),
+            HWideDiv::RemS { m, r, .. } => (m, Some(r)),
+        };
+        n.terms()
+            .chain(d.terms())
+            .chain([&first.0, &first.1])
+            .chain(second.into_iter().flat_map(|(lo, hi)| [lo, hi]))
+    }
+
+    /// Mutable [`Self::terms`], in the same order.
+    pub fn terms_mut(&mut self) -> impl Iterator<Item = &mut HTerm> {
+        let (n, d, first, second) = match self {
+            HWideDiv::DivU { n, d, q } | HWideDiv::DivS { n, d, q } => (n, d, q, None),
+            HWideDiv::RemU { n, d, q, r } => (n, d, q, Some(r)),
+            HWideDiv::RemS { n, d, m, r } => (n, d, m, Some(r)),
+        };
+        n.terms_mut()
+            .chain(d.terms_mut())
+            .chain([&mut first.0, &mut first.1])
+            .chain(second.into_iter().flat_map(|(lo, hi)| [lo, hi]))
+    }
+
+    /// The same form with every term replaced by `f` of it, in [`Self::terms`]
+    /// order.
+    #[must_use = "builds a division form"]
+    pub fn map_terms(&self, mut f: impl FnMut(&HTerm) -> HTerm) -> HWideDiv {
+        match self {
+            HWideDiv::DivU { n, d, q } => {
+                let (n, d) = (n.map_terms(&mut f), d.map_terms(&mut f));
+                HWideDiv::DivU {
+                    n,
+                    d,
+                    q: map_pair(q, &mut f),
+                }
+            }
+            HWideDiv::RemU { n, d, q, r } => {
+                let (n, d) = (n.map_terms(&mut f), d.map_terms(&mut f));
+                let q = map_pair(q, &mut f);
+                HWideDiv::RemU {
+                    n,
+                    d,
+                    q,
+                    r: map_pair(r, &mut f),
+                }
+            }
+            HWideDiv::DivS { n, d, q } => {
+                let (n, d) = (n.map_terms(&mut f), d.map_terms(&mut f));
+                HWideDiv::DivS {
+                    n,
+                    d,
+                    q: map_pair(q, &mut f),
+                }
+            }
+            HWideDiv::RemS { n, d, m, r } => {
+                let (n, d) = (n.map_terms(&mut f), d.map_terms(&mut f));
+                let m = map_pair(m, &mut f);
+                HWideDiv::RemS {
+                    n,
+                    d,
+                    m,
+                    r: map_pair(r, &mut f),
+                }
+            }
+        }
+    }
+}
+
+/// `pair` with both halves replaced by `f` of them, low half first.
+fn map_pair(pair: &HWidePair, f: &mut impl FnMut(&HTerm) -> HTerm) -> HWidePair {
+    let lo = f(&pair.0);
+    (lo, f(&pair.1))
+}
+
 /// A numeric constant. The raw bit pattern is stored; a downstream renderer
 /// decides the `Vi32`/`Vi64` spelling. Mirrors `T_const (Vi32 _)` /
 /// `T_const (Vi64 _)`.
@@ -152,6 +542,22 @@ pub enum HTerm {
     Relop(HNumType, HRelop, Box<HTerm>, Box<HTerm>),
     /// `T_cvtop` — an integer conversion between the two widths.
     Cvt(HCvt, Box<HTerm>),
+    /// `W_rel op a b` — a 128-bit comparison, an `i32` truth value exactly as
+    /// a [`Self::Relop`] is. Its operands are leaves (see [`HWideOperand`]).
+    ///
+    /// As an assertion, a comparison is [`HAssert::nz`] or [`HAssert::eqz`] of
+    /// this term, built by [`HAssert::wide_holds`] / [`HAssert::wide_fails`];
+    /// the printer spells those two shapes `W_true (W_rel …)` /
+    /// `W_false (W_rel …)`.
+    WideRel(HWideRel, HWideOperand, HWideOperand),
+}
+
+impl HTerm {
+    /// The 128-bit comparison `a op b`, an `i32` truth term.
+    #[must_use = "builds a term"]
+    pub fn wide_rel(op: HWideRel, a: HWideOperand, b: HWideOperand) -> HTerm {
+        HTerm::WideRel(op, a, b)
+    }
 }
 
 /// An assertion, mirroring the `hassert` inductive plus its three transparent
@@ -200,9 +606,19 @@ pub enum HAssert {
     /// [`Self::Ex`] does. Kept explicit like [`Self::Imp`]/[`Self::Or`] so the
     /// printer renders `Hall` without pattern-matching an encoding.
     ///
-    /// Declared last on purpose, against meaning: see the type's own note —
-    /// the tag order is the declaration order and is part of the wire format.
+    /// Declared after [`Self::AppOk`] on purpose, against meaning: see the
+    /// type's own note — the tag order is the declaration order and is part of
+    /// the wire format.
     All(Box<HAssert>),
+    /// `W_def op a b out` (see [`HWideDef`]).
+    WideDef(Box<HWideDef>),
+    /// A 128-bit division or remainder form: `W_div_u`, `W_rem_u`, `W_div_s`
+    /// or `W_rem_s` (see [`HWideDiv`]).
+    ///
+    /// Both wide nodes are boxed: they carry two operands and one or two
+    /// witness pairs, which inline would double the size of every assertion
+    /// node and of every frame the codec recurses through.
+    WideDiv(Box<HWideDiv>),
 }
 
 impl HAssert {
@@ -274,6 +690,45 @@ impl HAssert {
     #[must_use = "builds an assertion"]
     pub fn eqz(t: HTerm) -> HAssert {
         HAssert::TermEq(t, HTerm::Const(HConst::I32(0)))
+    }
+
+    /// "the 128-bit comparison `a op b` holds": [`Self::nz`] of
+    /// [`HTerm::WideRel`], printed `W_true (W_rel op a b)`.
+    ///
+    /// A wide comparison is an `i32` truth term like any other, and the
+    /// assertion that it holds is the same [`Self::nz`] a narrow comparison
+    /// gets, so a producer's condition handling needs no wide case. The
+    /// verifier's `W_true t` is by definition `HA_not (term_eq t i32z)`, which
+    /// is exactly this node, so the printer spells the shape by that name
+    /// whenever the term is a [`HTerm::WideRel`] — deterministically, and with
+    /// no change in meaning. The name matters because the verifier's
+    /// `hdenote_wide` tactic matches obligations syntactically on
+    /// `W_true (W_rel …)`; a dedicated assertion node would have said the same
+    /// thing twice, with two producers to keep agreeing.
+    #[must_use = "builds an assertion"]
+    pub fn wide_holds(op: HWideRel, a: HWideOperand, b: HWideOperand) -> HAssert {
+        HAssert::nz(HTerm::wide_rel(op, a, b))
+    }
+
+    /// "the 128-bit comparison `a op b` does not hold": [`Self::eqz`] of
+    /// [`HTerm::WideRel`], printed `W_false (W_rel op a b)` — the verifier's
+    /// `W_false t` is by definition `term_eq t i32z`. The dual of
+    /// [`Self::wide_holds`].
+    #[must_use = "builds an assertion"]
+    pub fn wide_fails(op: HWideRel, a: HWideOperand, b: HWideOperand) -> HAssert {
+        HAssert::eqz(HTerm::wide_rel(op, a, b))
+    }
+
+    /// `W_def op a b out`: the witness pair `out` is `a op b`.
+    #[must_use = "builds an assertion"]
+    pub fn wide_def(op: HWideOp, a: HWideOperand, b: HWideOperand, out: HWidePair) -> HAssert {
+        HAssert::WideDef(Box::new(HWideDef { op, a, b, out }))
+    }
+
+    /// A division or remainder form.
+    #[must_use = "builds an assertion"]
+    pub fn wide_div(form: HWideDiv) -> HAssert {
+        HAssert::WideDiv(Box::new(form))
     }
 }
 

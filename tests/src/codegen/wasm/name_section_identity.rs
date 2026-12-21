@@ -195,6 +195,16 @@ mod name_section_identity_tests {
                     collect_applied_in_term(arg, out);
                 }
             }
+            HAssert::WideDef(def) => {
+                for term in def.terms() {
+                    collect_applied_in_term(term, out);
+                }
+            }
+            HAssert::WideDiv(form) => {
+                for term in form.terms() {
+                    collect_applied_in_term(term, out);
+                }
+            }
         }
     }
 
@@ -213,6 +223,11 @@ mod name_section_identity_tests {
                 collect_applied_in_term(right, out);
             }
             HTerm::Cvt(_, operand) => collect_applied_in_term(operand, out),
+            HTerm::WideRel(_, a, b) => {
+                for term in a.terms().chain(b.terms()) {
+                    collect_applied_in_term(term, out);
+                }
+            }
         }
     }
 

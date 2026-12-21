@@ -15,8 +15,8 @@
 // - `value_arity_sites`: one test per site that had to learn a 128-bit value
 //   is two operand-stack entries, with the site named in the test;
 // - `wide_draws`: `@` at a 128-bit type is two `i64` draws, low word first;
-// - `wide_refusals`: what is still refused is refused by a positioned
-//   diagnostic, never by a panic.
+// - `wide_boundaries`: what is still refused is refused by a positioned
+//   diagnostic, never by a panic, and what used to be refused now builds.
 
 /// The fixtures of the two plumbing families, run as the operator matrices'
 /// subject: each exports `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `and_is`, `or_is`,
@@ -573,7 +573,7 @@ fn position_of(source: &str, needle: &str) -> String {
 /// | copy-on-entry of a compound holding one | `a_struct_holding_one_is_copied_on_entry` |
 /// | array parameter copy with wide elements | `an_array_of_them_is_copied_on_entry_as_a_region` |
 /// | scalar module constant | `a_module_constant_is_two_immediates_low_first` |
-/// | choice entry arity | `wide_refusals::a_reachability_function_with_a_wide_parameter_is_p004` |
+/// | choice entry arity | `wide_boundaries::a_reachability_function_with_a_wide_parameter_is_p004` |
 /// | call to a function returning one: staging address, reload | `wide_results::shapes::a_call_passes_its_staging_address_and_reloads_both_words` |
 /// | result staging region after other frame slots | `wide_results::shapes::a_staging_region_after_other_slots_is_addressed_by_its_offset` |
 /// | `return` through the result pointer | `wide_results::shapes::the_callee_stores_both_words_through_its_leading_pointer`, `wide_results::results` |
@@ -1181,7 +1181,7 @@ pub fn f() { forall { let s: S = S { t: 1, w: @ }; let a: [i128; 2] = [@, 5]; } 
 /// never by a panic; and the multiplication, division and remainder that were
 /// refused until their routines existed now build and run.
 #[cfg(test)]
-mod wide_refusals {
+mod wide_boundaries {
     use super::position_of;
     use crate::codegen::wasm::wide_harness::wide_harness_support::{Arg, Runner};
     use crate::utils::{AnalysisMode, CodegenAttempt, codegen_attempt, codegen_attempt_with_mode};
@@ -1403,27 +1403,38 @@ mod wide_refusals {
         }
     }
 
-    /// A 128-bit `@` in any specification kind, and a 128-bit parameter of a
-    /// `forall`, are P004 in a proof build and are stripped from a compile one.
+    /// A 128-bit `@` in an `exists` or `unique` body is P004 in a proof
+    /// build, while the same draw in a `forall` body, and a 128-bit parameter
+    /// of one, build in a proof build too: the pair becomes two `i64` choice
+    /// parameters.
     #[test]
-    fn a_wide_draw_or_parameter_in_any_specification_is_p004() {
+    fn a_wide_draw_is_p004_only_in_a_reachability_body() {
         for ty in ["u128", "i128"] {
-            for (kind, body) in [
-                ("exists", format!("let v: {ty} = @; assert(v == v);")),
-                ("unique", format!("let v: {ty} = @; assert(v == v);")),
-                ("forall", format!("let v: {ty} = @; assert(v == v);")),
-            ] {
+            let body = format!("let v: {ty} = @; assert(v == v);");
+            for kind in ["exists", "unique"] {
                 let source =
                     format!("spec S {{ fn r() {kind} {{ {body} }} }}\npub fn main() -> i32 {{ return 0; }}");
                 let message = refusal(&source, CompilationMode::Proof);
                 assert!(message.contains("P004"), "{source}: {message}");
                 assert!(message.contains("#559"), "{source}: {message}");
             }
-            let source = format!(
-                "spec S {{ fn r(x: {ty}, y: i32) forall {{ assert(y == y); }} }}\npub fn main() -> i32 {{ return 0; }}"
-            );
-            let message = refusal(&source, CompilationMode::Proof);
-            assert!(message.contains("P004"), "{source}: {message}");
+            for source in [
+                format!(
+                    "spec S {{ fn r() forall {{ {body} }} }}\n\
+                     pub fn main() -> i32 {{ return 0; }}"
+                ),
+                format!(
+                    "spec S {{ fn r(x: {ty}, y: i32) forall {{ assert(y == y); }} }}\n\
+                     pub fn main() -> i32 {{ return 0; }}"
+                ),
+            ] {
+                match codegen_attempt_with_mode(&source, AnalysisMode::Run, CompilationMode::Proof) {
+                    CodegenAttempt::Ok(_) => {}
+                    CodegenAttempt::Rejected(m) | CodegenAttempt::Panicked(m) => {
+                        panic!("a `forall` body takes a 128-bit value: {source}: {m}")
+                    }
+                }
+            }
         }
     }
 }

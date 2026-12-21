@@ -2318,6 +2318,16 @@ fn canonicalize_in_assert(
                 canonicalize_in_term(arg, aliases, applied);
             }
         }
+        HAssert::WideDef(def) => {
+            for term in def.terms_mut() {
+                canonicalize_in_term(term, aliases, applied);
+            }
+        }
+        HAssert::WideDiv(form) => {
+            for term in form.terms_mut() {
+                canonicalize_in_term(term, aliases, applied);
+            }
+        }
     }
 }
 
@@ -2340,6 +2350,11 @@ fn canonicalize_in_term(
             canonicalize_in_term(right, aliases, applied);
         }
         HTerm::Cvt(_, operand) => canonicalize_in_term(operand, aliases, applied),
+        HTerm::WideRel(_, a, b) => {
+            for term in a.terms_mut().chain(b.terms_mut()) {
+                canonicalize_in_term(term, aliases, applied);
+            }
+        }
     }
 }
 

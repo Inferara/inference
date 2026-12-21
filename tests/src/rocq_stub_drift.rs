@@ -223,8 +223,16 @@ mod drift {
         sibling: &'static str,
         /// Pin key holding the revision to read the upstream sources at.
         revision_key: &'static str,
-        /// Stub module name paired with the upstream path it mirrors.
-        modules: &'static [(&'static str, &'static str)],
+        /// Stub module name paired with the upstream paths it mirrors.
+        ///
+        /// Usually one path. A stub module mirrors several when upstream splits
+        /// one logical library across files that re-export each other: the
+        /// stub's `Wide` stands for what `Require Import Wide` brings into
+        /// scope, which upstream declares in `Wide.v` and the three files it
+        /// re-exports. Their sources are read as one text for both directions,
+        /// so a stub name declared in any of them exists upstream, and a name
+        /// any of them declares and the stub does not is in the digest.
+        modules: &'static [(&'static str, &'static [&'static str])],
         /// What a run establishes, for the skip line to say what it did not.
         claim: &'static str,
     }
@@ -238,10 +246,10 @@ mod drift {
             sibling: "WasmCert-Coq",
             revision_key: "coq-wasm-commit",
             modules: &[
-                ("datatypes", "theories/datatypes.v"),
-                ("bytes", "theories/bytes.v"),
-                ("numerics", "theories/numerics.v"),
-                ("host", "theories/host.v"),
+                ("datatypes", &["theories/datatypes.v"]),
+                ("bytes", &["theories/bytes.v"]),
+                ("numerics", &["theories/numerics.v"]),
+                ("host", &["theories/host.v"]),
             ],
             claim: "the stub's WASM datatypes mirror still matches the public \
                     coq-wasm library",
@@ -255,9 +263,18 @@ mod drift {
             sibling: "wasm-verifier",
             revision_key: "revision",
             modules: &[
-                ("Assertions", "theories/Assertions.v"),
-                ("Verifier", "theories/Verifier.v"),
-                ("Exists", "theories/Exists.v"),
+                ("Assertions", &["theories/Assertions.v"]),
+                ("Verifier", &["theories/Verifier.v"]),
+                ("Exists", &["theories/Exists.v"]),
+                (
+                    "Wide",
+                    &[
+                        "theories/Wide.v",
+                        "theories/WideDivision.v",
+                        "theories/WideTerms.v",
+                        "theories/WideWords.v",
+                    ],
+                ),
             ],
             claim: "the stub's assertion and obligation mirror still matches the \
                     private wasm-verifier library",
@@ -333,6 +350,20 @@ mod drift {
             redact_url_credentials(stderr.trim()),
             describe_checkout(repo, revision)
         ))
+    }
+
+    /// Every source a stub module mirrors, read at `revision` and joined, or
+    /// the first one the checkout lacks. Each source ends its own last
+    /// sentence, so joining them is reading them one after the other. A
+    /// missing source is an error rather than an empty text: a stub module
+    /// that stands for several upstream files must not quietly compare against
+    /// fewer of them.
+    fn upstream_sources(repo: &Path, revision: &str, paths: &[&str]) -> Result<String, String> {
+        let sources: Vec<String> = paths
+            .iter()
+            .map(|path| source_at(repo, revision, path))
+            .collect::<Result<_, _>>()?;
+        Ok(sources.join("\n"))
     }
 
     /// Replaces the userinfo of every URL in `text` — `https://user:token@host`
@@ -981,16 +1012,16 @@ mod drift {
         let sites: Vec<Site> = tier
             .modules
             .iter()
-            .map(|&(module, upstream_path)| {
+            .map(|&(module, upstream_paths)| {
                 let path = stub_dir()
                     .join(tier.stub_subdir)
                     .join(format!("{module}.v"));
                 Site {
                     key: tier.pin_key(module),
-                    upstream: format!("{upstream_path} at {revision}"),
+                    upstream: format!("{} at {revision}", upstream_paths.join(" + ")),
                     stub: std::fs::read_to_string(&path)
                         .unwrap_or_else(|e| panic!("read {}: {e}", path.display())),
-                    real: source_at(&checkout, &revision, upstream_path)
+                    real: upstream_sources(&checkout, &revision, upstream_paths)
                         .unwrap_or_else(|why| panic!("{}: {why}", tier.label)),
                 }
             })
@@ -1208,13 +1239,19 @@ mod drift {
         let mut covered: BTreeSet<String> = BTreeSet::new();
         for tier in Tier::ALL {
             for &(module, upstream) in tier.modules {
+                assert!(
+                    !upstream.is_empty(),
+                    "{} lists no upstream file for {module}",
+                    tier.label
+                );
                 let path = stub_dir()
                     .join(tier.stub_subdir)
                     .join(format!("{module}.v"));
                 assert!(
                     path.exists(),
-                    "{} mirrors {upstream} but {} does not exist",
+                    "{} mirrors {} but {} does not exist",
                     tier.label,
+                    upstream.join(" + "),
                     path.display()
                 );
                 let key = tier.pin_key(module);
@@ -1388,6 +1425,58 @@ mod drift {
                  does not declare"
             ]
         );
+    }
+
+    /// Runs `git` in `repo`, failing the test on a non-zero exit.
+    fn git_in(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=drift", "-c", "user.email=drift@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("run git {args:?}: {e}"));
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A checkout whose pinned revision lacks any one of the four files the
+    /// stub's `Wide` mirrors is a failure naming that file, never a
+    /// comparison against the other three: with every file present the
+    /// sources read, and with each one left out in turn they do not.
+    #[test]
+    fn a_missing_wide_source_at_the_pinned_revision_fails_the_tier() {
+        let (_, wide_paths) = Tier::WASM_VERIFIER
+            .modules
+            .iter()
+            .find(|(module, _)| *module == "Wide")
+            .expect("the verifier tier mirrors `Wide`");
+        assert_eq!(wide_paths.len(), 4, "{wide_paths:?}");
+        let commit_without = |missing: Option<&str>| {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            git_in(dir.path(), &["init", "-q"]);
+            std::fs::create_dir(dir.path().join("theories")).expect("theories/");
+            for path in wide_paths.iter().filter(|path| Some(**path) != missing) {
+                std::fs::write(dir.path().join(path), format!("Definition x := {path:?}.\n"))
+                    .expect("write a source");
+            }
+            git_in(dir.path(), &["add", "-A"]);
+            git_in(dir.path(), &["commit", "-q", "-m", "sources"]);
+            let revision = git_in(dir.path(), &["rev-parse", "HEAD"]);
+            (dir, revision)
+        };
+        let (complete, revision) = commit_without(None);
+        let joined = upstream_sources(complete.path(), &revision, wide_paths)
+            .expect("every source is present");
+        for path in *wide_paths {
+            assert!(joined.contains(path), "{path} was not read:\n{joined}");
+        }
+        for missing in *wide_paths {
+            let (dir, revision) = commit_without(Some(missing));
+            let why = upstream_sources(dir.path(), &revision, wide_paths)
+                .expect_err("a missing source must fail the tier");
+            assert!(why.contains(&format!("has no {missing} at {revision}")), "{why}");
+        }
     }
 
     /// A Rocq sentence ends at a `.` followed by whitespace; the `.` inside

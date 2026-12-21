@@ -846,20 +846,14 @@ spec Same { fn same() forall { let i: i32 = @; assert(ident(i) == i); } }
         );
     }
 
-    /// A specification body cannot demand a routine: a 128-bit product in
-    /// one is P004 in a proof build, and a compile build strips it, leaving a
-    /// module with no routine at all.
+    /// A 128-bit product in a `forall` body demands its routine in a proof
+    /// build, which compiles the body, and nothing in a compile build, which
+    /// strips it, leaving a module with no routine at all.
     #[test]
-    fn a_product_in_a_specification_body_demands_no_routine() {
+    fn a_product_in_a_specification_body_demands_a_routine_only_in_a_proof_build() {
         let source = "spec S { fn r() forall { let n: i32 = @; let w: u128 = n as u128; let v: u128 = w * w; assert(n == n); } }\npub fn main() -> i32 { return 0; }";
-        match codegen_attempt_with_mode(source, AnalysisMode::Run, CompilationMode::Proof) {
-            CodegenAttempt::Rejected(message) => {
-                assert!(message.contains("P004"), "{message}");
-                assert!(message.contains("#559"), "{message}");
-            }
-            CodegenAttempt::Ok(_) => panic!("a 128-bit term in a specification is P004"),
-            CodegenAttempt::Panicked(m) => panic!("panicked: {m}"),
-        }
+        let proof = attempt(source, CompilationMode::Proof);
+        assert_eq!(routine_names(proof.wasm()), ["__inf_mul128_u"]);
         let compile = {
             cov_mark::check_count!(wasm_codegen_wide_routine_appended, 0);
             attempt(source, CompilationMode::Compile)

@@ -724,7 +724,7 @@ mod host_sret {
 
 /// A proof build and a call returning a 128-bit integer: an executable
 /// function compiles as it does in a compile build, and a specification body
-/// that calls one, as a statement or inside a term, is refused with P004 —
+/// that calls one, as a statement or inside a term, is refused with P005 —
 /// its callee takes a hidden pointer no specification term can name.
 #[cfg(test)]
 mod proof_mode {
@@ -748,11 +748,12 @@ mod proof_mode {
         assert_wasms_modules_equivalence(compile.wasm(), proof.wasm());
     }
 
-    /// The statement form is refused by its own mark; the term form by the
-    /// term rule. Each names the type and #559, never panics, and a compile
-    /// build strips the specification and succeeds.
+    /// The statement form is counted by its own mark; the term form is not.
+    /// Both get the one refusal, which names the callee, the type and #559,
+    /// never panics, and a compile build strips the specification and
+    /// succeeds.
     #[test]
-    fn a_wide_returning_call_in_a_specification_is_p004() {
+    fn a_wide_returning_call_in_a_specification_is_p005() {
         for ty in ["u128", "i128"] {
             let statement = format!(
                 "fn g(x: i32) -> {ty} {{ return 1; }}\nspec S {{ fn r() forall {{ let n: i32 = @; g(n); assert(n == n); }} }}\npub fn main() -> i32 {{ return 0; }}"
@@ -778,14 +779,12 @@ mod proof_mode {
                     CodegenAttempt::Panicked(payload) => panic!("`{term}` panicked: {payload}"),
                 }
             };
-            let statement_reason =
-                format!("this call returns `{ty}` through a hidden result pointer");
-            let term_reason = format!("type `{ty}` cannot appear in a specification term yet");
-            for (source, message, reason) in [
-                (&statement, statement_message, statement_reason),
-                (&term, term_message, term_reason),
-            ] {
-                assert!(message.contains("P004"), "{source}: {message}");
+            let reason = format!(
+                "call to `g` cannot be used in a specification (it returns `{ty}` through a \
+                 hidden result pointer"
+            );
+            for (source, message) in [(&statement, statement_message), (&term, term_message)] {
+                assert!(message.contains("P005"), "{source}: {message}");
                 assert!(message.contains(&reason), "{source}: {message}");
                 assert!(message.contains("#559"), "{source}: {message}");
                 match attempt(source, CompilationMode::Compile) {

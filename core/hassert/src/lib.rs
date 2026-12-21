@@ -70,5 +70,6 @@ pub use codec::{
 };
 pub use ir::{
     HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HSpecEntry, HSpecMap, HTerm,
-    ReachMeta, SpecKind,
+    HWideBits, HWideDef, HWideDiv, HWideOp, HWideOperand, HWidePair, HWideRel, ReachMeta,
+    SpecKind,
 };

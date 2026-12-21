@@ -3424,8 +3424,9 @@ impl Compiler {
                     // its run *kind*, never on a count: its `let` binds a frame
                     // pointer, which `ScalarRepr::of` also classifies as one
                     // `i32`, so nothing else here would tell a one-leaf
-                    // aggregate from a scalar. A 128-bit `@` is never planned as
-                    // a choice, so it never takes this path.
+                    // aggregate from a scalar. A 128-bit `@` is planned as a
+                    // two-parameter run, so it never takes this path either: it
+                    // binds a fresh pair of locals the run is read into.
                     if let Some(plan) = choice_plan
                         && let Some(value) = *value
                         && matches!(arena[value].kind, Expr::Uzumaki)
@@ -5619,10 +5620,13 @@ impl Compiler {
                     // Two full-width draws, low word first: every pair of words
                     // is a 128-bit value of either signedness, so neither needs
                     // a domain constraint.
+                    // In a `forall` body the plan supplies the pair as a
+                    // two-parameter run, read through the cursor like the
+                    // leaves of an aggregate.
                     TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => {
                         cov_mark::hit!(wasm_codegen_emit_uzumaki_wide);
-                        self.emit_uzumaki(UZUMAKI_I64_OPCODE);
-                        self.emit_uzumaki(UZUMAKI_I64_OPCODE);
+                        self.emit_choice_or_draw(&mut cursor, UZUMAKI_I64_OPCODE);
+                        self.emit_choice_or_draw(&mut cursor, UZUMAKI_I64_OPCODE);
                     }
                     TypeInfoKind::Array(elem_type, length) => {
                         cov_mark::hit!(wasm_codegen_emit_array_uzumaki);
@@ -7694,8 +7698,8 @@ impl Compiler {
     ///
     /// A 128-bit leaf takes two full-width `i64` draws, low word first, each
     /// stored at its own word: its address is pushed once per word, so the
-    /// sequence needs no scratch. No plan reserves a parameter for one, so its
-    /// draws are always draws.
+    /// sequence needs no scratch. A plan reserves two `i64` parameters for
+    /// one, low word first, so each word is a choice or a draw like any leaf.
     fn emit_leaf_draw(
         &mut self,
         frame_ptr_local: u32,

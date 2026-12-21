@@ -1628,6 +1628,16 @@ fn applied_obligation_symbols(hspecs: &HSpecMap) -> FxHashSet<String> {
                     walk_term(arg, acc);
                 }
             }
+            HAssert::WideDef(def) => {
+                for term in def.terms() {
+                    walk_term(term, acc);
+                }
+            }
+            HAssert::WideDiv(form) => {
+                for term in form.terms() {
+                    walk_term(term, acc);
+                }
+            }
         }
     }
     fn walk_term(term: &HTerm, acc: &mut FxHashSet<String>) {
@@ -1644,6 +1654,11 @@ fn applied_obligation_symbols(hspecs: &HSpecMap) -> FxHashSet<String> {
                 walk_term(right, acc);
             }
             HTerm::Cvt(_, operand) => walk_term(operand, acc),
+            HTerm::WideRel(_, a, b) => {
+                for term in a.terms().chain(b.terms()) {
+                    walk_term(term, acc);
+                }
+            }
         }
     }
 

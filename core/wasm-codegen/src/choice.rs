@@ -124,8 +124,8 @@ impl ChoiceClass {
             | TypeInfoKind::Enum(_, _) => Some(Self::I32),
             TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => Some(Self::I64),
             // A 128-bit integer is two `i64` words, which no single parameter
-            // supplies: its `@` stays a pair of draws, which the obligation pass
-            // refuses. The rest are not scalars.
+            // supplies: its `@` is a run of two (see [`leaf_run`]). The rest
+            // are not scalars.
             TypeInfoKind::Number(NumberType::I128 | NumberType::U128)
             | TypeInfoKind::Unit
             | TypeInfoKind::String
@@ -140,17 +140,23 @@ impl ChoiceClass {
         }
     }
 
-    /// The class the emitters derive for a leaf, mirroring their own
-    /// [`ScalarRepr`] classification rather than re-deciding it. Asked only of
-    /// a leaf [`Self::of_scalar`] accepted, which no 128-bit integer is.
-    fn of_leaf(kind: &TypeInfoKind) -> Self {
-        match ScalarRepr::of(kind) {
+    /// The classes the emitters fill one leaf with, mirroring their own
+    /// [`ScalarRepr`] classification rather than re-deciding it: one
+    /// parameter for a one-word scalar, two `i64`s — low word first — for a
+    /// 128-bit integer, and `None` for anything that is not a scalar leaf.
+    fn leaf_run(kind: &TypeInfoKind) -> Option<Vec<Self>> {
+        if matches!(
+            kind,
+            TypeInfoKind::Number(NumberType::I128 | NumberType::U128)
+        ) {
+            return Some(vec![Self::I64, Self::I64]);
+        }
+        Self::of_scalar(kind)?;
+        Some(vec![match ScalarRepr::of(kind) {
             ScalarRepr::I32 => Self::I32,
             ScalarRepr::I64 => Self::I64,
-            ScalarRepr::Wide => {
-                unreachable!("a 128-bit leaf is never planned as one choice parameter")
-            }
-        }
+            ScalarRepr::Wide => unreachable!("`of_scalar` accepts no 128-bit integer"),
+        }])
     }
 }
 
@@ -186,8 +192,9 @@ pub(crate) struct ChoiceParam {
 pub(crate) enum ChoiceRun {
     /// A scalar `@`: the parameter at this suffix ordinal *is* the value.
     Scalar(u32),
-    /// An aggregate `@`: `len` contiguous parameters starting at ordinal
-    /// `first`, one per scalar leaf in the order the emitters fill them.
+    /// An aggregate `@`, or a 128-bit one: `len` contiguous parameters
+    /// starting at ordinal `first`, one per word of every scalar leaf in the
+    /// order the emitters fill them.
     Leaves { first: u32, len: u32 },
 }
 
@@ -537,10 +544,11 @@ impl PlanBuilder<'_> {
             });
             return;
         }
-        // An aggregate `@` in an `exists`/`unique` body stays unplanned: its
-        // obligation payload would have to denote one frame slot per leaf, and
-        // an aggregate lives in linear memory, which the assertion IR has no
-        // term for. The obligation pass rejects it before any artifact exists.
+        // An aggregate or 128-bit `@` in an `exists`/`unique` body stays
+        // unplanned: its obligation payload would have to denote one frame slot
+        // per word, and an aggregate lives in linear memory, which the
+        // assertion IR has no term for. The obligation pass rejects either
+        // before any artifact exists.
         let Some(classes) = (match self.plan.contract {
             FrameContract::Bound => None,
             FrameContract::Free => self.leaf_classes(&kind),
@@ -556,9 +564,9 @@ impl PlanBuilder<'_> {
             .params
             .extend(classes.into_iter().map(|class| ChoiceParam {
                 class,
-                // An aggregate's `let` binds a frame pointer, never a
-                // parameter, so no leaf is the source-visible face of the
-                // binding.
+                // An aggregate's `let` binds a frame pointer, and a 128-bit
+                // one a fresh pair of locals, never a parameter, so no leaf is
+                // the source-visible face of the binding.
                 named: false,
                 direct: false,
             }));
@@ -576,8 +584,9 @@ impl PlanBuilder<'_> {
         );
     }
 
-    /// The class of every scalar leaf of an aggregate `@`, in the order the
-    /// emitters fill them, or `None` for a shape the emitters refuse.
+    /// The class of every word of every scalar leaf of an aggregate or
+    /// 128-bit `@`, in the order the emitters fill them, or `None` for a
+    /// shape the emitters refuse.
     ///
     /// Mirrors the emitters by calling their own helpers rather than
     /// re-deriving: an array takes one class for the whole array from its leaf
@@ -585,17 +594,20 @@ impl PlanBuilder<'_> {
     /// [`compute_struct_field_layout`], the same layout the frame slot caches.
     fn leaf_classes(&self, kind: &TypeInfoKind) -> Option<Vec<ChoiceClass>> {
         match kind {
+            TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => {
+                ChoiceClass::leaf_run(kind)
+            }
             TypeInfoKind::Array(elem, length) => {
                 let leaf = leaf_scalar_type(&elem.kind);
-                // Reject what `ChoiceClass::of_scalar` would not accept as a
-                // parameter, so a struct-element array (which analysis rule
-                // A028 rejects) is not planned as a run of `i32`s.
-                ChoiceClass::of_scalar(leaf)?;
+                // Reject what is not a scalar leaf, so a struct-element array
+                // (which analysis rule A028 rejects) is not planned as a run
+                // of `i32`s.
+                let run = ChoiceClass::leaf_run(leaf)?;
                 let total = total_leaf_count(&elem.kind, *length);
                 if total > MAX_UZUMAKI_UNROLL_ELEMENTS {
                     return None;
                 }
-                Some(vec![ChoiceClass::of_leaf(leaf); total as usize])
+                Some(run.repeat(total as usize))
             }
             TypeInfoKind::Struct(name, _) | TypeInfoKind::Custom(name) => {
                 // Prefer the defining-file canonical key, exactly as the frame
@@ -617,8 +629,7 @@ impl PlanBuilder<'_> {
                 for field in &fields {
                     match &field.layout {
                         CompoundFieldLayout::Scalar => {
-                            ChoiceClass::of_scalar(&field.type_kind)?;
-                            classes.push(ChoiceClass::of_leaf(&field.type_kind));
+                            classes.extend(ChoiceClass::leaf_run(&field.type_kind)?);
                         }
                         CompoundFieldLayout::NestedArray {
                             elem_kind, length, ..
@@ -626,9 +637,8 @@ impl PlanBuilder<'_> {
                             if *length > MAX_UZUMAKI_UNROLL_ELEMENTS {
                                 return None;
                             }
-                            ChoiceClass::of_scalar(elem_kind)?;
-                            let class = ChoiceClass::of_leaf(elem_kind);
-                            classes.extend(std::iter::repeat_n(class, *length as usize));
+                            let run = ChoiceClass::leaf_run(elem_kind)?;
+                            classes.extend(run.repeat(*length as usize));
                         }
                         // Analysis rule A027 rejects a `@` over a struct with a
                         // nested struct field, and the emitter refuses it too.
@@ -915,5 +925,122 @@ mod tests {
         );
         assert!(plan.has_return, "a universal body may legally return");
         assert_eq!(plan.contract, FrameContract::Free);
+    }
+
+    /// A 128-bit `@` in a universal body is a run of two `i64` choices, low
+    /// word first, in every position a `@` takes: a scalar `let`, between
+    /// one-word draws whose ordinals it shifts by two, an anonymous call
+    /// argument, and inside nested blocks of either kind.
+    #[test]
+    fn a_wide_uzumaki_is_a_run_of_two_i64_choices() {
+        for ty in ["u128", "i128"] {
+            let plan = sole_plan(&format!(
+                "fn g(a: {ty}) -> i32 {{ return 1; }}
+                spec S {{
+                  fn f() forall {{
+                    let x: i32 = @;
+                    let n: {ty} = @;
+                    let y: i64 = @;
+                    assert(g(@) == x);
+                    exists {{ let e: {ty} = @; assert(e == n); }}
+                    forall {{ let u: {ty} = @; assert(u == u); }}
+                  }}
+                }}"
+            ));
+            assert_eq!(
+                classes(&plan),
+                [
+                    vec![ChoiceClass::I32],
+                    vec![ChoiceClass::I64; 2],
+                    vec![ChoiceClass::I64],
+                    vec![ChoiceClass::I64; 6],
+                ]
+                .concat(),
+                "{ty}"
+            );
+            assert_eq!(
+                runs(&plan),
+                vec![
+                    ChoiceRun::Scalar(0),
+                    ChoiceRun::Leaves { first: 1, len: 2 },
+                    ChoiceRun::Scalar(3),
+                    ChoiceRun::Leaves { first: 4, len: 2 },
+                    ChoiceRun::Leaves { first: 6, len: 2 },
+                    ChoiceRun::Leaves { first: 8, len: 2 },
+                ],
+                "{ty}"
+            );
+            let named: Vec<bool> = plan.params.iter().map(|p| p.named).collect();
+            assert_eq!(
+                named,
+                [true, false, false, true, false, false, false, false, false, false],
+                "a 128-bit run binds a pair of locals, never a parameter of its own"
+            );
+            assert!(plan.covers_every_uzumaki, "{ty}");
+        }
+    }
+
+    /// A 128-bit leaf of an aggregate `@` is two `i64` choices in the run,
+    /// in layout order: array elements, every element of a nested array, and
+    /// struct fields beside one-word ones and a 128-bit array field.
+    #[test]
+    fn a_wide_leaf_of_an_aggregate_uzumaki_is_two_i64_choices() {
+        let plan = sole_plan(
+            "struct W { a: u128; b: i32; c: [i128; 2]; d: u64; }
+            spec S {
+              fn f() forall {
+                let v: [u128; 3] = @;
+                let m: [[i128; 2]; 2] = @;
+                let w: W = @;
+                assert(v[0] == v[1] && m[0][0] == m[1][1] && w.b == 1);
+              }
+            }",
+        );
+        let i64s = |n: usize| vec![ChoiceClass::I64; n];
+        assert_eq!(
+            classes(&plan),
+            [
+                i64s(6),
+                i64s(8),
+                i64s(2),
+                vec![ChoiceClass::I32],
+                i64s(5),
+            ]
+            .concat()
+        );
+        assert_eq!(
+            runs(&plan),
+            vec![
+                ChoiceRun::Leaves { first: 0, len: 6 },
+                ChoiceRun::Leaves { first: 6, len: 8 },
+                ChoiceRun::Leaves { first: 14, len: 8 },
+            ]
+        );
+        assert!(plan.covers_every_uzumaki);
+    }
+
+    /// Under the bound contract of an `exists`/`unique` spec function nothing
+    /// 128-bit is planned — scalar, array or struct alike — and the coverage
+    /// flag says so, while the one-word draws beside them still are.
+    #[test]
+    fn a_wide_uzumaki_in_a_reach_body_is_not_planned() {
+        for kind in ["exists", "unique"] {
+            for draw in ["let n: u128 = @;", "let n: [i128; 2] = @;", "let n: W = @;"] {
+                let plan = sole_plan(&format!(
+                    "struct W {{ a: i128; b: i32; }}
+                    spec S {{
+                      fn f() {kind} {{
+                        let x: i32 = @;
+                        {draw}
+                        assert(x == 1);
+                      }}
+                    }}"
+                ));
+                assert_eq!(plan.contract, FrameContract::Bound);
+                assert_eq!(classes(&plan), vec![ChoiceClass::I32], "{kind} {draw}");
+                assert_eq!(runs(&plan), vec![ChoiceRun::Scalar(0)], "{kind} {draw}");
+                assert!(!plan.covers_every_uzumaki, "{kind} {draw}");
+            }
+        }
     }
 }

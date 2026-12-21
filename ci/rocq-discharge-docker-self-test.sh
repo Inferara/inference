@@ -26,7 +26,7 @@ fake_git=$fake_bin/'git tool'
 FAKE_DOCKER_PATH=$fake_docker
 export FAKE_DOCKER_PATH
 verifier=$fixture/verifier
-revision=2b7d50ded99e3b74bba7fc288bd6e05ab0c367aa
+revision=0ff6fec359643f26e0f18127aadf10305030e517
 coq_wasm_revision=0fd83fa708922721132b6d6737179568d1f1d553
 image_reference=ghcr.io/inferara/wasm-verifier-coq:8.20@sha256:1111111111111111111111111111111111111111111111111111111111111111
 image_id=sha256:2222222222222222222222222222222222222222222222222222222222222222

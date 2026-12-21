@@ -641,15 +641,19 @@ impl WasmParseData<'_> {
         res.push_str("From Wasm Require Import bytes numerics datatypes host.\n");
         // The reachability grammar (`reachability_spec` records and the
         // `ValidExistsSpec`/`ValidUniqueSpec` predicates) lives in the
-        // wasm-verifier `Exists` module. The import joins the line only when a
-        // reachability obligation exists, so a forall-only module's preamble is
-        // byte-identical to what it was before reachability emission existed
-        // (the same keying discipline as the two data-segment lines below).
+        // wasm-verifier `Exists` module, and the 128-bit vocabulary (`W_rel`,
+        // `W_def`, the division forms, ...) in its `Wide` module. Each import
+        // joins the line only when an obligation needs it, so a module needing
+        // neither has the preamble it had before either library existed (the
+        // same keying discipline as the two data-segment lines below).
+        res.push_str("From WasmVerifier Require Import Assertions Verifier");
         if self.has_reachability_entries() {
-            res.push_str("From WasmVerifier Require Import Assertions Verifier Exists.\n");
-        } else {
-            res.push_str("From WasmVerifier Require Import Assertions Verifier.\n");
+            res.push_str(" Exists");
         }
+        if self.has_wide_obligations() {
+            res.push_str(" Wide");
+        }
+        res.push_str(".\n");
         // A data segment's bytes are each written as an application of the
         // `Wasm.bytes` module's `encode`, whose argument carries an explicit
         // `Z` scope key. A data segment is the only thing that makes an emitted
@@ -901,6 +905,15 @@ impl WasmParseData<'_> {
             .values()
             .flatten()
             .any(|entry| !matches!(entry.kind, SpecKind::Forall))
+    }
+
+    /// Whether any obligation in the module prints a `WasmVerifier.Wide` name.
+    /// Keys the conditional ` Wide` preamble import and nothing else.
+    fn has_wide_obligations(&self) -> bool {
+        self.hspecs_by_spec
+            .values()
+            .flatten()
+            .any(|entry| hassert_print::uses_wide_vocabulary(&entry.hassert))
     }
 
     /// Inverts the RAW name-section map: symbol → absolute indices of the

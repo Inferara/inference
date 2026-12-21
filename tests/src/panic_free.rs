@@ -36,10 +36,10 @@
 //! missing; [`gate::every_panic_free_fixture_is_listed`] closes it in both
 //! directions so a file cannot escape the table by being added beside it.
 //!
-//! The three sources, 266 fixtures and 532 compilations between them:
+//! The three sources, 271 fixtures and 542 compilations between them:
 //!
 //! - `tests/test_data/inf/` — the language corpus, every `.inf` in the
-//!   directory: 56.
+//!   directory: 58.
 //! - `tests/test_data/codegen/wasm/` — the canonical paired golden fixtures,
 //!   selected by the rule that a fixture's file stem equals its parent directory
 //!   name: 156. That rule admits both paired layouts, the one with a module
@@ -48,7 +48,7 @@
 //!   whose `use` clauses need a project driver this in-process pipeline does not
 //!   have.
 //! - `tests/test_data/panic_free/` — one minimal program per construct whose
-//!   verdict this sweep is written to pin, 54 of them; nine are stopped by
+//!   verdict this sweep is written to pin, 57 of them; nine are stopped by
 //!   the type checker and one by code generation, which refuses a function
 //!   named with the prefix reserved for the routines it synthesizes. Each is
 //!   a single offence, so that the stage it stops at is attributable to the
@@ -136,7 +136,7 @@ mod gate {
     /// Every `.inf` under `tests/test_data/panic_free/`.
     ///
     /// Most of these name a construct the compiler once had no lowering for and
-    /// has since gained either a lowering or a rule that refuses it. Twenty-six
+    /// has since gained either a lowering or a rule that refuses it. Twenty-eight
     /// run to a module, eighteen are refused by analysis, one is refused by
     /// code generation for a name reserved to the routines it synthesizes, and
     /// nine are stopped by the type checker: one before its rule is reached, the
@@ -408,7 +408,7 @@ mod gate {
             why: "a call to a function returning a `u128` passes a staging region in the \
                   caller's frame and loads both words back, nested or compared, and loads \
                   nothing for a discarded call; the proof build, which the sweep runs too, \
-                  refuses the specification's bare call with P004",
+                  refuses the specification's bare call with P005",
         },
         Shape {
             stem: "wide_integer_local",
@@ -454,8 +454,8 @@ mod gate {
             stem: "wide_integer_uzumaki",
             declared: Module,
             why: "`@` at `u128` is written only in a specification body, which a compile build \
-                  strips; the proof build refuses the binding in the obligation translation, \
-                  and the sweep runs that build too",
+                  strips; the proof build supplies it as two `i64` choice parameters and the \
+                  obligation quantifies both halves, and the sweep runs that build too",
         },
         Shape {
             stem: "wide_integer_operand",
@@ -492,6 +492,26 @@ mod gate {
             declared: Module,
             why: "an `i128` negation subtracts from zero across both words, and its checked \
                   guard traps on `i128::MIN`",
+        },
+        Shape {
+            stem: "wide_integer_spec_shift",
+            declared: Module,
+            why: "a `u128` shift written only in a `forall` body, which a compile build strips; \
+                  the proof build refuses it with P002, and the sweep runs that build too",
+        },
+        Shape {
+            stem: "wide_integer_assume_division",
+            declared: Module,
+            why: "a `u128` remainder written only in a `forall` body's `assume`, which a compile \
+                  build strips; the proof build refuses it with P002, and the sweep runs that \
+                  build too",
+        },
+        Shape {
+            stem: "wide_integer_reach_body",
+            declared: Module,
+            why: "`u128` values written only in an `exists` body, which a compile build strips; \
+                  the proof build refuses the body with one P004, and the sweep runs that \
+                  build too",
         },
         Shape {
             stem: "wide_integer_shift",

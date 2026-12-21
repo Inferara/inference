@@ -59,6 +59,12 @@
 //!   0x09 Defined  term
 //!   0x0A AppOk    symbol_idx:varu32  arg_count:varu32  term * arg_count
 //!   0x0B All      hassert
+//!   0x0C WideDef  wideop:u8  operand operand  term term
+//!                                   -- the out pair: lo, then hi
+//!   0x0D WideDiv  widediv:u8  operand operand  term term  [term term]
+//!                                   -- n, d, then the first witness pair (q,
+//!                                   -- or m for RemS); the second pair (r) is
+//!                                   -- present iff the form is RemU or RemS
 //!
 //! term := tag:u8, then:
 //!   0x00 Const    hconst
@@ -68,10 +74,18 @@
 //!   0x04 Binop    numtype:u8  binop:u8  term term
 //!   0x05 Relop    numtype:u8  relop:u8  term term
 //!   0x06 Cvt      hcvt:u8  term
+//!   0x07 WideRel  widerel:u8  operand operand
 //!
 //! hconst := tag:u8, then:
 //!   0x00 I32      value: signed LEB128 (must fit i32)
 //!   0x01 I64      value: signed LEB128
+//!
+//! operand := tag:u8, then:          -- a 128-bit operand (`HWideOperand`)
+//!   0x00 Pair     term term         -- lo, then hi
+//!   0x01 Const    lo:varu64 hi:varu64
+//!                                   -- the two's-complement bits, low word first
+//!   0x02 Ext      sign:u8  term     -- an i64 term extended
+//!   0x03 Ext32    sign:u8  term     -- an i32 term extended
 //!
 //! numtype:u8   0x00 I32, 0x01 I64
 //! binop:u8     0x00 Add  0x01 Sub  0x02 Mul  0x03 DivS 0x04 DivU 0x05 RemS 0x06 RemU
@@ -79,7 +93,17 @@
 //! relop:u8     0x00 Eq   0x01 Ne   0x02 LtS  0x03 LtU  0x04 GtS  0x05 GtU
 //!              0x06 LeS  0x07 LeU  0x08 GeS  0x09 GeU
 //! hcvt:u8      0x00 WrapI64  0x01 ExtendS  0x02 ExtendU
+//! sign:u8      0x00 unsigned (zero-extend)  0x01 signed (sign-extend)
+//! wideop:u8    0x00 Add  0x01 Sub  0x02 Mul  0x03 And  0x04 Or   0x05 Xor
+//! widerel:u8   0x00 Eq   0x01 Ne   0x02 LtU  0x03 LeU  0x04 GtU  0x05 GeU
+//!              0x06 LtS  0x07 LeS  0x08 GtS  0x09 GeS
+//! widediv:u8   0x00 DivU 0x01 RemU 0x02 DivS 0x03 RemS
 //! ```
+//!
+//! `varu64` is unsigned LEB128 of at most 64 bits. A wide operand's terms sit
+//! one level below the node that holds it, as an operator's operands do; the
+//! terms of the two wide assertion nodes are budgeted from a fresh counter, as
+//! `TermEq`'s are.
 //!
 //! The tag values are stable and part of the format: they follow each enum's
 //! declaration order in [`crate::ir`]. A new constructor therefore appends both
@@ -92,11 +116,13 @@
 //! [`DecodeError::UnknownTermTag`] (a term tag), the section is proof-mode intermediate
 //! data, and recompilation rather than migration is the compatibility story. A
 //! version bump is for a change that reshapes entries the old decoder would
-//! otherwise misread.
+//! otherwise misread. The 128-bit nodes (#559) were added this way: assertion
+//! tags `0x0C`/`0x0D` and term tag `0x07`, at version 2.
 
 use crate::ir::{
     HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HSpecEntry, HSpecMap, HTerm,
-    ReachMeta, SpecKind,
+    HWideBits, HWideDef, HWideDiv, HWideOp, HWideOperand, HWidePair, HWideRel, ReachMeta,
+    SpecKind,
 };
 
 /// Name of the custom WASM section carrying the per-program obligation map.
@@ -347,6 +373,18 @@ fn validate_assert(
             }
             Ok(())
         }
+        HAssert::WideDef(def) => {
+            for t in def.terms() {
+                validate_term(spec, function, t, 1)?;
+            }
+            Ok(())
+        }
+        HAssert::WideDiv(form) => {
+            for t in form.terms() {
+                validate_term(spec, function, t, 1)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -375,6 +413,12 @@ fn validate_term(spec: &str, function: &str, t: &HTerm, depth: usize) -> Result<
             validate_term(spec, function, r, depth + 1)
         }
         HTerm::Cvt(_, operand) => validate_term(spec, function, operand, depth + 1),
+        HTerm::WideRel(_, a, b) => {
+            for t in a.terms().chain(b.terms()) {
+                validate_term(spec, function, t, depth + 1)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -565,6 +609,8 @@ fn decode_assert(r: &mut Reader, symbols: &[String], depth: usize) -> Result<HAs
             HAssert::AppOk(f, decode_args(r, symbols, 1)?)
         }
         0x0B => HAssert::All(Box::new(decode_assert(r, symbols, depth + 1)?)),
+        0x0C => HAssert::WideDef(decode_wide_def(r, symbols)?),
+        0x0D => HAssert::WideDiv(decode_wide_div(r, symbols)?),
         other => return Err(DecodeError::UnknownHassertTag(other)),
     })
 }
@@ -601,8 +647,94 @@ fn decode_term(r: &mut Reader, symbols: &[String], depth: usize) -> Result<HTerm
             let operand = decode_term(r, symbols, depth + 1)?;
             HTerm::Cvt(op, Box::new(operand))
         }
+        0x07 => {
+            let op = decode_wide_rel(r)?;
+            let a = decode_wide_operand(r, symbols, depth)?;
+            let b = decode_wide_operand(r, symbols, depth)?;
+            HTerm::WideRel(op, a, b)
+        }
         other => return Err(DecodeError::UnknownTermTag(other)),
     })
+}
+
+/// Decodes a 128-bit operand held by a node at `depth`; its terms sit one
+/// level below (a wide assertion node passes 0, so they start the fresh term
+/// budget at 1, as `TermEq`'s do).
+fn decode_wide_operand(
+    r: &mut Reader,
+    symbols: &[String],
+    depth: usize,
+) -> Result<HWideOperand, DecodeError> {
+    Ok(match r.read_u8()? {
+        0x00 => {
+            let lo = decode_term(r, symbols, depth + 1)?;
+            let hi = decode_term(r, symbols, depth + 1)?;
+            HWideOperand::pair(lo, hi)
+        }
+        0x01 => {
+            let lo = r.read_u64()?;
+            let hi = r.read_u64()?;
+            HWideOperand::Const(HWideBits::from_words(lo, hi))
+        }
+        0x02 => {
+            let signed = decode_sign(r)?;
+            HWideOperand::ext(signed, decode_term(r, symbols, depth + 1)?)
+        }
+        0x03 => {
+            let signed = decode_sign(r)?;
+            HWideOperand::ext32(signed, decode_term(r, symbols, depth + 1)?)
+        }
+        other => return Err(DecodeError::UnknownWideOperand(other)),
+    })
+}
+
+/// Decodes a witness pair held by a wide assertion node: two terms from a
+/// fresh budget.
+fn decode_wide_pair(r: &mut Reader, symbols: &[String]) -> Result<HWidePair, DecodeError> {
+    let lo = decode_term(r, symbols, 1)?;
+    let hi = decode_term(r, symbols, 1)?;
+    Ok((lo, hi))
+}
+
+// The two wide nodes decode out of line, boxed, so that what they hold never
+// takes space in `decode_assert`'s own frame: that frame is paid once per level
+// of a tree up to `MAX_TREE_DEPTH` deep.
+fn decode_wide_def(r: &mut Reader, symbols: &[String]) -> Result<Box<HWideDef>, DecodeError> {
+    let op = decode_wide_op(r)?;
+    let a = decode_wide_operand(r, symbols, 0)?;
+    let b = decode_wide_operand(r, symbols, 0)?;
+    let out = decode_wide_pair(r, symbols)?;
+    Ok(Box::new(HWideDef { op, a, b, out }))
+}
+
+fn decode_wide_div(r: &mut Reader, symbols: &[String]) -> Result<Box<HWideDiv>, DecodeError> {
+    let form = r.read_u8()?;
+    let operands = |r: &mut Reader| -> Result<_, DecodeError> {
+        let n = decode_wide_operand(r, symbols, 0)?;
+        let d = decode_wide_operand(r, symbols, 0)?;
+        Ok((n, d, decode_wide_pair(r, symbols)?))
+    };
+    Ok(Box::new(match form {
+        0x00 => {
+            let (n, d, q) = operands(r)?;
+            HWideDiv::DivU { n, d, q }
+        }
+        0x01 => {
+            let (n, d, q) = operands(r)?;
+            let r = decode_wide_pair(r, symbols)?;
+            HWideDiv::RemU { n, d, q, r }
+        }
+        0x02 => {
+            let (n, d, q) = operands(r)?;
+            HWideDiv::DivS { n, d, q }
+        }
+        0x03 => {
+            let (n, d, m) = operands(r)?;
+            let r = decode_wide_pair(r, symbols)?;
+            HWideDiv::RemS { n, d, m, r }
+        }
+        other => return Err(DecodeError::UnknownWideDiv(other)),
+    }))
 }
 
 fn decode_args(
@@ -688,6 +820,42 @@ fn decode_cvt(r: &mut Reader) -> Result<HCvt, DecodeError> {
     })
 }
 
+fn decode_sign(r: &mut Reader) -> Result<bool, DecodeError> {
+    match r.read_u8()? {
+        0x00 => Ok(false),
+        0x01 => Ok(true),
+        other => Err(DecodeError::UnknownSignedness(other)),
+    }
+}
+
+fn decode_wide_op(r: &mut Reader) -> Result<HWideOp, DecodeError> {
+    Ok(match r.read_u8()? {
+        0x00 => HWideOp::Add,
+        0x01 => HWideOp::Sub,
+        0x02 => HWideOp::Mul,
+        0x03 => HWideOp::And,
+        0x04 => HWideOp::Or,
+        0x05 => HWideOp::Xor,
+        other => return Err(DecodeError::UnknownWideOp(other)),
+    })
+}
+
+fn decode_wide_rel(r: &mut Reader) -> Result<HWideRel, DecodeError> {
+    Ok(match r.read_u8()? {
+        0x00 => HWideRel::Eq,
+        0x01 => HWideRel::Ne,
+        0x02 => HWideRel::LtU,
+        0x03 => HWideRel::LeU,
+        0x04 => HWideRel::GtU,
+        0x05 => HWideRel::GeU,
+        0x06 => HWideRel::LtS,
+        0x07 => HWideRel::LeS,
+        0x08 => HWideRel::GtS,
+        0x09 => HWideRel::GeS,
+        other => return Err(DecodeError::UnknownWideRel(other)),
+    })
+}
+
 fn resolve_symbol(symbols: &[String], index: u32) -> Result<HFnRef, DecodeError> {
     symbols
         .get(index as usize)
@@ -722,6 +890,16 @@ fn collect_assert_symbols<'a>(a: &'a HAssert, acc: &mut Vec<&'a str>) {
                 collect_term_symbols(arg, acc);
             }
         }
+        HAssert::WideDef(def) => {
+            for t in def.terms() {
+                collect_term_symbols(t, acc);
+            }
+        }
+        HAssert::WideDiv(form) => {
+            for t in form.terms() {
+                collect_term_symbols(t, acc);
+            }
+        }
     }
 }
 
@@ -739,6 +917,11 @@ fn collect_term_symbols<'a>(t: &'a HTerm, acc: &mut Vec<&'a str>) {
             collect_term_symbols(r, acc);
         }
         HTerm::Cvt(_, operand) => collect_term_symbols(operand, acc),
+        HTerm::WideRel(_, a, b) => {
+            for t in a.terms().chain(b.terms()) {
+                collect_term_symbols(t, acc);
+            }
+        }
     }
 }
 
@@ -819,6 +1002,17 @@ fn encode_assert(a: &HAssert, symbols: &[&str], out: &mut Vec<u8>) {
             out.push(0x0B);
             encode_assert(x, symbols, out);
         }
+        HAssert::WideDef(def) => {
+            out.push(0x0C);
+            out.push(wide_op_tag(def.op));
+            encode_wide_operand(&def.a, symbols, out);
+            encode_wide_operand(&def.b, symbols, out);
+            encode_wide_pair(&def.out, symbols, out);
+        }
+        HAssert::WideDiv(form) => {
+            out.push(0x0D);
+            encode_wide_div(form, symbols, out);
+        }
     }
 }
 
@@ -863,6 +1057,59 @@ fn encode_term(t: &HTerm, symbols: &[&str], out: &mut Vec<u8>) {
             out.push(cvt_tag(*op));
             encode_term(operand, symbols, out);
         }
+        HTerm::WideRel(op, a, b) => {
+            out.push(0x07);
+            out.push(wide_rel_tag(*op));
+            encode_wide_operand(a, symbols, out);
+            encode_wide_operand(b, symbols, out);
+        }
+    }
+}
+
+fn encode_wide_operand(operand: &HWideOperand, symbols: &[&str], out: &mut Vec<u8>) {
+    match operand {
+        HWideOperand::Pair(lo, hi) => {
+            out.push(0x00);
+            encode_term(lo, symbols, out);
+            encode_term(hi, symbols, out);
+        }
+        HWideOperand::Const(bits) => {
+            out.push(0x01);
+            write_u64(out, bits.lo());
+            write_u64(out, bits.hi());
+        }
+        HWideOperand::Ext { signed, of } => {
+            out.push(0x02);
+            out.push(u8::from(*signed));
+            encode_term(of, symbols, out);
+        }
+        HWideOperand::Ext32 { signed, of } => {
+            out.push(0x03);
+            out.push(u8::from(*signed));
+            encode_term(of, symbols, out);
+        }
+    }
+}
+
+fn encode_wide_pair((lo, hi): &HWidePair, symbols: &[&str], out: &mut Vec<u8>) {
+    encode_term(lo, symbols, out);
+    encode_term(hi, symbols, out);
+}
+
+fn encode_wide_div(form: &HWideDiv, symbols: &[&str], out: &mut Vec<u8>) {
+    let (tag, first, second) = match form {
+        HWideDiv::DivU { q, .. } => (0x00, q, None),
+        HWideDiv::RemU { q, r, .. } => (0x01, q, Some(r)),
+        HWideDiv::DivS { q, .. } => (0x02, q, None),
+        HWideDiv::RemS { m, r, .. } => (0x03, m, Some(r)),
+    };
+    out.push(tag);
+    let (n, d) = form.operands();
+    encode_wide_operand(n, symbols, out);
+    encode_wide_operand(d, symbols, out);
+    encode_wide_pair(first, symbols, out);
+    if let Some(second) = second {
+        encode_wide_pair(second, symbols, out);
     }
 }
 
@@ -912,6 +1159,32 @@ fn cvt_tag(op: HCvt) -> u8 {
     }
 }
 
+fn wide_op_tag(op: HWideOp) -> u8 {
+    match op {
+        HWideOp::Add => 0x00,
+        HWideOp::Sub => 0x01,
+        HWideOp::Mul => 0x02,
+        HWideOp::And => 0x03,
+        HWideOp::Or => 0x04,
+        HWideOp::Xor => 0x05,
+    }
+}
+
+fn wide_rel_tag(op: HWideRel) -> u8 {
+    match op {
+        HWideRel::Eq => 0x00,
+        HWideRel::Ne => 0x01,
+        HWideRel::LtU => 0x02,
+        HWideRel::LeU => 0x03,
+        HWideRel::GtU => 0x04,
+        HWideRel::GeU => 0x05,
+        HWideRel::LtS => 0x06,
+        HWideRel::LeS => 0x07,
+        HWideRel::GtS => 0x08,
+        HWideRel::GeS => 0x09,
+    }
+}
+
 fn relop_tag(op: HRelop) -> u8 {
     match op {
         HRelop::Eq => 0x00,
@@ -945,6 +1218,10 @@ fn count(len: usize) -> u32 {
 
 fn write_u32(out: &mut Vec<u8>, v: u32) {
     leb128::write::unsigned(out, u64::from(v)).expect("writing to a Vec is infallible");
+}
+
+fn write_u64(out: &mut Vec<u8>, v: u64) {
+    leb128::write::unsigned(out, v).expect("writing to a Vec is infallible");
 }
 
 fn write_i64(out: &mut Vec<u8>, v: i64) {
@@ -998,6 +1275,14 @@ impl<'a> Reader<'a> {
         let value = leb128::read::unsigned(&mut cursor).map_err(|e| map_leb_err(&e))?;
         self.pos += before - cursor.len();
         u32::try_from(value).map_err(|_| DecodeError::IntOverflow)
+    }
+
+    fn read_u64(&mut self) -> Result<u64, DecodeError> {
+        let mut cursor = &self.data[self.pos..];
+        let before = cursor.len();
+        let value = leb128::read::unsigned(&mut cursor).map_err(|e| map_leb_err(&e))?;
+        self.pos += before - cursor.len();
+        Ok(value)
     }
 
     fn read_i64(&mut self) -> Result<i64, DecodeError> {
@@ -1136,6 +1421,16 @@ pub enum DecodeError {
     UnknownRelop(u8),
     #[error("unknown conversion tag {0:#04x}")]
     UnknownCvt(u8),
+    #[error("unknown 128-bit operand tag {0:#04x}")]
+    UnknownWideOperand(u8),
+    #[error("unknown 128-bit operator tag {0:#04x}")]
+    UnknownWideOp(u8),
+    #[error("unknown 128-bit comparison tag {0:#04x}")]
+    UnknownWideRel(u8),
+    #[error("unknown 128-bit division form tag {0:#04x}")]
+    UnknownWideDiv(u8),
+    #[error("unknown signedness tag {0:#04x}")]
+    UnknownSignedness(u8),
     #[error("i32 constant value out of range")]
     ConstOutOfRange,
     #[error("assertion or term nesting exceeds the inference.hspecs depth cap")]
@@ -1265,6 +1560,84 @@ mod tests {
         }
         for op in [HCvt::WrapI64, HCvt::ExtendS, HCvt::ExtendU] {
             a = HAssert::and(a, HAssert::eqz(HTerm::Cvt(op, Box::new(HTerm::Local(0)))));
+        }
+        a = HAssert::and(a, every_wide_node());
+        a
+    }
+
+    /// Every 128-bit node, comparison, operator, division form and operand
+    /// shape, with constants at both ends of the range and on each side of the
+    /// word boundary, and an application inside an operand.
+    fn every_wide_node() -> HAssert {
+        let pair = |lo: u32, hi: u32| HWideOperand::pair(HTerm::LVar(lo), HTerm::Local(hi));
+        let operands = [
+            pair(0, 1),
+            HWideOperand::constant(0),
+            HWideOperand::constant(u128::from(u64::MAX)),
+            HWideOperand::constant(1 << 64),
+            HWideOperand::constant(u128::MAX),
+            HWideOperand::ext(true, HTerm::App(href("callee"), vec![HTerm::Local(2)])),
+            HWideOperand::ext(false, HTerm::Const(HConst::I64(-1))),
+            HWideOperand::ext32(true, HTerm::Local(3)),
+            HWideOperand::ext32(false, HTerm::Const(HConst::I32(-1))),
+        ];
+        let rels = [
+            HWideRel::Eq,
+            HWideRel::Ne,
+            HWideRel::LtU,
+            HWideRel::LeU,
+            HWideRel::GtU,
+            HWideRel::GeU,
+            HWideRel::LtS,
+            HWideRel::LeS,
+            HWideRel::GtS,
+            HWideRel::GeS,
+        ];
+        let ops = [
+            HWideOp::Add,
+            HWideOp::Sub,
+            HWideOp::Mul,
+            HWideOp::And,
+            HWideOp::Or,
+            HWideOp::Xor,
+        ];
+        let out = |lo: u32| (HTerm::LVar(lo), HTerm::LVar(lo + 1));
+        let mut a = HAssert::True;
+        for (i, op) in rels.into_iter().enumerate() {
+            let b = operands[i % operands.len()].clone();
+            let lhs = operands[(i + 3) % operands.len()].clone();
+            a = HAssert::and(a, HAssert::wide_holds(op, lhs, b));
+        }
+        for (i, op) in ops.into_iter().enumerate() {
+            let b = operands[(i + 1) % operands.len()].clone();
+            a = HAssert::and(a, HAssert::wide_def(op, operands[i].clone(), b, out(4)));
+        }
+        let forms = [
+            HWideDiv::DivU {
+                n: operands[0].clone(),
+                d: operands[4].clone(),
+                q: out(6),
+            },
+            HWideDiv::RemU {
+                n: operands[5].clone(),
+                d: operands[0].clone(),
+                q: out(6),
+                r: out(8),
+            },
+            HWideDiv::DivS {
+                n: operands[7].clone(),
+                d: operands[8].clone(),
+                q: out(6),
+            },
+            HWideDiv::RemS {
+                n: operands[3].clone(),
+                d: operands[6].clone(),
+                m: out(6),
+                r: out(8),
+            },
+        ];
+        for form in forms {
+            a = HAssert::and(a, HAssert::wide_div(form));
         }
         a
     }
@@ -1440,14 +1813,15 @@ mod tests {
         assert_eq!(decode(&bytes), Err(DecodeError::TreeTooDeep));
     }
 
-    /// The assertion tag table is closed at the universal binder: the first
-    /// unassigned value must still be a clean rejection, so a payload written by
-    /// a *newer* producer fails loudly here instead of being misparsed.
+    /// The assertion tag table is closed at the 128-bit division form: the
+    /// first unassigned value must still be a clean rejection, so a payload
+    /// written by a *newer* producer fails loudly here instead of being
+    /// misparsed.
     #[test]
     fn rejects_the_first_unassigned_hassert_tag() {
         assert_eq!(
-            decode(&[2, 1, 1, b'f', 1, 1, b'S', 1, 0, 0x00, 0x0C]),
-            Err(DecodeError::UnknownHassertTag(0x0C))
+            decode(&[2, 1, 1, b'f', 1, 1, b'S', 1, 0, 0x00, 0x0E]),
+            Err(DecodeError::UnknownHassertTag(0x0E))
         );
     }
 
@@ -2240,14 +2614,14 @@ mod tests {
         );
     }
 
-    /// The term tag table is closed at the conversion: the first unassigned
-    /// value is a clean rejection, so a payload written by a newer producer
-    /// fails loudly here instead of being misparsed.
+    /// The term tag table is closed at the 128-bit comparison: the first
+    /// unassigned value is a clean rejection, so a payload written by a newer
+    /// producer fails loudly here instead of being misparsed.
     #[test]
     fn rejects_the_first_unassigned_term_tag() {
         assert_eq!(
-            decode(&[2, 1, 1, b'f', 1, 1, b'S', 1, 0, 0x00, 0x09, 0x07]),
-            Err(DecodeError::UnknownTermTag(0x07))
+            decode(&[2, 1, 1, b'f', 1, 1, b'S', 1, 0, 0x00, 0x09, 0x08]),
+            Err(DecodeError::UnknownTermTag(0x08))
         );
     }
 
@@ -2309,5 +2683,681 @@ mod tests {
             decode(&spine_bytes(MAX_TREE_DEPTH)),
             Err(DecodeError::TreeTooDeep)
         );
+    }
+
+    // -- the 128-bit nodes: round trips, wire shape, rejections, depth ------
+
+    const ALL_WIDE_OPS: [HWideOp; 6] = [
+        HWideOp::Add,
+        HWideOp::Sub,
+        HWideOp::Mul,
+        HWideOp::And,
+        HWideOp::Or,
+        HWideOp::Xor,
+    ];
+
+    const ALL_WIDE_RELS: [HWideRel; 10] = [
+        HWideRel::Eq,
+        HWideRel::Ne,
+        HWideRel::LtU,
+        HWideRel::LeU,
+        HWideRel::GtU,
+        HWideRel::GeU,
+        HWideRel::LtS,
+        HWideRel::LeS,
+        HWideRel::GtS,
+        HWideRel::GeS,
+    ];
+
+    /// The 128-bit constants at the edges: both ends of the range, either side
+    /// of the word boundary, and either side of the sign bit.
+    const WIDE_EDGE_CONSTANTS: [u128; 8] = [
+        0,
+        1,
+        u64::MAX as u128,
+        1 << 64,
+        (1 << 64) + 1,
+        (1 << 127) - 1,
+        1 << 127,
+        u128::MAX,
+    ];
+
+    /// One operand of every kind and signedness, each built over a distinct
+    /// term so a decoder that read one operand's terms into another's slot
+    /// would not round-trip.
+    fn every_wide_operand() -> Vec<HWideOperand> {
+        vec![
+            HWideOperand::pair(HTerm::Local(0), HTerm::LVar(1)),
+            HWideOperand::pair(
+                HTerm::Cvt(HCvt::ExtendU, Box::new(HTerm::Local(2))),
+                HTerm::Const(HConst::I64(i64::MIN)),
+            ),
+            HWideOperand::constant(u128::MAX - 1),
+            HWideOperand::ext(true, HTerm::Local(3)),
+            HWideOperand::ext(false, HTerm::LVar(4)),
+            HWideOperand::ext32(true, HTerm::Const(HConst::I32(i32::MIN))),
+            HWideOperand::ext32(false, HTerm::App(href("callee"), vec![HTerm::Local(5)])),
+        ]
+    }
+
+    /// The map holding one universal entry per assertion, in order.
+    fn wide_map(trees: Vec<HAssert>) -> HSpecMap {
+        let entries = trees
+            .into_iter()
+            .enumerate()
+            .map(|(i, tree)| forall(&format!("f{i:03}"), tree))
+            .collect();
+        map_of(vec![("s", entries)])
+    }
+
+    /// The payload of a single universal entry `f` in spec `s` whose tree
+    /// bytes are `tree`.
+    fn single_entry_payload(tree: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![2, 1, 1, b'f', 1, 1, b's', 1, 0, 0x00];
+        bytes.extend_from_slice(tree);
+        bytes
+    }
+
+    /// Every operator against every ordered pair of operand kinds, and every
+    /// comparison likewise: an encode arm that wrote an operand kind's tag or
+    /// its sign byte for another kind, or an operator byte off by one, fails
+    /// the round trip on at least one of the products.
+    #[test]
+    fn every_wide_operator_and_comparison_round_trips_over_every_operand_kind() {
+        let operands = every_wide_operand();
+        let mut trees = Vec::new();
+        for (i, a) in operands.iter().enumerate() {
+            for (j, b) in operands.iter().enumerate() {
+                let op = ALL_WIDE_OPS[(i + j) % ALL_WIDE_OPS.len()];
+                let rel = ALL_WIDE_RELS[(i * 3 + j) % ALL_WIDE_RELS.len()];
+                trees.push(HAssert::wide_def(
+                    op,
+                    a.clone(),
+                    b.clone(),
+                    (HTerm::LVar(7), HTerm::LVar(6)),
+                ));
+                trees.push(HAssert::wide_holds(rel, a.clone(), b.clone()));
+                trees.push(HAssert::wide_fails(rel, b.clone(), a.clone()));
+            }
+        }
+        for op in ALL_WIDE_OPS {
+            for operand in &operands {
+                trees.push(HAssert::wide_def(
+                    op,
+                    operand.clone(),
+                    HWideOperand::constant(3),
+                    (HTerm::LVar(1), HTerm::LVar(0)),
+                ));
+            }
+        }
+        for rel in ALL_WIDE_RELS {
+            for operand in &operands {
+                trees.push(HAssert::wide_holds(
+                    rel,
+                    HWideOperand::constant(0),
+                    operand.clone(),
+                ));
+            }
+        }
+        let map = wide_map(trees);
+        assert_eq!(validate(&map), Ok(()));
+        assert_eq!(decode(&encode(&map)).unwrap(), map);
+    }
+
+    /// The four division forms over every operand kind as dividend and as
+    /// divisor, with witness pairs that are not plain variables, so the
+    /// second witness pair of a remainder form cannot be dropped or swapped
+    /// with the first without the round trip noticing.
+    #[test]
+    fn every_wide_division_form_round_trips_over_every_operand_kind() {
+        let operands = every_wide_operand();
+        let pair = |lo: u32, hi: u32| (HTerm::LVar(lo), HTerm::Local(hi));
+        let mut trees = Vec::new();
+        for n in &operands {
+            for d in &operands {
+                let (n, d) = (n.clone(), d.clone());
+                trees.push(HAssert::wide_div(HWideDiv::DivU {
+                    n: n.clone(),
+                    d: d.clone(),
+                    q: pair(1, 2),
+                }));
+                trees.push(HAssert::wide_div(HWideDiv::RemU {
+                    n: n.clone(),
+                    d: d.clone(),
+                    q: pair(3, 4),
+                    r: (HTerm::Const(HConst::I64(-1)), HTerm::LVar(9)),
+                }));
+                trees.push(HAssert::wide_div(HWideDiv::DivS {
+                    n: n.clone(),
+                    d: d.clone(),
+                    q: pair(5, 6),
+                }));
+                trees.push(HAssert::wide_div(HWideDiv::RemS {
+                    n,
+                    d,
+                    m: pair(7, 8),
+                    r: (
+                        HTerm::App(href("callee"), vec![HTerm::LVar(0)]),
+                        HTerm::LVar(10),
+                    ),
+                }));
+            }
+        }
+        let map = wide_map(trees);
+        assert_eq!(validate(&map), Ok(()));
+        assert_eq!(decode(&encode(&map)).unwrap(), map);
+    }
+
+    /// A 128-bit comparison is a term like any other: it round-trips in every
+    /// position a term can stand in — both sides of a `TermEq`, a typing, a
+    /// `Defined`, an `App` and an `AppOk` argument, both operands of a binop
+    /// and a relop, under a conversion, under every binder and connective —
+    /// and inside a half of another comparison's pair.
+    #[test]
+    fn a_wide_comparison_round_trips_in_every_term_position() {
+        let rel = || {
+            HTerm::wide_rel(
+                HWideRel::LeS,
+                HWideOperand::pair(HTerm::LVar(1), HTerm::LVar(0)),
+                HWideOperand::constant(1 << 127),
+            )
+        };
+        let binop = |l, r| HTerm::Binop(HNumType::I32, HBinop::Xor, Box::new(l), Box::new(r));
+        let relop = |l, r| HTerm::Relop(HNumType::I32, HRelop::GeU, Box::new(l), Box::new(r));
+        let nested = HTerm::wide_rel(
+            HWideRel::Ne,
+            HWideOperand::pair(rel(), HTerm::Local(0)),
+            HWideOperand::ext32(true, rel()),
+        );
+        let trees = vec![
+            HAssert::TermEq(rel(), HTerm::Const(HConst::I32(1))),
+            HAssert::TermEq(HTerm::Const(HConst::I32(1)), rel()),
+            HAssert::HasType(rel(), HNumType::I32),
+            HAssert::Defined(rel()),
+            HAssert::AppOk(href("sink"), vec![HTerm::Local(0), rel()]),
+            HAssert::Defined(HTerm::App(href("callee"), vec![rel(), rel()])),
+            HAssert::nz(binop(rel(), HTerm::Const(HConst::I32(1)))),
+            HAssert::nz(binop(HTerm::Const(HConst::I32(1)), rel())),
+            HAssert::eqz(relop(rel(), HTerm::Local(2))),
+            HAssert::eqz(relop(HTerm::Local(2), rel())),
+            HAssert::Defined(HTerm::Cvt(HCvt::ExtendS, Box::new(rel()))),
+            HAssert::nz(nested.clone()),
+            HAssert::all(HAssert::all(HAssert::imp(
+                HAssert::and(
+                    HAssert::HasType(HTerm::LVar(1), HNumType::I64),
+                    HAssert::HasType(HTerm::LVar(0), HNumType::I64),
+                ),
+                HAssert::or(HAssert::nz(rel()), HAssert::Not(Box::new(HAssert::eqz(rel())))),
+            ))),
+            HAssert::ex(HAssert::ex(HAssert::and(
+                HAssert::nz(nested),
+                HAssert::wide_def(
+                    HWideOp::Mul,
+                    HWideOperand::pair(rel(), rel()),
+                    HWideOperand::ext(false, rel()),
+                    (rel(), HTerm::LVar(0)),
+                ),
+            ))),
+        ];
+        let map = wide_map(trees);
+        assert_eq!(validate(&map), Ok(()));
+        assert_eq!(decode(&encode(&map)).unwrap(), map);
+    }
+
+    /// Every edge constant round-trips in a comparison, a definition and a
+    /// division form, and is written as its low word then its high word,
+    /// each unsigned LEB128 — read back here word by word from the bytes.
+    #[test]
+    fn wide_constants_at_the_edges_round_trip_low_word_first() {
+        for bits in WIDE_EDGE_CONSTANTS {
+            let c = HWideOperand::constant(bits);
+            let map = wide_map(vec![
+                HAssert::wide_holds(HWideRel::Eq, c.clone(), HWideOperand::constant(0)),
+                HAssert::wide_def(
+                    HWideOp::Add,
+                    HWideOperand::constant(0),
+                    c.clone(),
+                    (HTerm::LVar(1), HTerm::LVar(0)),
+                ),
+                HAssert::wide_div(HWideDiv::RemS {
+                    n: c.clone(),
+                    d: c.clone(),
+                    m: (HTerm::LVar(3), HTerm::LVar(2)),
+                    r: (HTerm::LVar(1), HTerm::LVar(0)),
+                }),
+            ]);
+            assert_eq!(decode(&encode(&map)).unwrap(), map, "{bits:#x}");
+
+            let single = map_of(vec![(
+                "s",
+                vec![forall(
+                    "f",
+                    HAssert::Defined(HTerm::wide_rel(
+                        HWideRel::Eq,
+                        c,
+                        HWideOperand::constant(0),
+                    )),
+                )],
+            )]);
+            let bytes = encode(&single);
+            let mut expected = single_entry_payload(&[0x09, 0x07, 0x00, 0x01]);
+            #[allow(clippy::cast_possible_truncation)]
+            for word in [bits as u64, (bits >> 64) as u64] {
+                leb128::write::unsigned(&mut expected, word).unwrap();
+            }
+            expected.extend_from_slice(&[0x01, 0x00, 0x00]);
+            assert_eq!(bytes, expected, "{bits:#x}");
+            assert_eq!(decode(&bytes).unwrap(), single, "{bits:#x}");
+        }
+    }
+
+    /// Pins the bytes of a `WideDef`: tag `0x0C`, the operator byte, both
+    /// operands (a pair, then a constant whose low word takes ten LEB128
+    /// bytes), then the out pair, low half first. The tree reads: `0x0C 0x02`
+    /// is `WideDef` with `Mul`; `0x00 0x02 3 0x01 1` is `Pair(Local 3, LVar
+    /// 1)`; `0x01`, ten bytes of `u64::MAX`, then `0x80 0x01` is the constant
+    /// with `hi = 0x80`; and `0x01 0 0x01 5` is the out pair `(LVar 0, LVar
+    /// 5)`.
+    #[test]
+    fn wide_def_wire_shape_is_exact() {
+        let def = HAssert::wide_def(
+            HWideOp::Mul,
+            HWideOperand::pair(HTerm::Local(3), HTerm::LVar(1)),
+            HWideOperand::Const(HWideBits::from_words(u64::MAX, 0x80)),
+            (HTerm::LVar(0), HTerm::LVar(5)),
+        );
+        let map = map_of(vec![("s", vec![forall("f", def)])]);
+        let bytes = encode(&map);
+        let tree = [
+            0x0C, 0x02, 0x00, 0x02, 3, 0x01, 1, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0x01, 0x80, 0x01, 0x01, 0, 0x01, 5,
+        ];
+        assert_eq!(bytes, single_entry_payload(&tree));
+        assert_eq!(decode(&bytes).unwrap(), map);
+        for (op, byte) in ALL_WIDE_OPS.into_iter().zip(0u8..) {
+            let def = HAssert::wide_def(
+                op,
+                HWideOperand::constant(1),
+                HWideOperand::constant(2),
+                (HTerm::LVar(1), HTerm::LVar(0)),
+            );
+            let bytes = encode(&map_of(vec![("s", vec![forall("f", def)])]));
+            assert_eq!(
+                bytes,
+                single_entry_payload(&[
+                    0x0C, byte, 0x01, 1, 0, 0x01, 2, 0, 0x01, 1, 0x01, 0
+                ]),
+                "{op:?}"
+            );
+        }
+    }
+
+    /// Pins the bytes of each division form: tag `0x0D`, the form byte, the
+    /// dividend, the divisor, the first witness pair, and — for the two
+    /// remainder forms only — the second. The signed remainder's dividend and
+    /// divisor are the two extensions, so the sign byte of each is pinned too.
+    /// Its tree reads: `0x0D 0x03` is `WideDiv` with `RemS`; `0x02 0x01 0x02
+    /// 2` is a signed `Ext` of `Local 2`; `0x03 0x00 0x00 0x00 0x7F` is an
+    /// unsigned `Ext32` of `I32 -1`; then `m = (LVar 3, LVar 2)` and `r =
+    /// (LVar 1, LVar 0)`.
+    #[test]
+    fn wide_division_wire_shape_is_exact() {
+        let rem_s = HAssert::wide_div(HWideDiv::RemS {
+            n: HWideOperand::ext(true, HTerm::Local(2)),
+            d: HWideOperand::ext32(false, HTerm::Const(HConst::I32(-1))),
+            m: (HTerm::LVar(3), HTerm::LVar(2)),
+            r: (HTerm::LVar(1), HTerm::LVar(0)),
+        });
+        let tree = [
+            0x0D, 0x03, 0x02, 0x01, 0x02, 2, 0x03, 0x00, 0x00, 0x00, 0x7F, 0x01, 3, 0x01, 2,
+            0x01, 1, 0x01, 0,
+        ];
+        let map = map_of(vec![("s", vec![forall("f", rem_s)])]);
+        assert_eq!(encode(&map), single_entry_payload(&tree));
+        assert_eq!(decode(&single_entry_payload(&tree)).unwrap(), map);
+
+        let operands = [0x01, 7, 0, 0x01, 9, 0];
+        let first = [0x01, 1, 0x01, 0];
+        let second = [0x01, 3, 0x01, 2];
+        let n = || HWideOperand::constant(7);
+        let d = || HWideOperand::constant(9);
+        let q = || (HTerm::LVar(1), HTerm::LVar(0));
+        let r = || (HTerm::LVar(3), HTerm::LVar(2));
+        for (form, byte, remainder) in [
+            (HWideDiv::DivU { n: n(), d: d(), q: q() }, 0x00, false),
+            (
+                HWideDiv::RemU {
+                    n: n(),
+                    d: d(),
+                    q: q(),
+                    r: r(),
+                },
+                0x01,
+                true,
+            ),
+            (HWideDiv::DivS { n: n(), d: d(), q: q() }, 0x02, false),
+            (
+                HWideDiv::RemS {
+                    n: n(),
+                    d: d(),
+                    m: q(),
+                    r: r(),
+                },
+                0x03,
+                true,
+            ),
+        ] {
+            let mut tree = vec![0x0D, byte];
+            tree.extend_from_slice(&operands);
+            tree.extend_from_slice(&first);
+            if remainder {
+                tree.extend_from_slice(&second);
+            }
+            let map = map_of(vec![("s", vec![forall("f", HAssert::wide_div(form))])]);
+            assert_eq!(encode(&map), single_entry_payload(&tree), "{byte:#x}");
+            assert_eq!(decode(&single_entry_payload(&tree)).unwrap(), map, "{byte:#x}");
+        }
+    }
+
+    /// Pins the bytes of a comparison term: tag `0x07`, the comparison byte
+    /// in upstream's order (the unsigned four before the signed four), then
+    /// both operands.
+    #[test]
+    fn wide_comparison_wire_shape_is_exact() {
+        for (rel, byte) in ALL_WIDE_RELS.into_iter().zip(0u8..) {
+            let tree = HAssert::Defined(HTerm::wide_rel(
+                rel,
+                HWideOperand::pair(HTerm::Local(0), HTerm::Local(1)),
+                HWideOperand::ext32(true, HTerm::LVar(2)),
+            ));
+            let map = map_of(vec![("s", vec![forall("f", tree)])]);
+            let bytes = encode(&map);
+            assert_eq!(
+                bytes,
+                single_entry_payload(&[
+                    0x09, 0x07, byte, 0x00, 0x02, 0, 0x02, 1, 0x03, 0x01, 0x01, 2
+                ]),
+                "{rel:?}"
+            );
+            assert_eq!(decode(&bytes).unwrap(), map, "{rel:?}");
+        }
+    }
+
+    /// A byte past the assigned ones in each of the five new sub-tables is a
+    /// clean rejection naming that table — the first unassigned value and a
+    /// far one: the operator of a `WideDef`, the comparison of a `WideRel`,
+    /// the kind of an operand (in a `WideDef`, a `WideRel` and a `WideDiv`),
+    /// the division form, and the sign byte of either extension.
+    #[test]
+    fn rejects_an_unknown_tag_in_every_wide_sub_table() {
+        for byte in [0x06, 0xFF] {
+            assert_eq!(
+                decode(&single_entry_payload(&[0x0C, byte])),
+                Err(DecodeError::UnknownWideOp(byte))
+            );
+        }
+        for byte in [0x0A, 0x80] {
+            assert_eq!(
+                decode(&single_entry_payload(&[0x09, 0x07, byte])),
+                Err(DecodeError::UnknownWideRel(byte))
+            );
+        }
+        for byte in [0x04, 0x7F] {
+            for prefix in [
+                vec![0x0C, 0x00],
+                vec![0x0C, 0x00, 0x01, 0, 0],
+                vec![0x09, 0x07, 0x00],
+                vec![0x09, 0x07, 0x00, 0x00, 0x02, 0, 0x02, 1],
+                vec![0x0D, 0x00],
+                vec![0x0D, 0x03, 0x01, 0, 0],
+            ] {
+                let mut tree = prefix.clone();
+                tree.push(byte);
+                assert_eq!(
+                    decode(&single_entry_payload(&tree)),
+                    Err(DecodeError::UnknownWideOperand(byte)),
+                    "{prefix:?}"
+                );
+            }
+        }
+        for byte in [0x04, 0xFF] {
+            assert_eq!(
+                decode(&single_entry_payload(&[0x0D, byte])),
+                Err(DecodeError::UnknownWideDiv(byte))
+            );
+        }
+        for byte in [0x02, 0xFF] {
+            for kind in [0x02, 0x03] {
+                assert_eq!(
+                    decode(&single_entry_payload(&[0x09, 0x07, 0x00, kind, byte, 0x02, 0])),
+                    Err(DecodeError::UnknownSignedness(byte)),
+                    "{kind:#x}"
+                );
+            }
+        }
+        for (error, text) in [
+            (DecodeError::UnknownWideOp(0x06), "unknown 128-bit operator tag 0x06"),
+            (DecodeError::UnknownWideRel(0x0A), "unknown 128-bit comparison tag 0x0a"),
+            (DecodeError::UnknownWideOperand(0x04), "unknown 128-bit operand tag 0x04"),
+            (DecodeError::UnknownWideDiv(0x04), "unknown 128-bit division form tag 0x04"),
+            (DecodeError::UnknownSignedness(0x02), "unknown signedness tag 0x02"),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
+    }
+
+    /// A constant word wider than 64 bits is a LEB128 overflow, not a silently
+    /// truncated word.
+    #[test]
+    fn rejects_a_wide_constant_word_past_64_bits() {
+        let mut tree = vec![0x09, 0x07, 0x00, 0x01];
+        tree.extend_from_slice(&[0xFF; 10]);
+        tree.push(0x7F);
+        assert_eq!(decode(&single_entry_payload(&tree)), Err(DecodeError::Leb128));
+        let mut tree = vec![0x09, 0x07, 0x00, 0x01, 0x00];
+        tree.extend_from_slice(&[0x80; 10]);
+        tree.push(0x02);
+        assert_eq!(decode(&single_entry_payload(&tree)), Err(DecodeError::Leb128));
+    }
+
+    /// A payload cut anywhere inside a wide node — in an operator, a
+    /// comparison or a form byte, an operand kind, a sign byte, either word of
+    /// a constant, either half of a pair, the second witness pair of a
+    /// remainder — is reported as truncated, never read past its end and never
+    /// decoded as a shorter tree.
+    #[test]
+    fn rejects_truncation_at_every_byte_inside_a_wide_node() {
+        let trees = [
+            HAssert::wide_def(
+                HWideOp::Xor,
+                HWideOperand::ext(true, HTerm::Local(300)),
+                HWideOperand::constant(u128::MAX),
+                (HTerm::LVar(1), HTerm::LVar(0)),
+            ),
+            HAssert::wide_div(HWideDiv::RemU {
+                n: HWideOperand::pair(HTerm::Local(0), HTerm::Local(1)),
+                d: HWideOperand::ext32(false, HTerm::Const(HConst::I32(-70_000))),
+                q: (HTerm::LVar(3), HTerm::LVar(2)),
+                r: (HTerm::LVar(1), HTerm::LVar(0)),
+            }),
+            HAssert::wide_fails(
+                HWideRel::GtS,
+                HWideOperand::constant(1 << 127),
+                HWideOperand::pair(HTerm::LVar(1), HTerm::LVar(0)),
+            ),
+        ];
+        for tree in trees {
+            let map = map_of(vec![("s", vec![forall("f", tree)])]);
+            let bytes = encode(&map);
+            let header = single_entry_payload(&[]).len();
+            for cut in header..bytes.len() {
+                assert_eq!(
+                    decode(&bytes[..cut]),
+                    Err(DecodeError::Truncated),
+                    "cut at {cut} of {bytes:?}"
+                );
+            }
+            assert_eq!(decode(&bytes).unwrap(), map);
+        }
+    }
+
+    /// The depth budget of the wide nodes, on the decode and the `validate`
+    /// side alike. A comparison's operand terms sit one level below the
+    /// comparison; the terms of a `WideDef`/`WideDiv` start a fresh budget at
+    /// 1, as `TermEq`'s do; and the two wide assertion nodes cost an
+    /// assertion level like any other node. Each is checked at the cap and
+    /// one past it — the decode half past the cap by splicing one more level
+    /// into the at-cap bytes, since `encode` refuses an over-deep tree. Each
+    /// case is the tree at the cap, the same tree one level deeper, the byte
+    /// offset after which one more level can be spliced, and the level
+    /// spliced.
+    #[test]
+    fn wide_nodes_count_depth_levels_on_decode_and_validate() {
+        let cvt_spine = |n: usize, leaf: HTerm| {
+            (0..n).fold(leaf, |acc, _| HTerm::Cvt(HCvt::ExtendS, Box::new(acc)))
+        };
+        let rel_under = |conversions: usize| {
+            HAssert::Defined(cvt_spine(
+                conversions,
+                HTerm::wide_rel(
+                    HWideRel::Eq,
+                    HWideOperand::pair(HTerm::Local(0), HTerm::Local(1)),
+                    HWideOperand::constant(0),
+                ),
+            ))
+        };
+        let def_over = |conversions: usize| {
+            HAssert::wide_def(
+                HWideOp::Add,
+                HWideOperand::constant(0),
+                HWideOperand::ext(false, cvt_spine(conversions, HTerm::Local(0))),
+                (HTerm::LVar(1), HTerm::LVar(0)),
+            )
+        };
+        let div_over = |conversions: usize| {
+            HAssert::wide_div(HWideDiv::RemS {
+                n: HWideOperand::constant(1),
+                d: HWideOperand::constant(1),
+                m: (HTerm::LVar(3), HTerm::LVar(2)),
+                r: (HTerm::LVar(1), cvt_spine(conversions, HTerm::Local(0))),
+            })
+        };
+        let not_spine = |nots: usize, leaf: HAssert| {
+            (0..nots).fold(leaf, |acc, _| HAssert::Not(Box::new(acc)))
+        };
+        let wide_leaf = || def_over(0);
+        let cases: [(HAssert, HAssert, usize, &[u8]); 4] = [
+            (
+                rel_under(MAX_TREE_DEPTH - 2),
+                rel_under(MAX_TREE_DEPTH - 1),
+                1,
+                &[0x06, 0x01],
+            ),
+            (
+                def_over(MAX_TREE_DEPTH - 1),
+                def_over(MAX_TREE_DEPTH),
+                7,
+                &[0x06, 0x01],
+            ),
+            (
+                div_over(MAX_TREE_DEPTH - 1),
+                div_over(MAX_TREE_DEPTH),
+                16,
+                &[0x06, 0x01],
+            ),
+            (
+                not_spine(MAX_TREE_DEPTH - 1, wide_leaf()),
+                not_spine(MAX_TREE_DEPTH, wide_leaf()),
+                0,
+                &[0x02],
+            ),
+        ];
+        for (i, (at_cap, past_cap, splice_at, level)) in cases.into_iter().enumerate() {
+            let at_cap = map_of(vec![("s", vec![forall("f", at_cap)])]);
+            assert_eq!(validate(&at_cap), Ok(()), "case {i}");
+            let bytes = encode(&at_cap);
+            assert_eq!(decode(&bytes).unwrap(), at_cap, "case {i}");
+
+            let past_cap = map_of(vec![("s", vec![forall("f", past_cap)])]);
+            assert_eq!(
+                validate(&past_cap),
+                Err(PayloadError::TreeTooDeep {
+                    spec: "s".to_string(),
+                    function: "f".to_string(),
+                }),
+                "case {i}"
+            );
+            let header = single_entry_payload(&[]).len();
+            let mut deeper = bytes[..header + splice_at].to_vec();
+            deeper.extend_from_slice(level);
+            deeper.extend_from_slice(&bytes[header + splice_at..]);
+            assert_eq!(decode(&deeper), Err(DecodeError::TreeTooDeep), "case {i}");
+        }
+    }
+
+    /// `validate` walks every term of every wide node for the name contract:
+    /// an over-long symbol applied inside an extension, a pair half, a
+    /// comparison operand, a definition's out pair, a division's divisor and
+    /// its second witness pair is reported — and a well-formed wide tree
+    /// with applications in all of those places validates.
+    #[test]
+    fn validate_checks_every_term_of_every_wide_node() {
+        let long = "c".repeat(MAX_NAME_LEN + 1);
+        let call = |name: &str| HTerm::App(HFnRef(name.to_string()), vec![HTerm::Local(0)]);
+        let trees = |name: &str| {
+            vec![
+                HAssert::wide_def(
+                    HWideOp::Or,
+                    HWideOperand::ext(true, call(name)),
+                    HWideOperand::constant(0),
+                    (HTerm::LVar(1), HTerm::LVar(0)),
+                ),
+                HAssert::wide_def(
+                    HWideOp::Or,
+                    HWideOperand::constant(0),
+                    HWideOperand::pair(HTerm::LVar(2), call(name)),
+                    (HTerm::LVar(1), HTerm::LVar(0)),
+                ),
+                HAssert::wide_def(
+                    HWideOp::Or,
+                    HWideOperand::constant(0),
+                    HWideOperand::constant(0),
+                    (HTerm::LVar(1), call(name)),
+                ),
+                HAssert::wide_holds(
+                    HWideRel::LtS,
+                    HWideOperand::constant(0),
+                    HWideOperand::ext32(false, call(name)),
+                ),
+                HAssert::wide_div(HWideDiv::DivU {
+                    n: HWideOperand::constant(1),
+                    d: HWideOperand::pair(call(name), HTerm::Local(1)),
+                    q: (HTerm::LVar(1), HTerm::LVar(0)),
+                }),
+                HAssert::wide_div(HWideDiv::RemU {
+                    n: HWideOperand::constant(1),
+                    d: HWideOperand::constant(1),
+                    q: (HTerm::LVar(3), HTerm::LVar(2)),
+                    r: (call(name), HTerm::LVar(0)),
+                }),
+            ]
+        };
+        for (i, tree) in trees(&long).into_iter().enumerate() {
+            let map = map_of(vec![("s", vec![forall("f", tree)])]);
+            assert_eq!(
+                validate(&map),
+                Err(PayloadError::FunctionSymbol {
+                    spec: "s".to_string(),
+                    symbol: long.clone(),
+                    len: MAX_NAME_LEN + 1,
+                }),
+                "tree {i}"
+            );
+        }
+        let map = wide_map(trees("callee"));
+        assert_eq!(validate(&map), Ok(()));
+        let decoded = decode(&encode(&map)).unwrap();
+        assert_eq!(validate(&decoded), Ok(()));
+        assert_eq!(decoded, map);
     }
 }

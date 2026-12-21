@@ -747,7 +747,9 @@ fn unique_blocks_fixture_states_a_value_and_its_rivals_in_every_obligation() {
             | HAssert::TermEq(_, _)
             | HAssert::HasType(_, _)
             | HAssert::Defined(_)
-            | HAssert::AppOk(_, _) => false,
+            | HAssert::AppOk(_, _)
+            | HAssert::WideDef(_)
+            | HAssert::WideDiv(_) => false,
         }
     }
     let map = proof_hspecs(&read_inf("spec_unique_blocks.inf"));
@@ -783,7 +785,9 @@ fn binds_a_universal(a: &HAssert) -> bool {
         | HAssert::TermEq(_, _)
         | HAssert::HasType(_, _)
         | HAssert::Defined(_)
-        | HAssert::AppOk(_, _) => false,
+        | HAssert::AppOk(_, _)
+        | HAssert::WideDef(_)
+        | HAssert::WideDiv(_) => false,
     }
 }
 
@@ -1030,7 +1034,9 @@ fn holds_anywhere(a: &HAssert, pred: &dyn Fn(&HAssert) -> bool) -> bool {
         | HAssert::TermEq(_, _)
         | HAssert::HasType(_, _)
         | HAssert::Defined(_)
-        | HAssert::AppOk(_, _) => false,
+        | HAssert::AppOk(_, _)
+        | HAssert::WideDef(_)
+        | HAssert::WideDiv(_) => false,
     }
 }
 
@@ -1825,4 +1831,171 @@ fn a_non_constant_index_in_a_reachability_body_still_compiles_in_compile_mode() 
         output.hspecs().is_empty(),
         "compile mode must derive no obligations at all"
     );
+}
+
+/// The payload of the custom section `name` in `wasm`.
+fn custom_section<'a>(wasm: &'a [u8], name: &str) -> &'a [u8] {
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        if let wasmparser::Payload::CustomSection(section) =
+            payload.expect("the module parses")
+            && section.name() == name
+        {
+            return section.data();
+        }
+    }
+    panic!("no `{name}` section")
+}
+
+/// Whether `a` holds a 128-bit node anywhere: a definition, a division form,
+/// or a comparison in any term position.
+fn has_wide_node(a: &HAssert) -> bool {
+    fn term(t: &HTerm) -> bool {
+        match t {
+            HTerm::Const(_) | HTerm::LVar(_) | HTerm::Local(_) => false,
+            HTerm::App(_, args) => args.iter().any(term),
+            HTerm::Binop(_, _, l, r) | HTerm::Relop(_, _, l, r) => term(l) || term(r),
+            HTerm::Cvt(_, operand) => term(operand),
+            HTerm::WideRel(..) => true,
+        }
+    }
+    match a {
+        HAssert::True | HAssert::False => false,
+        HAssert::Not(x) | HAssert::Ex(x) | HAssert::All(x) => has_wide_node(x),
+        HAssert::And(l, r) | HAssert::Imp(l, r) | HAssert::Or(l, r) => {
+            has_wide_node(l) || has_wide_node(r)
+        }
+        HAssert::TermEq(l, r) => term(l) || term(r),
+        HAssert::HasType(t, _) | HAssert::Defined(t) => term(t),
+        HAssert::AppOk(_, args) => args.iter().any(term),
+        HAssert::WideDef(_) | HAssert::WideDiv(_) => true,
+    }
+}
+
+/// Both 128-bit fixtures through the whole compiler: the proof build's
+/// `inference.hspecs` section decodes to exactly the obligations code
+/// generation recorded, passes `validate`, and every obligation in it holds
+/// a 128-bit node but the one that only passes 128-bit arguments; the proof and the executable builds both validate; and
+/// the `.v` imports `WasmVerifier.Wide` and prints the vocabulary each
+/// fixture exists to produce.
+#[test]
+fn the_wide_fixtures_survive_proof_codegen_end_to_end() {
+    for (stem, specs, names) in [
+        (
+            "spec_wide_integers",
+            6,
+            &[
+                "W_def WB_add", "W_def WB_sub", "W_def WB_mul", "W_def WB_and", "W_def WB_or",
+                "W_def WB_xor", "W_div_u", "W_rem_u", "W_div_s", "W_rem_s", "WR_eq", "WR_ne",
+                "WR_ltu", "WR_leu", "WR_gtu", "WR_geu", "WR_lts", "WR_les", "WR_gts", "WR_ges",
+                "W_true (W_rel", "W_const 18446744073709551616", "W_ext SX_U",
+                "W_ext32 SX_S", "W_ext32 SX_U",
+            ][..],
+        ),
+        (
+            "spec_wide_fast_path",
+            2,
+            &["W_def WB_mul", "W_def WB_sub", "W_div_u", "W_rem_u", "W_ext SX_U", "WR_leu"][..],
+        ),
+    ] {
+        let file = format!("{stem}.inf");
+        let proof = crate::rocq_test_support::compile_fixture_output(
+            &file,
+            stem,
+            CompilationMode::Proof,
+        )
+        .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        inf_wasmparser::validate(proof.wasm()).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let section = custom_section(proof.wasm(), inference_hassert::HSPECS_SECTION_NAME);
+        let decoded = inference_hassert::decode(section).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        assert_eq!(&decoded, proof.hspecs(), "{stem}: the section is the recorded map");
+        assert_eq!(inference_hassert::validate(&decoded), Ok(()), "{stem}");
+        let entries: Vec<_> = decoded.values().flatten().collect();
+        assert_eq!(entries.len(), specs, "{stem}");
+        for entry in entries {
+            let applies_only = entry.fn_symbol.0.ends_with(".applied");
+            assert_eq!(
+                has_wide_node(&entry.hassert),
+                !applies_only,
+                "{stem}: `{}` — only the obligation that passes 128-bit values to a function \
+                 and compares nothing 128-bit is without a 128-bit node",
+                entry.fn_symbol.0
+            );
+        }
+
+        let exec = crate::rocq_test_support::compile_fixture_output(
+            &file,
+            stem,
+            CompilationMode::Compile,
+        )
+        .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        inf_wasmparser::validate(exec.wasm()).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        assert!(exec.hspecs().is_empty(), "{stem}: compile mode carries no obligations");
+
+        let v = crate::rocq_test_support::translate(&file, stem, proof.wasm());
+        assert_eq!(
+            v.lines()
+                .filter(|line| line.starts_with("From WasmVerifier Require Import"))
+                .collect::<Vec<_>>(),
+            ["From WasmVerifier Require Import Assertions Verifier Wide."],
+            "{stem}"
+        );
+        for name in names {
+            assert!(v.contains(name), "{stem}: `{name}` is not printed:\n{v}");
+        }
+    }
+}
+
+/// A user function named after a declaration of `WasmVerifier.Wide` reaches
+/// the `.v` escaped, so it cannot shadow the library's `W_def` for the
+/// obligations below it, while one named like the library's vocabulary but
+/// declared nowhere in it — `W_add`, whose operator is the constructor
+/// `WB_add` — reaches it as written; the obligations still print the
+/// library's own `W_def`.
+#[test]
+fn a_user_function_named_w_def_is_escaped_and_w_add_is_not() {
+    let wasm = crate::rocq_test_support::compile_fixture(
+        "spec_wide_integers.inf",
+        "spec_wide_integers",
+        CompilationMode::Proof,
+    );
+    let v = crate::rocq_test_support::translate(
+        "spec_wide_integers.inf",
+        "spec_wide_integers",
+        &wasm,
+    );
+    assert!(v.contains("Definition W_def_ : module_func :="), "{v}");
+    assert!(!v.contains("Definition W_def :"), "{v}");
+    assert!(v.contains("Definition W_add : module_func :="), "{v}");
+    assert!(!v.contains("Definition W_add_ :"), "{v}");
+    assert!(v.contains("(W_def WB_"), "{v}");
+}
+
+/// The panic-free sweep's 128-bit shapes that a proof build refuses reach
+/// that refusal through the whole pipeline, with the rule id their fixture
+/// names and nothing else, while the `@` shape the proof build supplies as
+/// two choices builds; the sweep itself only asks that none of them aborts.
+#[test]
+fn the_panic_free_wide_shapes_reach_their_proof_build_verdicts() {
+    for (stem, rule) in [
+        ("wide_integer_spec_shift", Some("error[P002]")),
+        ("wide_integer_reach_body", Some("error[P004]")),
+        ("wide_integer_result_call", Some("error[P005]")),
+        ("wide_integer_uzumaki", None),
+    ] {
+        let path = get_test_data_path().join("panic_free").join(format!("{stem}.inf"));
+        let source =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let outcome =
+            codegen_with_target_mode_no_analysis(&source, Target::Wasm32, CompilationMode::Proof);
+        match (rule, outcome) {
+            (Some(rule), Err(e)) => {
+                let message = e.to_string();
+                assert_eq!(message.matches("error[P").count(), 1, "{stem}: {message}");
+                assert!(message.contains(rule), "{stem}: {message}");
+            }
+            (None, Ok(output)) => assert_eq!(output.hspecs().len(), 1, "{stem}"),
+            (Some(rule), Ok(_)) => panic!("{stem}: the proof build was to refuse with {rule}"),
+            (None, Err(e)) => panic!("{stem}: the proof build was to succeed: {e}"),
+        }
+    }
 }

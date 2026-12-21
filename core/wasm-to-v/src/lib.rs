@@ -2063,7 +2063,9 @@ mod reachability_emission {
     use super::errors::{ReservedNameOwner, WasmToVError};
     use super::rocq_names::ROCQ_CONTRACT_NAMES;
     use super::wasm_parser::translate_bytes;
-    use inference_hassert::{HAssert, HFnRef, HSpecEntry, HSpecMap, HTerm, ReachMeta, SpecKind};
+    use inference_hassert::{
+        HAssert, HFnRef, HSpecEntry, HSpecMap, HTerm, HWideOperand, HWideRel, ReachMeta, SpecKind,
+    };
     use rustc_hash::{FxHashMap, FxHashSet};
 
     fn exists_entry(symbol: &str, entry_arity: u32, visible_locs: Vec<u32>) -> HSpecEntry {
@@ -2241,15 +2243,31 @@ mod reachability_emission {
             .collect()
     }
 
+    /// A universal obligation that compares two 128-bit values.
+    fn wide_entry(symbol: &str) -> HSpecEntry {
+        HSpecEntry::new(
+            HFnRef(symbol.to_string()),
+            HAssert::wide_holds(
+                HWideRel::LtU,
+                HWideOperand::pair(HTerm::Local(0), HTerm::Local(1)),
+                HWideOperand::constant(5),
+            ),
+            SpecKind::Forall,
+        )
+    }
+
     /// Every library the contract list is grouped by is imported under that
     /// logical path, and exactly the libraries
-    /// `ReservedNameOwner::is_imported_conditionally` names wait for a
-    /// reachability obligation, of either kind. The reserved-module-name
-    /// diagnostics say the generated file imports a contract library on the
-    /// strength of this, and qualify the claim with that method's answer.
+    /// `ReservedNameOwner::is_imported_conditionally` names wait for an
+    /// obligation that needs them: `WasmVerifier.Exists` for a reachability
+    /// obligation, of either kind, and `WasmVerifier.Wide` for an obligation
+    /// over a 128-bit integer — each for its own obligation and neither for the
+    /// other's. The reserved-module-name diagnostics say the generated file
+    /// imports a contract library on the strength of this, and qualify the
+    /// claim with that method's answer.
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn every_contract_library_is_imported_and_only_exists_waits_for_an_obligation() {
+    fn every_contract_library_is_imported_and_only_exists_and_wide_wait_for_an_obligation() {
         let contract: FxHashSet<String> = ROCQ_CONTRACT_NAMES
             .iter()
             .map(|&(library, _)| library.to_string())
@@ -2260,10 +2278,19 @@ mod reachability_emission {
             .filter(|&library| !ReservedNameOwner::Contract { library }.is_imported_conditionally())
             .map(str::to_string)
             .collect();
+        let with = |library: &str| -> FxHashSet<String> {
+            let mut libraries = unconditional.clone();
+            libraries.insert(library.to_string());
+            libraries
+        };
+        let conditional: FxHashSet<String> = contract.difference(&unconditional).cloned().collect();
         assert_eq!(
-            contract.len() - unconditional.len(),
-            1,
-            "exactly one contract library is imported conditionally",
+            conditional,
+            FxHashSet::from_iter([
+                "WasmVerifier.Exists".to_string(),
+                "WasmVerifier.Wide".to_string(),
+            ]),
+            "exactly the reachability and the 128-bit libraries are imported conditionally",
         );
 
         let plain = translate(
@@ -2275,7 +2302,7 @@ mod reachability_emission {
         assert_eq!(
             imported_libraries(&plain),
             unconditional,
-            "a module without a reachability obligation imports every other library:\n{plain}",
+            "a module without obligations imports every unconditional library:\n{plain}",
         );
 
         for (kind, entry) in [
@@ -2293,10 +2320,98 @@ mod reachability_emission {
             });
             assert_eq!(
                 imported_libraries(&reaching),
-                contract,
-                "a module with a `{kind}` obligation imports every library:\n{reaching}",
+                with("WasmVerifier.Exists"),
+                "a module with a `{kind}` obligation imports `Exists` and not `Wide`:\n{reaching}",
             );
         }
+
+        let (spec_funcs, hspecs) = spec_maps("Wide", vec![1], vec![wide_entry("probe")]);
+        let wide = translate(
+            "(module (func $exec) (func $probe (param i32)))",
+            &spec_funcs,
+            &hspecs,
+        )
+        .expect("a module with a 128-bit obligation translates");
+        assert_eq!(
+            imported_libraries(&wide),
+            with("WasmVerifier.Wide"),
+            "a module with a 128-bit obligation imports `Wide` and not `Exists`:\n{wide}",
+        );
+
+        let (spec_funcs, hspecs) = spec_maps(
+            "Both",
+            vec![1, 2],
+            vec![exists_entry("probe", 0, vec![0]), wide_entry("wide")],
+        );
+        let both = translate(
+            "(module (func $exec) (func $probe (param i32)) (func $wide))",
+            &spec_funcs,
+            &hspecs,
+        )
+        .expect("a module with both obligations translates");
+        assert_eq!(
+            imported_libraries(&both),
+            contract,
+            "a module with both obligations imports every library:\n{both}",
+        );
+        assert!(
+            both.contains("From WasmVerifier Require Import Assertions Verifier Exists Wide.\n"),
+            "the conditional imports join the line in a fixed order:\n{both}",
+        );
+    }
+
+    /// The ` Wide` import costs a module nothing else: the same module with a
+    /// one-word obligation in place of the 128-bit one prints the import line
+    /// it always had, byte for byte, and the two outputs differ in exactly two
+    /// lines — that import line and the obligation's own body.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_wide_import_changes_only_the_import_line() {
+        let narrow_entry = HSpecEntry::new(
+            HFnRef("probe".to_string()),
+            HAssert::Defined(HTerm::Local(0)),
+            SpecKind::Forall,
+        );
+        let module = "(module (func $exec) (func $probe (param i32)))";
+        let (spec_funcs, hspecs) = spec_maps("Wide", vec![1], vec![narrow_entry]);
+        let narrow = translate(module, &spec_funcs, &hspecs).expect("a narrow module translates");
+        let (spec_funcs, hspecs) = spec_maps("Wide", vec![1], vec![wide_entry("probe")]);
+        let wide = translate(module, &spec_funcs, &hspecs).expect("a wide module translates");
+
+        let import = "From WasmVerifier Require Import Assertions Verifier";
+        assert_eq!(
+            narrow.lines().filter(|l| l.starts_with(import)).collect::<Vec<_>>(),
+            [format!("{import}.")],
+            "{narrow}"
+        );
+        assert_eq!(
+            wide.lines().filter(|l| l.starts_with(import)).collect::<Vec<_>>(),
+            [format!("{import} Wide.")],
+            "{wide}"
+        );
+        let (narrow_lines, wide_lines): (Vec<&str>, Vec<&str>) =
+            (narrow.lines().collect(), wide.lines().collect());
+        assert_eq!(narrow_lines.len(), wide_lines.len(), "{narrow}\n---\n{wide}");
+        let differing: Vec<(&str, &str)> = narrow_lines
+            .iter()
+            .zip(&wide_lines)
+            .filter(|(n, w)| n != w)
+            .map(|(n, w)| (*n, *w))
+            .collect();
+        assert_eq!(
+            differing,
+            [
+                (
+                    format!("{import}.").as_str(),
+                    format!("{import} Wide.").as_str()
+                ),
+                (
+                    "  HA_defined (T_local 0%N).",
+                    "  W_true (W_rel WR_ltu (T_local 0%N, T_local 1%N) (W_const 5)).",
+                ),
+            ],
+            "{narrow}\n---\n{wide}"
+        );
     }
 
     /// A forall-only module keeps its pre-reachability output: the preamble

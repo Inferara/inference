@@ -1,0 +1,113 @@
+// 128-bit integers in `forall` specifications (#559). A 128-bit value is two
+// quantified `i64` leaves, low half first, both typed; every operator result is
+// pinned to a fresh typed witness pair, so every operand an obligation prints
+// is a leaf. Together the obligations below print every name of
+// `WasmVerifier.Wide` the translation can produce.
+//
+// Every claim is true of the wrapping arithmetic an obligation denotes, and
+// the signed division sits under the guard that excludes both of its traps.
+const MIN: i128 = -170141183460469231731687303715884105727 - 1;
+const LIMITS: [u128; 2] = [1, 18446744073709551616];
+
+struct Ledger {
+  total: u128;
+  count: u32;
+}
+
+// A 128-bit argument is two WebAssembly parameters, low half first, so the
+// application of `pick` takes three terms.
+fn pick(a: u128, k: i32) -> i32 {
+  return k;
+}
+
+// `W_def` is declared by `WasmVerifier.Wide`, which this `.v` imports because
+// its obligations print wide names; a definition under that name would shadow
+// the library's for every obligation below it, so it must reach the `.v`
+// escaped. `W_add` is not a name the library declares (the operator is the
+// constructor `WB_add`), so it reaches the `.v` as written.
+fn W_def(x: i32) -> i32 {
+  return x;
+}
+
+fn W_add(x: i32) -> i32 {
+  return W_def(x);
+}
+
+spec Wide {
+  // `+ - * & | ^`, `/` and `%`, unsigned, and the six unsigned comparisons.
+  fn unsigned_ops(a: u128, b: u128) forall {
+    assert((a & b) <= (a | b));
+    assert(((a ^ b) | (a & b)) == (a | b));
+    assert((a + b) - b == a);
+    assert(a * 1 == a);
+    assert(a + 1 > a || a == 340282366920938463463374607431768211455);
+    assume {
+      assert(b != 0);
+    }
+    assert(a % b < b);
+    assert(a / b <= a);
+    assert(a >= a % b);
+  }
+
+  // The signed forms, under the guard that keeps both of them defined.
+  fn signed_ops(n: i128, d: i128) forall {
+    assume {
+      assert(d != 0);
+      assert(!(n == MIN && d == -1));
+    }
+    assert((n / d) * d + n % d == n);
+    assert(n - 1 < n || n == MIN);
+    assert(~n == -n - 1);
+    assert(n <= n && n >= n);
+    assert(n + 1 > n || n == MIN - 1);
+  }
+
+  // Conversions into and out of 128 bits, from both machine classes.
+  fn conversions(x: u64, y: i32, z: u8) forall {
+    assert(((x as u128) as u64) == x);
+    assert((y as i128) < 2147483648);
+    assert((z as u128) <= 255);
+    let w: i128 = x as i128;
+    assert(w >= 0);
+    let square: u128 = (x as u128) * (x as u128);
+    assert((square as u8) == (((x as u128) * (x as u128)) as u8));
+  }
+
+  // A struct field, an array element, a drawn array, a constant array and a
+  // branch on a 128-bit comparison.
+  fn aggregates(l: Ledger, v: [u128; 2]) forall {
+    assert((l.total & v[1]) <= l.total);
+    let pair: [i128; 2] = @;
+    assert(pair[0] - pair[0] == 0);
+    assert(LIMITS[1] > LIMITS[0]);
+    if l.total == v[0] {
+      assert(l.total - v[0] == 0);
+    } else {
+      assert(l.total != v[0]);
+    }
+  }
+
+  // A 128-bit argument of an applied function: a pair of slots, a constant,
+  // an extension and an anonymous `@`.
+  fn applied(a: u128, x: u64, k: i32) forall {
+    assert(pick(a, k) == k);
+    assert(pick(5, k) == pick(x as u128, k));
+    assert(pick(@, k) == k);
+  }
+
+  // 128-bit values under an existential and a nested universal block.
+  fn nested(a: u64) forall {
+    exists {
+      let q: u128 = @;
+      assert(q == (a as u128) + 1);
+      forall {
+        let r: u128 = @;
+        assert(r + q == q + r);
+      }
+    }
+  }
+}
+
+pub fn main() -> i32 {
+  return W_add(pick(7, 0));
+}
