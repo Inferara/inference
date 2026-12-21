@@ -1081,7 +1081,8 @@ pub(crate) fn emit_shift_count_mask(func: &mut Function, kind: &TypeInfoKind) ->
             func.instruction(&Instruction::I32And);
             true
         }
-        // A 128-bit shift is refused before its count is lowered.
+        // A 128-bit shift never asks: its two-word sequence reduces the count
+        // itself.
         NumberType::I32
         | NumberType::U32
         | NumberType::I64

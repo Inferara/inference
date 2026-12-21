@@ -1,2 +1,2 @@
-// A `u128` shifted left: 128-bit shifts have no lowering yet.
+// A `u128` shifted left: the bits of the low word move into the high one.
 pub fn f(x: u64) -> bool { return (x as u128 << 64) == 0; }

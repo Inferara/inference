@@ -1,2 +1,2 @@
-// The negation of an `i128`: 128-bit arithmetic has no lowering yet.
+// The negation of an `i128`, guarded: it subtracts from zero across both words.
 pub fn f(x: i64) -> bool { return -(x as i128) == 0; }

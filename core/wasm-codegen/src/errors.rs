@@ -424,8 +424,9 @@ pub(crate) enum CodegenError {
     /// is well-typed and passes analysis, so the refusal here is the
     /// diagnostic its author sees. A 128-bit value is lowered as two `i64`
     /// words almost everywhere — a local, a parameter, a field or element, a
-    /// constant, an `@`, a comparison, a bitwise operator and a conversion —
-    /// and [`WideIntegerSite`] names the uses that are still refused.
+    /// constant, an `@`, a comparison, a sum, a difference, a negation, a
+    /// shift, a bitwise operator and a conversion — and [`WideIntegerSite`]
+    /// names the uses that are still refused.
     #[error(
         "{}:{}: {}",
         .location.start_line,
@@ -442,8 +443,8 @@ pub(crate) enum CodegenError {
 /// A use of a 128-bit integer that code generation refuses, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WideIntegerSite {
-    /// An arithmetic or shift operator, spelled as the source spells it: `+`,
-    /// `-`, `*`, `/`, `%`, `<<`, `>>`, or `-` for the unary negation.
+    /// A multiplication, division or remainder operator, spelled as the
+    /// source spells it: `*`, `/` or `%`.
     Operator(&'static str),
     /// An `external fn` parameter or result holding one, directly or as an
     /// array element or a struct field.
@@ -456,9 +457,10 @@ impl WideIntegerSite {
         match self {
             WideIntegerSite::Operator(operator) => format!(
                 "the operator `{operator}` on `{ty}` cannot be lowered to WebAssembly yet: a \
-                 128-bit value can be stored, passed, returned, compared, combined with `&`, \
-                 `|`, `^` and `~`, and converted with `as`, but its arithmetic and shifts are \
-                 not implemented — tracked under issue #559"
+                 128-bit value can be stored, passed, returned, compared, added, subtracted, \
+                 negated, shifted, combined with `&`, `|`, `^` and `~`, and converted with \
+                 `as`, but its multiplication, division and remainder are not implemented — \
+                 tracked under issue #559"
             ),
             WideIntegerSite::ExternSignature => format!(
                 "`{ty}` cannot appear in an `external fn` signature yet, directly or inside an \

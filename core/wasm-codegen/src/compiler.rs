@@ -1095,7 +1095,7 @@ impl Compiler {
     }
 
     /// Records the refusal of `operator` on the 128-bit type `number`, written
-    /// at `location`: the arithmetic and shift operators have no two-word
+    /// at `location`: multiplication, division and remainder have no two-word
     /// lowering yet.
     fn refuse_wide_operator(
         &mut self,
@@ -2980,15 +2980,16 @@ impl Compiler {
             self.arith_mode.is_empty(),
             "a body's guard scratch is reserved outside every annotation"
         );
+        let guard_demand = self.body_guard_scratch_demand(arena, body_id, ctx);
         let guard_pool = GuardScratchPool::reserve(
-            self.body_guard_scratch_demand(arena, body_id, ctx),
+            guard_demand,
             local_idx
                 + u32::from(has_frame)
                 + u32::from(self.bounds_check_scratch_local.is_some())
                 + u32::from(self.narrow_div_scratch_local.is_some()),
         );
         local_declarations.extend(guard_pool.declarations());
-        if guard_pool.len() > 0 {
+        if guard_demand.guards_any() {
             self.guarded_func_indices.push(self.func_idx);
             if let Some(key) = &self.current_fn_key {
                 self.guarded_functions.insert(key.clone());
@@ -3000,14 +3001,19 @@ impl Compiler {
         // sequence that writes it — a store, a load, an operator, a conversion
         // to or from 128 bits — lowers an expression of a 128-bit type, so the
         // scan asks exactly that of every expression. It sits after every other
-        // reservation, so a body that lowers none stays byte-identical.
+        // reservation, so a body that lowers none stays byte-identical. The
+        // guards of 128-bit arithmetic borrow it too; each guards an expression
+        // of a 128-bit type, so the first scan already answers yes for them,
+        // and asking the guard demand as well keeps the reservation tied to the
+        // classifier the guards are emitted by.
         let wide_scratch_base = local_idx
             + u32::from(has_frame)
             + u32::from(self.bounds_check_scratch_local.is_some())
             + u32::from(self.narrow_div_scratch_local.is_some())
             + guard_pool.len();
-        self.wide_scratch = Self::body_lowers_wide_value(arena, body_id, ctx)
-            .then(|| WideScratch::at(wide_scratch_base));
+        let lowers_wide_value = guard_demand.borrows_wide_scratch()
+            || Self::body_lowers_wide_value(arena, body_id, ctx);
+        self.wide_scratch = lowers_wide_value.then(|| WideScratch::at(wide_scratch_base));
         let wide_scratch_locals = self.wide_scratch.map_or(0, |_| {
             local_declarations.extend(WideScratch::declarations());
             WideScratch::LOCALS
@@ -7413,10 +7419,13 @@ impl Compiler {
     /// Emits the overflow guard for one effectively-checked operator.
     ///
     /// The scratch comes from the function's pool, reserved before the body by
-    /// the same classifier that chose this guard. A pool without slots for this
-    /// guard's width class is therefore not a program to keep compiling but a
+    /// the same classifier that chose this guard; a 128-bit row is lent the
+    /// function's 128-bit scratch by the pool, which lends it only when that
+    /// scan demanded a 128-bit row. A pool with no scratch for this guard's
+    /// width class is therefore not a program to keep compiling but a
     /// contradiction between the two, and it would show up as a guard writing a
-    /// local belonging to something else.
+    /// local belonging to something else, or as a guarded function missing
+    /// from `inference.checked`.
     ///
     /// The block depth travels in and out by value because the guard needs the
     /// function and the depth at once: the sequences balance every `if` they
@@ -7436,10 +7445,13 @@ impl Compiler {
         // guard it does not carry, which is the one outcome this phase exists to
         // prevent. A caller downstream would then read that claim and let a
         // reachability specification through over a body that wraps.
-        let scratch = self.overflow_guard_pool.scratch(kind).expect(
-            "overflow-guard scratch must be reserved: body_guard_scratch_demand asks the same \
-             classifier that chose this guard",
-        );
+        let scratch = self
+            .overflow_guard_pool
+            .scratch(kind, self.wide_scratch)
+            .expect(
+                "overflow-guard scratch must be reserved: body_guard_scratch_demand asks the \
+                 same classifier that chose this guard",
+            );
         let mut depth = self.loop_ctx.wasm_block_depth;
         overflow_guard::emit(self.func(), &mut depth, kind, scratch);
         self.loop_ctx.wasm_block_depth = depth;
@@ -8112,10 +8124,15 @@ impl Compiler {
     }
 
     /// Lowers a binary expression with a 128-bit operand: a comparison, which
-    /// leaves an `i32` truth value, or a bitwise operator, which leaves the two
-    /// words of its result.
+    /// leaves an `i32` truth value, or a sum, a difference, a shift or a
+    /// bitwise operator, which leaves the two words of its result.
     ///
-    /// The arithmetic operators and the shifts are refused, and so is an
+    /// A sum and a difference are governed like their narrower kin: in checked
+    /// mode the overflow guard emits the two-word operation itself, with its
+    /// test, and in wrapping mode the bare sequence is the operator. A shift is
+    /// governed by neither mode, and takes its count modulo 128.
+    ///
+    /// Multiplication, division and remainder are refused, and so is an
     /// operator whose other operand is not of the same 128-bit type, which the
     /// type checker does not let through; both are refused before either
     /// operand is lowered.
@@ -8140,8 +8157,6 @@ impl Compiler {
             .expect("the caller dispatches here only for a 128-bit operand");
         let location = arena[expr_id].location;
         let refused_symbol = match op {
-            OperatorKind::Add => Some("+"),
-            OperatorKind::Sub => Some("-"),
             OperatorKind::Mul => Some("*"),
             OperatorKind::Div => Some("/"),
             OperatorKind::Mod => Some("%"),
@@ -8149,12 +8164,14 @@ impl Compiler {
                 self.refuse_pow_operator(location);
                 return;
             }
-            OperatorKind::Shl => Some("<<"),
-            OperatorKind::Shr => Some(">>"),
             OperatorKind::And | OperatorKind::Or => {
                 unreachable!("`&&`/`||` lower via the short-circuit path")
             }
-            OperatorKind::Eq
+            OperatorKind::Add
+            | OperatorKind::Sub
+            | OperatorKind::Shl
+            | OperatorKind::Shr
+            | OperatorKind::Eq
             | OperatorKind::Ne
             | OperatorKind::Lt
             | OperatorKind::Le
@@ -8182,6 +8199,18 @@ impl Compiler {
         self.lower_expression(arena, right, ctx, None);
         let scratch = self.wide_scratch();
         let signed = !Self::is_unsigned_type(&left_kind);
+        if matches!(op, OperatorKind::Add | OperatorKind::Sub) {
+            cov_mark::hit!(wasm_codegen_wide_add_sub);
+            // A guard emits the sequence it checks, so a guarded operator has
+            // nothing left to emit; at 128 bits every row of these two does.
+            match Self::node_guard_kind(ctx, expr_id, self.effective_arith_mode()) {
+                Some(kind) if kind.replaces_the_operation() => self.emit_overflow_guard(kind),
+                Some(kind) => unreachable!("{kind:?} does not emit the operation it checks"),
+                None if matches!(op, OperatorKind::Add) => wide::emit_add(self.func(), scratch),
+                None => wide::emit_sub(self.func(), scratch),
+            }
+            return;
+        }
         let func = self.func();
         match op {
             OperatorKind::Eq => wide::emit_equality(func, scratch, false),
@@ -8193,14 +8222,25 @@ impl Compiler {
             OperatorKind::BitAnd => wide::emit_bitwise(func, scratch, wide::Bitwise::And),
             OperatorKind::BitOr => wide::emit_bitwise(func, scratch, wide::Bitwise::Or),
             OperatorKind::BitXor => wide::emit_bitwise(func, scratch, wide::Bitwise::Xor),
+            OperatorKind::Shl => {
+                cov_mark::hit!(wasm_codegen_wide_shift);
+                wide::emit_shift(func, scratch, wide::Shift::Left);
+            }
+            OperatorKind::Shr => {
+                cov_mark::hit!(wasm_codegen_wide_shift);
+                let shift = if signed {
+                    wide::Shift::RightArithmetic
+                } else {
+                    wide::Shift::RightLogical
+                };
+                wide::emit_shift(func, scratch, shift);
+            }
             OperatorKind::Add
             | OperatorKind::Sub
             | OperatorKind::Mul
             | OperatorKind::Div
             | OperatorKind::Mod
             | OperatorKind::Pow
-            | OperatorKind::Shl
-            | OperatorKind::Shr
             | OperatorKind::And
             | OperatorKind::Or => unreachable!("refused or dispatched above"),
         }
@@ -8450,7 +8490,9 @@ impl Compiler {
     }
 
     /// Lowers a prefix unary operator on a 128-bit operand of type `kind`: `~`
-    /// complements each word, and `-` is refused before its operand is lowered.
+    /// complements each word, and `-` subtracts from zero across both words,
+    /// followed in checked mode by its guard, a post-check like the narrower
+    /// negations'.
     fn lower_wide_prefix_unary(
         &mut self,
         arena: &AstArena,
@@ -8463,8 +8505,14 @@ impl Compiler {
         let number = Self::wide_number(kind).expect("the caller dispatches only a 128-bit type");
         match op {
             UnaryOperatorKind::Neg => {
-                cov_mark::hit!(wasm_codegen_wide_operator_rejected);
-                self.refuse_wide_operator(number, "-", arena[pue_expr_id].location);
+                cov_mark::hit!(wasm_codegen_wide_negation);
+                let guard = Self::node_guard_kind(ctx, pue_expr_id, self.effective_arith_mode());
+                self.lower_expression(arena, inner_expr_id, ctx, None);
+                let scratch = self.wide_scratch();
+                wide::emit_negate(self.func(), scratch);
+                if let Some(row) = guard {
+                    self.emit_overflow_guard(row);
+                }
             }
             UnaryOperatorKind::BitNot => {
                 cov_mark::hit!(wasm_codegen_emit_unary_bitnot);

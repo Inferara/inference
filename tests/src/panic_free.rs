@@ -36,23 +36,23 @@
 //! missing; [`gate::every_panic_free_fixture_is_listed`] closes it in both
 //! directions so a file cannot escape the table by being added beside it.
 //!
-//! The three sources, 257 fixtures and 514 compilations between them:
+//! The three sources, 261 fixtures and 522 compilations between them:
 //!
 //! - `tests/test_data/inf/` — the language corpus, every `.inf` in the
 //!   directory: 55.
 //! - `tests/test_data/codegen/wasm/` — the canonical paired golden fixtures,
 //!   selected by the rule that a fixture's file stem equals its parent directory
-//!   name: 151. That rule admits both paired layouts, the one with a module
+//!   name: 155. That rule admits both paired layouts, the one with a module
 //!   directory above the fixture directory and the flat one without, and the 22
 //!   files it excludes are exactly the multi-file project trees under `src/`,
 //!   whose `use` clauses need a project driver this in-process pipeline does not
 //!   have.
 //! - `tests/test_data/panic_free/` — one minimal program per construct whose
 //!   verdict this sweep is written to pin, 51 of them; eight are stopped by
-//!   the type checker and three by code generation, which refuses 128-bit
-//!   arithmetic and shifts until their lowering exists (#559). Each
-//!   is a single offence, so that the stage it stops at is attributable to the
-//!   construct it is named for.
+//!   the type checker and one by code generation, which refuses 128-bit
+//!   multiplication, division and remainder until their lowering exists
+//!   (#559). Each is a single offence, so that the stage it stops at is
+//!   attributable to the construct it is named for.
 //!
 //! ## The single-offence constraint
 //!
@@ -101,10 +101,10 @@ mod gate {
     /// analysis rule, and analysis runs first, so no such fixture can reach a
     /// code generation refusal — the backstop behind each rule is pinned by the
     /// negative codegen tests, which skip analysis in order to get to it. The
-    /// 128-bit integers are the exception: their arithmetic and shifts are
-    /// valid programs that pass analysis, and code generation is the stage
-    /// that refuses them, because the two-word lowering does not cover those
-    /// yet (#559).
+    /// 128-bit integers are the exception: their multiplication, division and
+    /// remainder are valid programs that pass analysis, and code generation is
+    /// the stage that refuses them, because the two-word lowering does not
+    /// cover those yet (#559).
     #[derive(Debug, Clone, Copy)]
     enum Declared {
         /// The construct has a lowering: the pipeline runs to a module.
@@ -463,24 +463,20 @@ mod gate {
                 refusal: "the operator `*` on `u128` cannot be lowered to WebAssembly yet",
                 at: "3:35",
             },
-            why: "128-bit arithmetic has no lowering yet, so a `u128` product is refused at \
-                  the operator, ahead of its two converted operands",
+            why: "128-bit multiplication has no lowering yet, so a `u128` product is refused \
+                  at the operator, ahead of its two converted operands",
         },
         Shape {
             stem: "wide_integer_negation",
-            declared: WideIntegerRefused {
-                refusal: "the operator `-` on `i128` cannot be lowered to WebAssembly yet",
-                at: "2:35",
-            },
-            why: "128-bit arithmetic has no lowering yet, negation included",
+            declared: Module,
+            why: "an `i128` negation subtracts from zero across both words, and its checked \
+                  guard traps on `i128::MIN`",
         },
         Shape {
             stem: "wide_integer_shift",
-            declared: WideIntegerRefused {
-                refusal: "the operator `<<` on `u128` cannot be lowered to WebAssembly yet",
-                at: "2:36",
-            },
-            why: "128-bit shifts have no lowering yet",
+            declared: Module,
+            why: "a `u128` shift picks between its two cross-word candidates with `select`, \
+                  taking the count modulo 128",
         },
     ];
 

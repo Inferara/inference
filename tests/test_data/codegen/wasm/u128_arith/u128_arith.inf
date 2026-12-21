@@ -1,0 +1,170 @@
+// `u128` arithmetic: `+` and `-` checked and wrapping, `<<` and `>>`, nested
+// and mixed with each other and with the bitwise operators, and applied to
+// values read from parameters, module constants, literals, struct fields,
+// array elements and call results.
+//
+// Nothing here is annotated `checked(...)`: the plain spelling carries the
+// overflow guard, and `wrapping(...)` is what the modular rows say. A function
+// returning a `u128` hands it back through a result pointer; the projections
+// return one word as a `u64`.
+
+const BIG: u128 = 18446744073709551616;
+const MAX: u128 = 340282366920938463463374607431768211455;
+
+struct Wallet {
+    id: i32;
+    funds: u128;
+    spent: u128;
+
+    fn total(self) -> u128 {
+        return self.funds + self.spent;
+    }
+    fn net(self) -> u128 {
+        return self.funds - self.spent;
+    }
+}
+
+struct Book { tag: u8; main: Wallet; log: [u128; 3]; }
+
+fn sum(a: u128, b: u128) -> u128 {
+    return a + b;
+}
+
+fn diff(a: u128, b: u128) -> u128 {
+    return a - b;
+}
+
+fn total3(arr: [u128; 3]) -> u128 {
+    return arr[0] + arr[1] + arr[2];
+}
+
+fn drain(mut w: Wallet, y: u128) -> u128 {
+    w.funds = w.funds - y;
+    return w.funds;
+}
+
+// --- the operators on their own ---
+pub fn add(a: u128, b: u128) -> u128 { return a + b; }
+pub fn add_wrapping(a: u128, b: u128) -> u128 { return wrapping(a + b); }
+pub fn sub(a: u128, b: u128) -> u128 { return a - b; }
+pub fn sub_wrapping(a: u128, b: u128) -> u128 { return wrapping(a - b); }
+pub fn shl(a: u128, n: u128) -> u128 { return a << n; }
+pub fn shr(a: u128, n: u128) -> u128 { return a >> n; }
+
+// --- one word of a result, as a `u64` ---
+pub fn add_low(a: u128, b: u128) -> u64 {
+    let r: u128 = a + b;
+    return wrapping(r as u64);
+}
+
+pub fn add_high(a: u128, b: u128) -> u64 {
+    let r: u128 = a + b;
+    return wrapping((r >> 64) as u64);
+}
+
+pub fn sub_wrapping_high(a: u128, b: u128) -> u64 {
+    let r: u128 = wrapping(a - b);
+    return wrapping((r >> 64) as u64);
+}
+
+// --- literal counts and operands ---
+pub fn shl_65(a: u128) -> u128 { return a << 65; }
+pub fn shr_3(a: u128) -> u128 { return a >> 3; }
+pub fn add_literal(a: u128) -> u128 { return a + 18446744073709551615; }
+pub fn sub_from_constant(a: u128) -> u128 { return MAX - a; }
+pub fn add_constant(a: u128) -> u128 { return a + BIG; }
+
+// --- nested, a guard inside an operand of another guard ---
+pub fn nested(a: u128, b: u128, c: u128) -> u128 { return (a + b) - c; }
+pub fn nested_both(a: u128, b: u128, c: u128, d: u128) -> u128 { return (a + b) + (c - d); }
+pub fn nested_right(a: u128, b: u128, c: u128) -> u128 { return a - (b - c); }
+pub fn wrapping_inside_checked(a: u128, b: u128, c: u128) -> u128 { return wrapping(a - b) + c; }
+pub fn checked_inside_wrapping(a: u128, b: u128, c: u128) -> u128 { return wrapping(a + checked(b - c)); }
+pub fn with_shifts(a: u128, b: u128, n: u128) -> u128 { return (a << n) + (b >> n); }
+pub fn shift_by_sum(a: u128, b: u128, c: u128) -> u128 { return a << (b + c); }
+pub fn with_bitwise(a: u128, b: u128, c: u128) -> u128 { return ((a & b) + (a | c)) ^ (b >> 1); }
+pub fn sum_equals(a: u128, b: u128, e: u128) -> bool { return a + b == e; }
+pub fn difference_below(a: u128, b: u128, c: u128) -> bool { return a - b < c; }
+
+pub fn discarded(a: u128, b: u128) -> i32 {
+    a + b;
+    return 7;
+}
+
+// --- struct fields ---
+pub fn field_sum(x: u128, y: u128) -> u128 {
+    let w: Wallet = Wallet { id: 1, funds: x, spent: y };
+    return w.funds + w.spent;
+}
+
+pub fn field_methods(x: u128, y: u128) -> u128 {
+    let w: Wallet = Wallet { id: 1, funds: x, spent: y };
+    return w.total() - w.net();
+}
+
+pub fn field_update(x: u128, y: u128) -> u128 {
+    let mut w: Wallet = Wallet { id: 2, funds: x, spent: 0 };
+    w.funds = w.funds - y;
+    w.spent = w.spent + y;
+    let copy: Wallet = w;
+    return copy.funds + copy.spent;
+}
+
+pub fn field_by_value(x: u128, y: u128) -> u128 {
+    let w: Wallet = Wallet { id: 3, funds: x, spent: y };
+    let left: u128 = drain(w, y);
+    return left + w.funds;
+}
+
+pub fn nested_fields(x: u128, y: u128) -> u128 {
+    let b: Book = Book { tag: 1, main: Wallet { id: 4, funds: x, spent: y }, log: [x, y, x + y] };
+    return b.log[2] - b.main.funds;
+}
+
+// --- array elements ---
+pub fn element_sum(x: u128, y: u128, z: u128, i: u32) -> u128 {
+    let arr: [u128; 3] = [x, y, z];
+    if i < 3 {
+        return arr[i] + arr[0];
+    }
+    return 0;
+}
+
+pub fn element_write(x: u128, y: u128, i: u32) -> u128 {
+    let mut arr: [u128; 3] = [x, x, x];
+    if i < 3 {
+        arr[i] = arr[i] - y;
+    }
+    return arr[0] + (arr[1] >> 1);
+}
+
+pub fn array_by_value(x: u128, y: u128, z: u128) -> u128 {
+    let arr: [u128; 3] = [x, y, z];
+    return total3(arr);
+}
+
+// --- call results and call arguments ---
+pub fn call_results(a: u128, b: u128, c: u128) -> u128 { return sum(a, b) - diff(c, a); }
+pub fn call_arguments(a: u128, b: u128) -> u128 { return sum(a + b, a - b); }
+
+// --- loops ---
+pub fn accumulate(x: u128, n: i32) -> u128 {
+    let mut acc: u128 = 0;
+    let mut i: i32 = 0;
+    loop i < n {
+        acc = acc + x;
+        i = i + 1;
+    }
+    return acc;
+}
+
+pub fn doublings(x: u128, n: i32) -> u128 {
+    let mut acc: u128 = x;
+    let mut i: i32 = 0;
+    loop i < n {
+        acc = wrapping(acc + acc) - (acc << 1);
+        acc = acc + x;
+        i = i + 1;
+    }
+    return acc;
+}

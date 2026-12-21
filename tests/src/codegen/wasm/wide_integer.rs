@@ -1235,9 +1235,9 @@ mod wide_refusals {
     }
 
     #[test]
-    fn each_arithmetic_and_shift_operator_is_refused_by_name() {
+    fn each_unlowered_arithmetic_operator_is_refused_by_name() {
         for ty in ["u128", "i128"] {
-            for op in ["+", "-", "*", "/", "%", "<<", ">>"] {
+            for op in ["*", "/", "%"] {
                 let source = format!("pub fn f(a: {ty}, b: {ty}) -> bool {{ return a {op} b == a; }}");
                 let message = {
                     cov_mark::check_count!(wasm_codegen_wide_operator_rejected, 1);
@@ -1251,20 +1251,54 @@ mod wide_refusals {
                     "{source}: {message}"
                 );
                 assert!(message.contains("#559"), "{source}: {message}");
+                assert!(
+                    message.contains("added, subtracted, negated, shifted")
+                        && message.contains(
+                            "its multiplication, division and remainder are not implemented"
+                        ),
+                    "the message names what is lowered and what is not: {message}"
+                );
             }
         }
-        let source = "pub fn f(a: i128) -> bool { return -a == a; }";
-        let message = {
-            cov_mark::check_count!(wasm_codegen_wide_operator_rejected, 1);
-            refusal(source, CompilationMode::Compile)
-        };
-        assert!(
-            message.contains(&format!(
-                "{}: the operator `-` on `i128` cannot be lowered to WebAssembly yet",
-                position_of(source, "-a")
-            )),
-            "{message}"
-        );
+    }
+
+    /// A refused operator written among the 128-bit arithmetic that does
+    /// lower — as an operand of a sum, a shift or a negation, or with them as
+    /// its operands — is the one refusal, at its own position.
+    #[test]
+    fn a_refused_operator_among_lowered_arithmetic_is_the_only_refusal() {
+        for (source, needle, op, ty) in [
+            (
+                "pub fn f(a: u128, b: u128) -> u128 { return (a + b) * (a << b); }",
+                "(a + b) * (a << b)",
+                "*",
+                "u128",
+            ),
+            (
+                "pub fn f(a: i128, b: i128) -> i128 { return -(a / b) + (a >> b); }",
+                "a / b",
+                "/",
+                "i128",
+            ),
+            (
+                "pub fn f(a: u128, b: u128) -> u128 { return wrapping(a - (a % b)) << b; }",
+                "a % b",
+                "%",
+                "u128",
+            ),
+        ] {
+            let message = {
+                cov_mark::check_count!(wasm_codegen_wide_operator_rejected, 1);
+                refusal(source, CompilationMode::Compile)
+            };
+            assert!(
+                message.contains(&format!(
+                    "{}: the operator `{op}` on `{ty}` cannot be lowered to WebAssembly yet",
+                    position_of(source, needle)
+                )),
+                "{source}: {message}"
+            );
+        }
     }
 
     /// An operator nested inside an expression that would lower is refused at

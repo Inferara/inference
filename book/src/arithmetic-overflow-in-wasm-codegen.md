@@ -213,8 +213,13 @@ There is no wider width to compute a candidate result in — an `i64` product ha
 | unsigned `-` at u32/u64 | `a <u b`, tested before subtracting | +15 |
 | unsigned `*` at u32/u64 | `b != 0 && (r /u b) != a` | +30 |
 | any of them at i8/i16/u8/u16 | re-narrowing the promoted result changes it | +13 |
+| signed `+` at i128 | `((a.hi ^ r.hi) & (b.hi ^ r.hi)) <s 0` | +20 |
+| signed `-` at i128 | `((a.hi ^ b.hi) & (a.hi ^ r.hi)) <s 0` | +20 |
+| unary `-` at i128 | `r == MIN` | +28 |
+| unsigned `+` at u128 | `r <u a`, compared across both words | +23 |
+| unsigned `-` at u128 | `a <u b`, compared across both words | +21 |
 
-Each width class the pool holds costs a further 2 bytes of locals declarations. The figures are instruction bytes over the same source with the operator written `wrapping(...)`. There is no unsigned negation row because there is no unsigned negation: `-x` at a `u32` is a type error, not an operation that could overflow.
+Each width class the pool holds costs a further 2 bytes of locals declarations. The 128-bit rows declare nothing: they use the function's 128-bit scratch. The sum and difference rows read the operand words their two-word sequence already spilled there; the negation row spills the result into it itself. `*` at 128 bits has no row, because code generation refuses it (issue #559). The figures are instruction bytes over the same source with the operator written `wrapping(...)`. There is no unsigned negation row because there is no unsigned negation: `-x` at a `u32` is a type error, not an operation that could overflow.
 
 Four things about that table are worth a sentence each.
 
@@ -406,7 +411,7 @@ Arithmetic lowering is in `core/wasm-codegen/src/compiler.rs`, and the guard cat
 
 `overflow_guard::guard_kind` is the single guard catalogue, fed by `TypedContext::governed_operator`, the classifier analysis asks too. All three lowering sites ask it what to emit, and the pre-body pass that reserves the scratch pool asks it what to reserve, so a body cannot reach a guard whose scratch was never reserved.
 
-**`lower_binary_expression`** classifies both operands with `ScalarRepr::of` — one `i32`, one `i64`, or the two `i64` words of a 128-bit integer — and reads the signedness off the left operand with `is_unsigned_type()`. A 128-bit operand on either side takes the two-word path, `lower_wide_binary`, which compares and combines the operands word by word and refuses the arithmetic operators and the shifts, which have no 128-bit lowering yet (issue #559). Otherwise the left operand's width picks the instruction, and where the effective mode is wrapping it emits a single WASM instruction with no surrounding guards:
+**`lower_binary_expression`** classifies both operands with `ScalarRepr::of` — one `i32`, one `i64`, or the two `i64` words of a 128-bit integer — and reads the signedness off the left operand with `is_unsigned_type()`. A 128-bit operand on either side takes the two-word path, `lower_wide_binary`, which compares, combines, adds, subtracts and shifts the operands word by word — a carry or a borrow crossing from the low word into the high one, and a shift choosing between its two cross-word candidates with `select` — and refuses `*`, `/` and `%`, which have no 128-bit lowering yet (issue #559). Otherwise the left operand's width picks the instruction, and where the effective mode is wrapping it emits a single WASM instruction with no surrounding guards:
 
 ```rust
 OperatorKind::Add => {

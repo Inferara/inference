@@ -95,15 +95,52 @@ pub(crate) mod wide_harness_support {
                 })
                 .collect();
             assert_eq!(out.len(), 1, "`{name}` returns one value");
+            let before = self.saved_stack_pointer();
             match f.call(&mut self.store, &params, &mut out) {
-                Ok(()) => Ok(match out[0] {
-                    Val::I32(v) => i128::from(v),
-                    Val::I64(v) => i128::from(v),
-                    ref other => panic!("`{name}`: an integer result, found {other:?}"),
-                }),
-                Err(error) => Err(*error
-                    .downcast_ref::<Trap>()
-                    .unwrap_or_else(|| panic!("`{name}{args:?}` failed without a wasm trap: {error}"))),
+                Ok(()) => {
+                    assert_eq!(
+                        self.saved_stack_pointer(),
+                        before,
+                        "`{name}{args:?}` restores `__stack_pointer`"
+                    );
+                    Ok(match out[0] {
+                        Val::I32(v) => i128::from(v),
+                        Val::I64(v) => i128::from(v),
+                        ref other => panic!("`{name}`: an integer result, found {other:?}"),
+                    })
+                }
+                Err(error) => {
+                    self.restore_stack_pointer(before);
+                    Err(*error.downcast_ref::<Trap>().unwrap_or_else(|| {
+                        panic!("`{name}{args:?}` failed without a wasm trap: {error}")
+                    }))
+                }
+            }
+        }
+
+        /// The `__stack_pointer` value before a call, when the module has one.
+        fn saved_stack_pointer(&mut self) -> Option<i32> {
+            let global = self
+                .instance
+                .get_global(&mut self.store, "__stack_pointer")?;
+            global.get(&mut self.store).i32()
+        }
+
+        /// Puts `__stack_pointer` back after a trap.
+        ///
+        /// A trap abandons the frames it unwinds without running their
+        /// epilogues, so the shadow stack keeps whatever they reserved. A host
+        /// that goes on calling the instance resets it, as this does; without
+        /// that, a matrix with many trapping vectors walks the stack down into
+        /// the result region and the data below it, and a later call fails with
+        /// an out-of-bounds access that is the harness's, not the program's.
+        fn restore_stack_pointer(&mut self, before: Option<i32>) {
+            if let Some(value) = before {
+                self.instance
+                    .get_global(&mut self.store, "__stack_pointer")
+                    .expect("the module exported `__stack_pointer` before the call")
+                    .set(&mut self.store, Val::I32(value))
+                    .expect("`__stack_pointer` is a mutable `i32` global");
             }
         }
 
@@ -177,6 +214,7 @@ pub(crate) mod wide_harness_support {
                 .expect("the result region is in bounds");
             let before = self.stack_pointer();
             if let Err(error) = f.call(&mut self.store, &params, &mut []) {
+                self.restore_stack_pointer(Some(before));
                 return Err(*error.downcast_ref::<Trap>().unwrap_or_else(|| {
                     panic!("`{name}{args:?}` failed without a wasm trap: {error}")
                 }));
@@ -208,6 +246,43 @@ pub(crate) mod wide_harness_support {
             self.wide_call(name, args)
                 .unwrap_or_else(|trap| panic!("`{name}{args:?}` must not trap: {trap:?}"))
         }
+
+        /// Asserts that the 128-bit-returning `name` returns the bits of
+        /// `want`, or, when `want` is `None`, that it traps through a guard's
+        /// `unreachable` — a trap of any other kind fails.
+        pub(crate) fn expect_wide(&mut self, name: &str, args: &[Arg], want: Option<u128>) {
+            let got = self.wide_call(name, args);
+            match want {
+                Some(want) => assert_eq!(got, Ok(want), "`{name}{args:?}` must return {want:#x}"),
+                None => assert_eq!(
+                    got,
+                    Err(Trap::UnreachableCodeReached),
+                    "`{name}{args:?}` must trap through the guard's `unreachable`"
+                ),
+            }
+        }
+
+        /// Asserts that `name`, which returns one machine word, returns `want`
+        /// widened to `i128`, or, when `want` is `None`, that it traps through
+        /// a guard's `unreachable`.
+        pub(crate) fn expect_value(&mut self, name: &str, args: &[Arg], want: Option<i128>) {
+            match want {
+                Some(want) => assert_eq!(self.call(name, args), Ok(want), "`{name}{args:?}`"),
+                None => self.traps(name, args),
+            }
+        }
+    }
+
+    /// The high word of the 128-bit pattern `v`, as the `i64` bit pattern a
+    /// `u64` projection of it comes back as.
+    pub(crate) fn high_word(v: u128) -> i128 {
+        low(v >> 64)
+    }
+
+    /// The distance a 128-bit shift by the count `c` moves its operand: the
+    /// count's low word modulo 128, its high word ignored.
+    pub(crate) fn shift_distance(c: u128) -> u32 {
+        (c as u64 & 127) as u32
     }
 
     /// The address a host passes as a 128-bit result pointer: 8-aligned, low
