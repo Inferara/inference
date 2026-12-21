@@ -1017,4 +1017,45 @@ mod proof_translation {
         assert!(v.contains("BOI_mul"), "a routine's products are translated");
         assert!(v.contains("(BOI_div SX_U)") && v.contains("(BOI_rem SX_U)"), "and its division");
     }
+
+    /// The `Definition name : module_func` of `v` from `modfunc_locals` to its
+    /// end, with every run of whitespace one space: the locals and the body,
+    /// without the type index, which is the module's own.
+    fn routine_definition(v: &str, name: &str) -> String {
+        let head = format!("Definition {name} : module_func :=");
+        let start = v.find(&head).unwrap_or_else(|| panic!("no `{head}` in:\n{v}"));
+        let rest = &v[start..];
+        let end = rest.find("|}.").unwrap_or_else(|| panic!("`{name}` does not end"));
+        let definition = &rest[..end];
+        let locals = definition
+            .find("modfunc_locals")
+            .unwrap_or_else(|| panic!("`{name}` declares no locals:\n{definition}"));
+        definition[locals..].split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The multiply routines are a contract a proof reads: wasm-verifier
+    /// states its specifications of `__inf_mul128_u` and `__inf_mul128_s`
+    /// over the locals and instructions committed in
+    /// `tests/test_data/rocq/wide_mul_routines.v`. A change to either
+    /// routine's body leaves those specifications about code no module
+    /// carries, so it must fail here first.
+    #[test]
+    fn the_multiply_routines_print_the_bodies_their_specifications_read() {
+        let path = crate::utils::get_test_data_path().join("rocq").join("wide_mul_routines.v");
+        let committed = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let v = generate_v("spec_wide_routines.inf", "spec_wide_routines");
+        for name in ["f_inf_mul128_u", "f_inf_mul128_s"] {
+            let printed = routine_definition(&v, name);
+            assert!(printed.len() > 1000, "`{name}` has a body: {printed}");
+            assert_eq!(
+                printed,
+                routine_definition(&committed, name),
+                "`{name}` no longer prints the body {} commits; the wasm-verifier \
+                 specification of this routine is stated over that body and has to move \
+                 with it",
+                path.display()
+            );
+        }
+    }
 }

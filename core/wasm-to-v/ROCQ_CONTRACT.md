@@ -2156,6 +2156,37 @@ prevent. Rejecting at code generation is also the only place the shape
 can be caught, since the `coqc` gate type-checks admitted skeletons and
 therefore establishes type-checking, never truth.
 
+## Synthesized 128-bit routines
+
+A module that applies `*`, `/` or `%` to a `u128` or `i128` carries the routine
+that implements it, after every function derived from the source:
+`__inf_mul128_u`, `__inf_mul128_s`, `__inf_divmod128_u`, `__inf_divmod128_s`,
+in that order, each only when used. In the `.v` they are ordinary
+`module_func` definitions named `f_inf_mul128_u` and so on, listed last in
+`mod_funcs`.
+
+A routine's locals and instructions are the same in every module: it uses its
+own locals only, and holds no call, no global access and no function index.
+Only its `modfunc_type` index varies, with the module's type section. That is
+what lets a proof about a routine be written once.
+
+For the two multiply routines that proof is wasm-verifier's
+`theories/WideMul.v`, stated over the bodies in `theories/WideMulRoutines.v`.
+It is newer than the revision `wasm-verifier-pin.txt` names, so the stub drift
+test does not reach it yet; until the pin moves, the committed copy below is
+the only link between the two repositories. The specification:
+given 16 accessible bytes at the `out` address, the routine does not trap,
+stores the product wrapped to 128 bits at `out` (low word at `+0`), returns `1`
+exactly when the mathematical product is outside the type's range, and leaves
+every other byte and every global unchanged. The bodies those statements read
+are committed here as `tests/test_data/rocq/wide_mul_routines.v`, and
+`the_multiply_routines_print_the_bodies_their_specifications_read`
+(`tests/src/codegen/wasm/wide_runtime.rs`) fails when either routine prints
+anything else. A change to a multiply routine is therefore a change to this
+contract: the committed bodies and the wasm-verifier definitions move with it.
+
+The divide routines have no such specification yet.
+
 ## Custom WASM sections
 
 Two custom sections carry proof-mode metadata through codegen → linker →
