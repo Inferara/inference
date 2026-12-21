@@ -793,6 +793,35 @@ mod analysis_rules_tests {
                     return false;
                 }
             "#,
+            // A 128-bit `*` stages its 16-byte product, and a `/` or `%` its
+            // 32 bytes of quotient and remainder, in the caller's frame: alone,
+            // mixed with each other and with a 128-bit-returning call, inside a
+            // loop and a method, and after slots of awkward alignment.
+            r#"
+                fn g(x: u128) -> u128 { return x * x; }
+                struct Odd { a: u8; b: u16; c: u8; }
+                struct Acc { w: i128;
+                    fn split(self, d: i128) -> i128 { return self.w % d; }
+                }
+                fn mul_only(a: u128, b: u128) -> bool { return a * b == a; }
+                fn div_only(a: i128, b: i128) -> bool { return a / b == a; }
+                fn rem_only(a: u128, b: u128) -> bool { return a % b == a; }
+                fn both(a: u128, b: u128) -> bool { return a * b == a / b; }
+                fn with_call(a: u128, b: u128) -> bool { return g(a) % b == a * g(b); }
+                fn looped(a: i128, n: i32) -> i128 {
+                    let mut r: i128 = 1;
+                    let mut k: i32 = 0;
+                    loop k < n { r = r * a; k = k + 1; }
+                    return r / a;
+                }
+                fn after(a: i128, b: i128) -> bool {
+                    let o: Odd = Odd { a: 1, b: 2, c: 3 };
+                    let t: [u8; 5] = [1, 2, 3, 4, 5];
+                    if t[0] == o.a { return a % b == a * b; }
+                    return false;
+                }
+                fn method(a: i128, b: i128) -> i128 { let x: Acc = Acc { w: a }; return x.split(b); }
+            "#,
             // if/else branches (codegen and estimate both max the arms).
             r#"
                 fn branchy(n: i32) -> i32 {
@@ -872,6 +901,10 @@ mod analysis_rules_tests {
                 if real_bytes > 0 {
                     saw_nonzero_real_frame = true;
                 }
+                assert!(
+                    !key.to_string().starts_with("__inf_"),
+                    "a synthesized 128-bit routine has no frame and no entry, found `{key}` in:\n{src}"
+                );
                 assert!(
                     estimate.contains_key(key),
                     "analysis estimate is missing a frame entry for fn `{key}` that codegen emitted in source:\n{src}"
@@ -1655,6 +1688,78 @@ mod analysis_rules_tests {
         let only = "fn g(x: u128) -> u128 { return x; }\nfn f(x: u128) -> bool { return g(x) == x; }";
         assert_eq!(real_frame_of_f(only), 16);
         assert_eq!(estimated_frame_of_f(only), 32, "16 bytes and 7 of padding, rounded to 16");
+    }
+
+    /// A 128-bit `*` gives its function the same 16-byte staging region a
+    /// 128-bit-returning call does, and a `/` or `%` a 32-byte one, which holds
+    /// the quotient and the remainder the division routine stores together.
+    /// The region is one per function, sized to its largest user, not one per
+    /// operator: a body with both kinds has 32 bytes, as does a body with many
+    /// divisions. The estimate charges each region with its padding, so it is
+    /// an upper bound wherever the region sits, and grows with the region.
+    #[test]
+    fn a036_charges_the_128_bit_operator_staging_region() {
+        for ty in ["u128", "i128"] {
+            let prelude = format!(
+                "fn g(x: {ty}) -> {ty} {{ return ~x; }}\n\
+                 struct Odd {{ a: u8; b: u16; c: u8; }}\n"
+            );
+            for (body, region) in [
+                ("fn f(a: T, b: T) -> bool { return a * b == a; }", 16),
+                ("fn f(a: T, b: T) -> bool { return a / b == a; }", 32),
+                ("fn f(a: T, b: T) -> bool { return a % b == a; }", 32),
+                ("fn f(a: T, b: T) -> bool { return (a * b) * (a * b) == a; }", 16),
+                ("fn f(a: T, b: T) -> bool { return (a / b) % (b / a) == a; }", 32),
+                ("fn f(a: T, b: T) -> bool { return a * b == a % b; }", 32),
+                ("fn f(a: T, b: T) -> bool { return g(a) == a * b; }", 16),
+                ("fn f(a: T, b: T) -> bool { return g(a) == a / b; }", 32),
+                ("fn f(a: T, n: i32) -> T { let mut r: T = a; let mut k: i32 = 0; loop k < n { r = r % a; k = k + 1; } return r; }", 32),
+                ("fn f(a: T, b: T) -> bool { let o: Odd = Odd { a: 1, b: 2, c: 3 }; let t: [u8; 5] = [1, 2, 3, 4, 5]; return a * b == a; }", 16),
+                ("fn f(a: T, b: T) -> bool { let o: Odd = Odd { a: 1, b: 2, c: 3 }; let t: [u8; 5] = [1, 2, 3, 4, 5]; return a / b == a; }", 32),
+            ] {
+                let with = format!("{prelude}{}", body.replace('T', ty));
+                let without = with
+                    .replace("(a * b) * (a * b)", "((a ^ b) ^ (a ^ b))")
+                    .replace("(a / b) % (b / a)", "((a ^ b) ^ (b ^ a))")
+                    .replace("a * b", "(a ^ b)")
+                    .replace("a / b", "(a ^ b)")
+                    .replace("a % b", "(a ^ b)")
+                    .replace("g(a)", "a")
+                    .replace("r % a", "(r ^ a)");
+                assert!(
+                    !without.contains(" * ") && !without.contains(" / ") && !without.contains(" % "),
+                    "the control applies no 128-bit `*`, `/` or `%`: {without}"
+                );
+                let (estimate, real) = (estimated_frame_of_f(&with), real_frame_of_f(&with));
+                let (estimate_before, real_before) =
+                    (estimated_frame_of_f(&without), real_frame_of_f(&without));
+                assert!(estimate >= real, "estimate {estimate} under the emitted {real}:\n{with}");
+                assert!(
+                    real >= real_before + region,
+                    "the region is {region} bytes: {real_before} without it, {real} with it:\n{with}"
+                );
+                assert!(
+                    estimate >= estimate_before + region,
+                    "the estimate charges the region: {estimate_before} without it, {estimate} \
+                     with it:\n{with}"
+                );
+                if real_before == 0 {
+                    assert_eq!(real, region, "the region alone is the frame:\n{with}");
+                }
+            }
+        }
+        for (source, real, estimate) in [
+            ("fn f(a: u128, b: u128) -> bool { return a * b == a; }", 16, 32),
+            ("fn f(a: u128, b: u128) -> bool { return a / b == a; }", 32, 48),
+            ("fn f(a: i128, b: i128) -> bool { return a % b == a * b; }", 32, 48),
+        ] {
+            assert_eq!(real_frame_of_f(source), real, "{source}");
+            assert_eq!(
+                estimated_frame_of_f(source),
+                estimate,
+                "the region and 7 bytes of padding, rounded to 16: {source}"
+            );
+        }
     }
 
     /// A function that returns a 128-bit integer stores it through its

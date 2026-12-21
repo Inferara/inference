@@ -423,10 +423,10 @@ pub(crate) enum CodegenError {
     /// Unlike [`Self::UnsupportedConstruct`] this names no rule: the program
     /// is well-typed and passes analysis, so the refusal here is the
     /// diagnostic its author sees. A 128-bit value is lowered as two `i64`
-    /// words almost everywhere — a local, a parameter, a field or element, a
-    /// constant, an `@`, a comparison, a sum, a difference, a negation, a
-    /// shift, a bitwise operator and a conversion — and [`WideIntegerSite`]
-    /// names the uses that are still refused.
+    /// words everywhere a value can be — a local, a parameter, a result, a
+    /// field or element, a constant, an `@` — and under every operator the
+    /// language has for it, and [`WideIntegerSite`] names the uses that are
+    /// still refused.
     #[error(
         "{}:{}: {}",
         .location.start_line,
@@ -438,14 +438,26 @@ pub(crate) enum CodegenError {
         site: WideIntegerSite,
         location: Location,
     },
+
+    /// A function of the program is named with the prefix of the routines code
+    /// generation synthesizes (`__inf_mul128_u`, …), so the two could share a
+    /// name in the `name` section, which a proof reads functions by.
+    ///
+    /// Refused whether or not the module carries any routine, so that whether
+    /// a program builds does not depend on whether it multiplies.
+    #[error(
+        "{}:{}: the function `{name}` is named with the prefix `{prefix}`, which is reserved \
+         for the routines the compiler generates; rename the function",
+        .location.start_line,
+        .location.start_column,
+        prefix = crate::wide_runtime::RESERVED_PREFIX
+    )]
+    ReservedFunctionName { name: String, location: Location },
 }
 
 /// A use of a 128-bit integer that code generation refuses, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WideIntegerSite {
-    /// A multiplication, division or remainder operator, spelled as the
-    /// source spells it: `*`, `/` or `%`.
-    Operator(&'static str),
     /// An `external fn` parameter or result holding one, directly or as an
     /// array element or a struct field.
     ExternSignature,
@@ -455,13 +467,6 @@ impl WideIntegerSite {
     /// The refusal of `ty` at this site, after its position.
     fn refusal(self, ty: &str) -> String {
         match self {
-            WideIntegerSite::Operator(operator) => format!(
-                "the operator `{operator}` on `{ty}` cannot be lowered to WebAssembly yet: a \
-                 128-bit value can be stored, passed, returned, compared, added, subtracted, \
-                 negated, shifted, combined with `&`, `|`, `^` and `~`, and converted with \
-                 `as`, but its multiplication, division and remainder are not implemented — \
-                 tracked under issue #559"
-            ),
             WideIntegerSite::ExternSignature => format!(
                 "`{ty}` cannot appear in an `external fn` signature yet, directly or inside an \
                  array or a struct: how its two 64-bit words cross the boundary is not settled \

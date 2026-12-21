@@ -336,7 +336,10 @@ and for a call to a function returning a `u128` or `i128`, whose result the
 caller stages in its frame. So a library export that takes two `u64`s and does
 64-bit arithmetic is Tier A, and the same export stops being Tier A once it
 calls a 128-bit-returning helper internally, exactly as it would by calling a
-struct-returning one.
+struct-returning one. A 128-bit `*`, `/` or `%` has the same effect: it calls a
+routine code generation synthesizes, which stores its result in the caller's
+staging region, so a library function applying one gets a frame and is refused
+the same way, as requiring a relocatable build.
 
 Globals and table *use* are gated on **use**; data and element segments on
 **declaration**. A global no body reads or writes, and a table with no element

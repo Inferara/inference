@@ -1178,7 +1178,8 @@ pub fn f() { forall { let s: S = S { t: 1, w: @ }; let a: [i128; 2] = [@, 5]; } 
 
 /// What is still refused at 128 bits is refused by a diagnostic at the
 /// construct's own position, with analysis run as a real build runs it, and
-/// never by a panic.
+/// never by a panic; and the multiplication, division and remainder that were
+/// refused until their routines existed now build and run.
 #[cfg(test)]
 mod wide_refusals {
     use super::position_of;
@@ -1234,86 +1235,125 @@ mod wide_refusals {
         }
     }
 
+    /// The module `source` builds to through the full pipeline, which must
+    /// not refuse it.
+    fn built(source: &str) -> Vec<u8> {
+        match codegen_attempt_with_mode(source, AnalysisMode::Run, CompilationMode::Compile) {
+            CodegenAttempt::Ok(output) => output.wasm().to_vec(),
+            CodegenAttempt::Rejected(message) => panic!("`{source}` was refused: {message}"),
+            CodegenAttempt::Panicked(payload) => panic!("`{source}` panicked: {payload}"),
+        }
+    }
+
+    /// The pairs the formerly refused operators are run on: zero, one and
+    /// all-ones divisors, words that vary on their own, and `i128::MIN`.
+    const PAIRS: &[(u128, u128)] = &[
+        (0, 0),
+        (7, 0),
+        (0, 7),
+        (7, 2),
+        (1 << 64, 1 << 64),
+        (u128::MAX, 1),
+        (u128::MAX, u128::MAX),
+        (1 << 127, u128::MAX),
+        (1 << 127, 2),
+        (0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210, 0xFFFF_FFFF),
+        (u128::MAX / 3, 3),
+    ];
+
+    /// `*`, `/` and `%` at both 128-bit types compile through the full
+    /// pipeline, call their routine, and compute what Rust computes: a checked
+    /// product traps where `checked_mul` is `None`, a division by zero traps,
+    /// and `i128::MIN / -1` traps where `i128::MIN % -1` is `0`.
     #[test]
-    fn each_unlowered_arithmetic_operator_is_refused_by_name() {
+    fn each_arithmetic_operator_compiles_and_matches_rust() {
         for ty in ["u128", "i128"] {
             for op in ["*", "/", "%"] {
                 let source = format!("pub fn f(a: {ty}, b: {ty}) -> bool {{ return a {op} b == a; }}");
-                let message = {
-                    cov_mark::check_count!(wasm_codegen_wide_operator_rejected, 1);
-                    refusal(&source, CompilationMode::Compile)
+                let wasm = if op == "*" {
+                    cov_mark::check_count!(wasm_codegen_wide_mul_call, 1);
+                    cov_mark::check_count!(wasm_codegen_wide_divmod_call, 0);
+                    cov_mark::check_count!(wasm_codegen_wide_routine_appended, 1);
+                    built(&source)
+                } else {
+                    cov_mark::check_count!(wasm_codegen_wide_mul_call, 0);
+                    cov_mark::check_count!(wasm_codegen_wide_divmod_call, 1);
+                    cov_mark::check_count!(wasm_codegen_wide_routine_appended, 1);
+                    built(&source)
                 };
-                let at = position_of(&source, &format!("a {op} b"));
-                assert!(
-                    message.contains(&format!(
-                        "{at}: the operator `{op}` on `{ty}` cannot be lowered to WebAssembly yet"
-                    )),
-                    "{source}: {message}"
-                );
-                assert!(message.contains("#559"), "{source}: {message}");
-                assert!(
-                    message.contains("added, subtracted, negated, shifted")
-                        && message.contains(
-                            "its multiplication, division and remainder are not implemented"
-                        ),
-                    "the message names what is lowered and what is not: {message}"
-                );
+                let mut run = Runner::new(&wasm);
+                for &(a, b) in PAIRS {
+                    let result = if ty == "u128" {
+                        match op {
+                            "*" => a.checked_mul(b),
+                            "/" => a.checked_div(b),
+                            _ => a.checked_rem(b),
+                        }
+                        .map(|r| r == a)
+                    } else {
+                        let (a, b) = (a as i128, b as i128);
+                        match op {
+                            "*" => a.checked_mul(b),
+                            "/" => a.checked_div(b),
+                            _ => (b != 0).then(|| a.wrapping_rem(b)),
+                        }
+                        .map(|r| r == a)
+                    };
+                    let args = [Arg::W(a), Arg::W(b)];
+                    run.expect_value("f", &args, result.map(i128::from));
+                }
             }
         }
     }
 
-    /// A refused operator written among the 128-bit arithmetic that does
-    /// lower — as an operand of a sum, a shift or a negation, or with them as
-    /// its operands — is the one refusal, at its own position.
+    /// The three operators written among the 128-bit arithmetic that lowered
+    /// before them — as an operand of a sum, a shift or a negation, or with
+    /// them as operands — compile and compute the composition Rust computes,
+    /// trapping wherever any one of its operators does.
     #[test]
-    fn a_refused_operator_among_lowered_arithmetic_is_the_only_refusal() {
-        for (source, needle, op, ty) in [
-            (
-                "pub fn f(a: u128, b: u128) -> u128 { return (a + b) * (a << b); }",
-                "(a + b) * (a << b)",
-                "*",
-                "u128",
-            ),
-            (
-                "pub fn f(a: i128, b: i128) -> i128 { return -(a / b) + (a >> b); }",
-                "a / b",
-                "/",
-                "i128",
-            ),
-            (
-                "pub fn f(a: u128, b: u128) -> u128 { return wrapping(a - (a % b)) << b; }",
-                "a % b",
-                "%",
-                "u128",
-            ),
-        ] {
-            let message = {
-                cov_mark::check_count!(wasm_codegen_wide_operator_rejected, 1);
-                refusal(source, CompilationMode::Compile)
-            };
-            assert!(
-                message.contains(&format!(
-                    "{}: the operator `{op}` on `{ty}` cannot be lowered to WebAssembly yet",
-                    position_of(source, needle)
-                )),
-                "{source}: {message}"
-            );
+    fn the_operators_compose_with_the_rest_of_the_128_bit_arithmetic() {
+        let distance = |n: u128| (n as u64 & 127) as u32;
+        let product = built("pub fn f(a: u128, b: u128) -> u128 { return (a + b) * (a << b); }");
+        let quotient = built("pub fn f(a: i128, b: i128) -> i128 { return -(a / b) + (a >> b); }");
+        let remainder =
+            built("pub fn f(a: u128, b: u128) -> u128 { return wrapping(a - (a % b)) << b; }");
+        let (mut product, mut quotient, mut remainder) =
+            (Runner::new(&product), Runner::new(&quotient), Runner::new(&remainder));
+        let mut traps = 0;
+        let mut returns = 0;
+        for &(a, b) in PAIRS.iter().chain(&[(3, 64), (1 << 70, 5), (5, 1 << 70)]) {
+            let want = a.checked_add(b).and_then(|s| s.checked_mul(a << distance(b)));
+            product.expect_wide("f", &[Arg::W(a), Arg::W(b)], want);
+            let (sa, sb) = (a as i128, b as i128);
+            let want = sa
+                .checked_div(sb)
+                .and_then(i128::checked_neg)
+                .and_then(|n| n.checked_add(sa >> distance(b)));
+            quotient.expect_wide("f", &[Arg::S(sa), Arg::S(sb)], want.map(|v| v as u128));
+            let want = a.checked_rem(b).map(|r| a.wrapping_sub(r) << distance(b));
+            remainder.expect_wide("f", &[Arg::W(a), Arg::W(b)], want);
+            traps += usize::from(want.is_none());
+            returns += usize::from(want.is_some());
         }
+        assert!(traps > 0 && returns > 3, "both sides of the zero divisor: {traps}, {returns}");
     }
 
-    /// An operator nested inside an expression that would lower is refused at
-    /// the operator, and only once.
+    /// A product nested inside a comparison of bitwise results lowers where it
+    /// stands: its words are compared with the other side's.
     #[test]
-    fn a_nested_operator_is_refused_at_itself() {
+    fn a_nested_product_lowers_inside_a_comparison() {
         let source = "pub fn f(a: u128, b: u128) -> bool { return (a & b) == ~(a * b); }";
-        let message = {
-            cov_mark::check_count!(wasm_codegen_wide_operator_rejected, 1);
-            refusal(source, CompilationMode::Compile)
+        let wasm = {
+            cov_mark::check_count!(wasm_codegen_wide_mul_call, 1);
+            built(source)
         };
-        assert!(
-            message.contains(&format!("{}: the operator `*` on `u128`", position_of(source, "a * b"))),
-            "{message}"
-        );
+        let mut run = Runner::new(&wasm);
+        let fixed = u128::MAX / 3;
+        for (a, b) in PAIRS.iter().copied().chain([(fixed, 1), (1, fixed), (u128::MAX, 0)]) {
+            let want = a.checked_mul(b).map(|p| i128::from((a & b) == !p));
+            run.expect_value("f", &[Arg::W(a), Arg::W(b)], want);
+        }
+        assert_eq!(run.value("f", &[Arg::W(0), Arg::W(5)]), 0);
     }
 
     #[test]

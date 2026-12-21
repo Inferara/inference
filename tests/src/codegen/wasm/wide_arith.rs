@@ -16,7 +16,8 @@
 // - `checked_listing`: `inference.checked` names a function exactly when it
 //   carries a 128-bit guard;
 // - `shapes`: what the guarded and the bare sequences contain — one guard
-//   branch per checked operator, and no other branch, division or remainder;
+//   branch per checked operator, and no other branch, call, division or
+//   remainder;
 // - `marks`: the coverage marks of the lowering, in both directions.
 //
 // Every source is spelled through `checked` and `wrapping` below, which read
@@ -24,7 +25,7 @@
 
 /// `expr` spelled so that it is checked whatever the language's default mode.
 #[cfg(test)]
-fn checked(expr: &str) -> String {
+pub(super) fn checked(expr: &str) -> String {
     use inference_ast::nodes::ArithMode;
     if matches!(ArithMode::DEFAULT, ArithMode::Checked) {
         expr.to_string()
@@ -35,7 +36,7 @@ fn checked(expr: &str) -> String {
 
 /// `expr` spelled so that it wraps whatever the language's default mode.
 #[cfg(test)]
-fn wrapping(expr: &str) -> String {
+pub(super) fn wrapping(expr: &str) -> String {
     use inference_ast::nodes::ArithMode;
     if matches!(ArithMode::DEFAULT, ArithMode::Wrapping) {
         expr.to_string()
@@ -99,11 +100,11 @@ fn operator_runner() -> crate::codegen::wasm::wide_harness::wide_harness_support
 
 /// A deterministic xorshift64 stream.
 #[cfg(test)]
-struct XorShift(u64);
+pub(super) struct XorShift(pub(super) u64);
 
 #[cfg(test)]
 impl XorShift {
-    fn next_u64(&mut self) -> u64 {
+    pub(super) fn next_u64(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -111,7 +112,7 @@ impl XorShift {
     }
 
     /// 128 bits from two draws, low word first.
-    fn next_u128(&mut self) -> u128 {
+    pub(super) fn next_u128(&mut self) -> u128 {
         let lo = u128::from(self.next_u64());
         let hi = u128::from(self.next_u64());
         hi << 64 | lo
@@ -639,7 +640,8 @@ mod checked_listing {
 
 /// What each sequence contains: a checked operator one guard branch ending in
 /// `unreachable`, a wrapping one or a shift no branch at all, and none of them
-/// a division or a remainder — the instructions that trap on their own.
+/// a division or a remainder — the instructions that trap on their own — or a
+/// call: these operators are inline, unlike the 128-bit `*`, `/` and `%`.
 #[cfg(test)]
 mod shapes {
     use super::{checked, wrapping};
@@ -654,41 +656,58 @@ mod shapes {
         unreachables: usize,
         divisions: usize,
         selects: usize,
+        calls: usize,
     }
 
-    /// The counts of the last function body of the module `source` compiles
-    /// to.
-    fn last_body(source: &str) -> Counts {
+    /// The counts of the body of `f` in the module `source` compiles to.
+    ///
+    /// Found by name: a module whose bodies multiply, divide or take a
+    /// remainder at 128 bits carries the routines those operators call after
+    /// every function of the source, so the last body is not `f`'s.
+    fn body_of_f(source: &str) -> Counts {
         let wasm = wasm_codegen(source);
-        let mut last = None;
+        let index = crate::utils::export_index(&wasm, "f");
+        let mut imports = 0;
+        let mut position = 0;
+        let mut found = None;
         for payload in Parser::new(0).parse_all(&wasm) {
-            if let Ok(Payload::CodeSectionEntry(body)) = payload {
-                let mut counts = Counts::default();
-                for op in body.get_operators_reader().expect("operators") {
-                    match op.expect("an operator") {
-                        Operator::If { .. } => counts.ifs += 1,
-                        Operator::Br { .. }
-                        | Operator::BrIf { .. }
-                        | Operator::BrTable { .. }
-                        | Operator::Loop { .. }
-                        | Operator::Block { .. } => counts.other_branches += 1,
-                        Operator::Unreachable => counts.unreachables += 1,
-                        Operator::I64DivS
-                        | Operator::I64DivU
-                        | Operator::I64RemS
-                        | Operator::I64RemU
-                        | Operator::I32DivS
-                        | Operator::I32DivU
-                        | Operator::I32RemS
-                        | Operator::I32RemU => counts.divisions += 1,
-                        Operator::Select | Operator::TypedSelect { .. } => counts.selects += 1,
-                        _ => {}
+            match payload {
+                Ok(Payload::ImportSection(reader)) => imports = reader.count(),
+                Ok(Payload::CodeSectionEntry(body)) => {
+                    if imports + position == index {
+                        let mut counts = Counts::default();
+                        for op in body.get_operators_reader().expect("operators") {
+                            match op.expect("an operator") {
+                                Operator::If { .. } => counts.ifs += 1,
+                                Operator::Br { .. }
+                                | Operator::BrIf { .. }
+                                | Operator::BrTable { .. }
+                                | Operator::Loop { .. }
+                                | Operator::Block { .. } => counts.other_branches += 1,
+                                Operator::Unreachable => counts.unreachables += 1,
+                                Operator::I64DivS
+                                | Operator::I64DivU
+                                | Operator::I64RemS
+                                | Operator::I64RemU
+                                | Operator::I32DivS
+                                | Operator::I32DivU
+                                | Operator::I32RemS
+                                | Operator::I32RemU => counts.divisions += 1,
+                                Operator::Select | Operator::TypedSelect { .. } => {
+                                    counts.selects += 1;
+                                }
+                                Operator::Call { .. } => counts.calls += 1,
+                                _ => {}
+                            }
+                        }
+                        found = Some(counts);
                     }
+                    position += 1;
                 }
-                last = Some(counts);
+                _ => {}
             }
         }
-        last.expect("a function body")
+        found.expect("a body for `f`")
     }
 
     /// Every body ends `return; unreachable`, so a body with `n` guards holds
@@ -700,6 +719,7 @@ mod shapes {
             unreachables: guards + 1,
             divisions: 0,
             selects,
+            calls: 0,
         }
     }
 
@@ -724,7 +744,7 @@ mod shapes {
             ("u128", format!("{} << b", checked("a + b")), 1, 2),
         ] {
             let source = format!("pub fn f(a: {ty}, b: {ty}) -> {ty} {{ return {expr}; }}");
-            assert_eq!(last_body(&source), guarded(guards, selects), "{source}");
+            assert_eq!(body_of_f(&source), guarded(guards, selects), "{source}");
         }
     }
 }
@@ -748,7 +768,8 @@ mod marks {
         cov_mark::check_count!(wasm_codegen_overflow_guard_two_words, 3);
         cov_mark::check_count!(wasm_codegen_overflow_guard_add, 2);
         cov_mark::check_count!(wasm_codegen_overflow_guard_sub, 1);
-        cov_mark::check_count!(wasm_codegen_wide_operator_rejected, 0);
+        cov_mark::check_count!(wasm_codegen_wide_mul_call, 0);
+        cov_mark::check_count!(wasm_codegen_wide_routine_appended, 0);
         wasm_codegen(&source);
     }
 
@@ -763,7 +784,8 @@ mod marks {
         cov_mark::check_count!(wasm_codegen_wide_negation, 2);
         cov_mark::check_count!(wasm_codegen_overflow_guard_two_words, 1);
         cov_mark::check_count!(wasm_codegen_overflow_guard_neg, 1);
-        cov_mark::check_count!(wasm_codegen_wide_operator_rejected, 0);
+        cov_mark::check_count!(wasm_codegen_wide_mul_call, 0);
+        cov_mark::check_count!(wasm_codegen_wide_routine_appended, 0);
         wasm_codegen(&source);
     }
 
@@ -774,7 +796,8 @@ mod marks {
         cov_mark::check_count!(wasm_codegen_wide_shift, 3);
         cov_mark::check_count!(wasm_codegen_overflow_guard_two_words, 0);
         cov_mark::check_count!(wasm_codegen_wide_add_sub, 0);
-        cov_mark::check_count!(wasm_codegen_wide_operator_rejected, 0);
+        cov_mark::check_count!(wasm_codegen_wide_divmod_call, 0);
+        cov_mark::check_count!(wasm_codegen_wide_routine_appended, 0);
         wasm_codegen(source);
     }
 

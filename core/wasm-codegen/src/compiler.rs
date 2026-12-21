@@ -72,6 +72,7 @@ use crate::choice::{ChoiceClass, ChoiceCursor, ChoicePlan, ChoiceRun, FrameContr
 use crate::errors::{CodegenError, WideIntegerSite};
 use crate::output::{AbiParam, AbiReturn, AbiType, ExportSignature};
 use crate::wide::{self, WideScratch};
+use crate::wide_runtime::{WideRoutine, WideRoutines};
 use crate::overflow_guard::{
     self, GuardKind, GuardScratchDemand, GuardScratchPool, ModeSource, guard_kind,
 };
@@ -781,6 +782,10 @@ pub(crate) struct Compiler {
     /// 128-bit sequences never overlap. Reset per function alongside the rest
     /// of the per-function state.
     wide_scratch: Option<WideScratch>,
+    /// The synthesized 128-bit routines the module carries, and their function
+    /// indices once registration has placed them after every function derived
+    /// from the source.
+    wide_routines: WideRoutines,
     /// Names of the compound (array or struct) parameters of the function
     /// currently being compiled, including a `self` receiver.
     ///
@@ -1082,6 +1087,7 @@ impl Compiler {
             arith_mode: Vec::new(),
             overflow_guard_pool: GuardScratchPool::default(),
             wide_scratch: None,
+            wide_routines: WideRoutines::default(),
             compound_params: FxHashSet::default(),
             local_declarations: Vec::new(),
             emit_features: EmitFeatures::default(),
@@ -1092,22 +1098,6 @@ impl Compiler {
             current_result: ResultClass::None,
             unnamed_params: Vec::new(),
         }
-    }
-
-    /// Records the refusal of `operator` on the 128-bit type `number`, written
-    /// at `location`: multiplication, division and remainder have no two-word
-    /// lowering yet.
-    fn refuse_wide_operator(
-        &mut self,
-        number: NumberType,
-        operator: &'static str,
-        location: Location,
-    ) {
-        self.poison(CodegenError::WideIntegerNotLowered {
-            ty: number.as_str(),
-            site: WideIntegerSite::Operator(operator),
-            location,
-        });
     }
 
     /// Records the refusal of `**`, written at `location`, at any width.
@@ -1883,6 +1873,44 @@ impl Compiler {
     /// compiled.
     pub(crate) fn set_local_func_base(&mut self, base: u32) {
         self.func_idx = base;
+    }
+
+    /// Records the routines the module's bodies call and places them at
+    /// consecutive function indices from `first_index`, which follows every
+    /// function derived from the source. Called once, before any body is
+    /// compiled, so a call site can name its routine's index.
+    pub(crate) fn place_wide_routines(&mut self, mut routines: WideRoutines, first_index: u32) {
+        routines.place_at(first_index);
+        self.wide_routines = routines;
+    }
+
+    /// Appends the routines placed by [`Self::place_wide_routines`] to the
+    /// module, once every body derived from the source is compiled: their
+    /// types, their bodies and their names, nothing else. A routine has no
+    /// shadow-stack frame, no export and no source identity, so it appears in
+    /// none of the maps keyed by one, and it carries no overflow guard of its
+    /// own.
+    pub(crate) fn append_wide_routines(&mut self) {
+        for routine in self.wide_routines.iter() {
+            assert_eq!(
+                self.func_idx,
+                self.wide_routines.index(routine),
+                "`{}` lands at the index registration placed it at",
+                routine.name()
+            );
+            cov_mark::hit!(wasm_codegen_wide_routine_appended);
+            #[allow(clippy::cast_possible_truncation)]
+            let type_idx = self.types.len() as u32;
+            self.types.push((WideRoutine::params(), routine.results()));
+            self.functions.push(type_idx);
+            self.bodies.push(routine.body());
+            self.func_names.push((self.func_idx, routine.name().to_string()));
+            self.func_idx += 1;
+        }
+        if self.wide_routines.count() > 0 {
+            // A routine stores through its address parameter.
+            self.has_memory = true;
+        }
     }
 
     /// Builds the function name-to-WASM-index map from the source file's function definitions.
@@ -3711,22 +3739,33 @@ impl Compiler {
         })
     }
 
-    /// Whether the body calls a function returning a 128-bit integer — the
-    /// condition for the frame's result staging region,
-    /// [`FrameLayout::wide_ret_offset`].
+    /// The bytes of the frame's 128-bit result staging region,
+    /// [`FrameLayout::wide_ret_offset`]: 16 in a body that calls a function
+    /// returning a 128-bit integer or multiplies two, 32 in one that divides
+    /// two or takes a remainder, and none in any other.
     ///
     /// A call has its callee's return type, so a call typed as a 128-bit
     /// integer is exactly a call to such a function, whichever of the four
-    /// call shapes names it. Analysis rule A036 charges the region by the same
-    /// question, and its frame estimate stays an upper bound of this frame only
-    /// while the two agree.
-    fn body_calls_wide_returning(arena: &AstArena, block_id: BlockId, ctx: &TypedContext) -> bool {
-        Self::body_has_expr(arena, block_id, &mut |arena, expr_id| {
-            matches!(arena[expr_id].kind, Expr::FunctionCall { .. })
+    /// call shapes names it; a `*`, `/` or `%` calls the routine
+    /// [`WideRoutine::called_by`] names, which writes
+    /// [`WideRoutine::result_bytes`]. Analysis rule A036 charges the region by
+    /// the same questions, and its frame estimate stays an upper bound of this
+    /// frame only while the two agree.
+    fn body_wide_staging_bytes(arena: &AstArena, block_id: BlockId, ctx: &TypedContext) -> u32 {
+        let mut bytes = 0;
+        Self::visit_body_expressions(arena, block_id, &mut |arena, expr_id| {
+            let calls_wide_returning = matches!(arena[expr_id].kind, Expr::FunctionCall { .. })
                 && ctx
                     .get_node_typeinfo(NodeId::Expr(expr_id))
-                    .is_some_and(|info| ScalarRepr::of(&info.kind) == ScalarRepr::Wide)
-        })
+                    .is_some_and(|info| ScalarRepr::of(&info.kind) == ScalarRepr::Wide);
+            if calls_wide_returning {
+                bytes = bytes.max(wide::BYTES);
+            }
+            if let Some(routine) = WideRoutine::called_by(arena, ctx, expr_id) {
+                bytes = bytes.max(routine.result_bytes());
+            }
+        });
+        bytes
     }
 
     /// The overflow-guard scratch this body needs.
@@ -4363,12 +4402,13 @@ impl Compiler {
             None
         };
 
-        // The result staging region of a call to a 128-bit-returning function,
-        // appended last for the same reason: a body that makes no such call
-        // keeps every offset and its total size.
-        let wide_ret_offset = if Self::body_calls_wide_returning(arena, block_id, ctx) {
+        // The result staging region of a call to a 128-bit-returning function
+        // or to a 128-bit routine, appended last for the same reason: a body
+        // that makes no such call keeps every offset and its total size.
+        let staging_bytes = Self::body_wide_staging_bytes(arena, block_id, ctx);
+        let wide_ret_offset = if staging_bytes > 0 {
             let aligned = align_to(current_offset, wide::ALIGN);
-            current_offset = aligned.checked_add(wide::BYTES).expect(
+            current_offset = aligned.checked_add(staging_bytes).expect(
                 "Frame offset overflow: 128-bit result staging exceeds u32::MAX",
             );
             Some(aligned)
@@ -5751,19 +5791,21 @@ impl Compiler {
     }
 
     /// The frame-pointer local and the frame offset of the staging region a
-    /// call to a 128-bit-returning function passes as its result pointer.
+    /// call to a 128-bit-returning function, or to a 128-bit routine, passes
+    /// as its result pointer.
     ///
     /// # Panics
     ///
     /// When the function has no such region, which means the frame scan and
-    /// call lowering disagree about whether the body calls such a function.
+    /// call lowering disagree about whether the body makes such a call.
     fn wide_result_staging(&self) -> (u32, u32) {
         let layout = self.frame_layout.as_ref().expect(
-            "a body calling a 128-bit-returning function has a frame for its result staging",
+            "a body calling a 128-bit-returning function or routine has a frame for its result \
+             staging",
         );
         let offset = layout.wide_ret_offset.expect(
             "the frame scan reserves result staging in every body calling a 128-bit-returning \
-             function",
+             function or routine",
         );
         (layout.frame_ptr_local, offset)
     }
@@ -8124,18 +8166,20 @@ impl Compiler {
     }
 
     /// Lowers a binary expression with a 128-bit operand: a comparison, which
-    /// leaves an `i32` truth value, or a sum, a difference, a shift or a
-    /// bitwise operator, which leaves the two words of its result.
+    /// leaves an `i32` truth value, or an arithmetic, shift or bitwise
+    /// operator, which leaves the two words of its result.
     ///
     /// A sum and a difference are governed like their narrower kin: in checked
     /// mode the overflow guard emits the two-word operation itself, with its
-    /// test, and in wrapping mode the bare sequence is the operator. A shift is
-    /// governed by neither mode, and takes its count modulo 128.
+    /// test, and in wrapping mode the bare sequence is the operator. A product,
+    /// a quotient and a remainder call a routine the module synthesizes
+    /// ([`crate::wide_runtime`]); a product is governed by the overflow flag its
+    /// routine returns. A shift is governed by neither mode, and takes its
+    /// count modulo 128.
     ///
-    /// Multiplication, division and remainder are refused, and so is an
-    /// operator whose other operand is not of the same 128-bit type, which the
-    /// type checker does not let through; both are refused before either
-    /// operand is lowered.
+    /// An operator whose other operand is not of the same 128-bit type, which
+    /// the type checker does not let through, is refused before either operand
+    /// is lowered.
     fn lower_wide_binary(
         &mut self,
         arena: &AstArena,
@@ -8151,15 +8195,8 @@ impl Compiler {
                 .kind
         };
         let (left_kind, right_kind) = (kind_of(left), kind_of(right));
-        let number = [&left_kind, &right_kind]
-            .into_iter()
-            .find_map(Self::wide_number)
-            .expect("the caller dispatches here only for a 128-bit operand");
         let location = arena[expr_id].location;
-        let refused_symbol = match op {
-            OperatorKind::Mul => Some("*"),
-            OperatorKind::Div => Some("/"),
-            OperatorKind::Mod => Some("%"),
+        match op {
             OperatorKind::Pow => {
                 self.refuse_pow_operator(location);
                 return;
@@ -8169,6 +8206,9 @@ impl Compiler {
             }
             OperatorKind::Add
             | OperatorKind::Sub
+            | OperatorKind::Mul
+            | OperatorKind::Div
+            | OperatorKind::Mod
             | OperatorKind::Shl
             | OperatorKind::Shr
             | OperatorKind::Eq
@@ -8179,12 +8219,7 @@ impl Compiler {
             | OperatorKind::Ge
             | OperatorKind::BitAnd
             | OperatorKind::BitOr
-            | OperatorKind::BitXor => None,
-        };
-        if let Some(symbol) = refused_symbol {
-            cov_mark::hit!(wasm_codegen_wide_operator_rejected);
-            self.refuse_wide_operator(number, symbol, location);
-            return;
+            | OperatorKind::BitXor => {}
         }
         if left_kind != right_kind {
             self.poison(CodegenError::UnsupportedConstruct {
@@ -8199,6 +8234,16 @@ impl Compiler {
         self.lower_expression(arena, right, ctx, None);
         let scratch = self.wide_scratch();
         let signed = !Self::is_unsigned_type(&left_kind);
+        // The question the demand scan and the frame scan asked of this node.
+        if let Some(routine) = WideRoutine::called_by(arena, ctx, expr_id) {
+            if matches!(op, OperatorKind::Mul) {
+                self.lower_wide_mul(ctx, expr_id, routine);
+            } else {
+                let remainder = matches!(op, OperatorKind::Mod);
+                self.lower_wide_divmod(routine, signed && !remainder, remainder);
+            }
+            return;
+        }
         if matches!(op, OperatorKind::Add | OperatorKind::Sub) {
             cov_mark::hit!(wasm_codegen_wide_add_sub);
             // A guard emits the sequence it checks, so a guarded operator has
@@ -8244,6 +8289,92 @@ impl Compiler {
             | OperatorKind::And
             | OperatorKind::Or => unreachable!("refused or dispatched above"),
         }
+    }
+
+    /// `[a.lo, a.hi, b.lo, b.hi] -> [r.lo, r.hi]`: the 128-bit product `a * b`,
+    /// computed by `routine`.
+    ///
+    /// The routine stores the wrapped product in the frame's staging region
+    /// and returns whether the exact product overflowed. Under checked
+    /// arithmetic that flag is the operator's overflow guard, trapping at this
+    /// site; under wrapping arithmetic it is dropped. The two words are loaded
+    /// back at once: nothing that could run another call, and so write the
+    /// region again, comes between the call and the load. The operands were
+    /// finished before the result address is pushed, so an operand that itself
+    /// multiplies or calls is done with the region before this call writes it.
+    ///
+    /// ```wat
+    /// ;; [a.lo, a.hi, b.lo, b.hi]
+    /// local.get $frame_ptr  i32.const <staging>  i32.add
+    /// call $__inf_mul128_u           ;; [overflowed]
+    /// if unreachable end             ;; checked; `drop` when wrapping
+    /// local.get $frame_ptr  i64.load offset=<staging>
+    /// local.get $frame_ptr  i64.load offset=<staging + 8>
+    /// ```
+    fn lower_wide_mul(&mut self, ctx: &TypedContext, expr_id: ExprId, routine: WideRoutine) {
+        cov_mark::hit!(wasm_codegen_wide_mul_call);
+        let (frame_ptr_local, offset) = self.wide_result_staging();
+        self.emit_wide_routine_call(routine, frame_ptr_local, offset);
+        match Self::node_guard_kind(ctx, expr_id, self.effective_arith_mode()) {
+            Some(kind) => self.emit_overflow_guard(kind),
+            None => {
+                self.func().instruction(&Instruction::Drop);
+            }
+        }
+        wide::emit_load_at(self.func(), frame_ptr_local, u64::from(offset));
+    }
+
+    /// `[n.lo, n.hi, d.lo, d.hi] -> [r.lo, r.hi]`: the 128-bit quotient
+    /// `n / d`, or the remainder `n % d` when `remainder` is set, computed by
+    /// `routine`.
+    ///
+    /// Division is governed by neither arithmetic mode, so its checks are made
+    /// under both, before the call and at this site, as `if unreachable end`:
+    /// a zero divisor, and for a signed quotient (`overflow_check`) the one
+    /// pair whose quotient leaves the type, `i128::MIN / -1`. The signed
+    /// remainder of that pair is `0`, as at every narrower width, and is not
+    /// checked. The routine stores the quotient at the staging region and the
+    /// remainder after it; the operator's word pair is loaded back at once, as
+    /// a product's is.
+    fn lower_wide_divmod(&mut self, routine: WideRoutine, overflow_check: bool, remainder: bool) {
+        cov_mark::hit!(wasm_codegen_wide_divmod_call);
+        let scratch = self.wide_scratch();
+        cov_mark::hit!(wasm_codegen_wide_zero_divisor_check);
+        wide::emit_zero_divisor_test(self.func(), scratch);
+        self.emit_wide_site_trap();
+        if overflow_check {
+            cov_mark::hit!(wasm_codegen_wide_min_over_minus_one_check);
+            wide::emit_min_over_minus_one_test(self.func(), scratch);
+            self.emit_wide_site_trap();
+        }
+        let (frame_ptr_local, offset) = self.wide_result_staging();
+        self.emit_wide_routine_call(routine, frame_ptr_local, offset);
+        let result_offset = if remainder { offset + wide::BYTES } else { offset };
+        wide::emit_load_at(self.func(), frame_ptr_local, u64::from(result_offset));
+    }
+
+    /// `[operands] -> [results]`: pushes the staging region's address as
+    /// `routine`'s last argument and calls it.
+    fn emit_wide_routine_call(&mut self, routine: WideRoutine, frame_ptr_local: u32, offset: u32) {
+        let index = self.wide_routines.index(routine);
+        let func = self.func();
+        func.instruction(&Instruction::LocalGet(frame_ptr_local));
+        if offset > 0 {
+            #[allow(clippy::cast_possible_wrap)]
+            func.instruction(&Instruction::I32Const(offset as i32));
+            func.instruction(&Instruction::I32Add);
+        }
+        func.instruction(&Instruction::Call(index));
+    }
+
+    /// `[cond] -> []`: traps when the 0/1 `i32` on top of the stack is set,
+    /// leaving whatever lies under it in place.
+    fn emit_wide_site_trap(&mut self) {
+        self.func().instruction(&Instruction::If(WasmBlockType::Empty));
+        self.loop_ctx.wasm_block_depth += 1;
+        self.func().instruction(&Instruction::Unreachable);
+        self.loop_ctx.wasm_block_depth -= 1;
+        self.func().instruction(&Instruction::End);
     }
 
     /// Lowers `&&`/`||` with short-circuit evaluation.

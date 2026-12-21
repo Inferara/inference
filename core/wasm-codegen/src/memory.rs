@@ -515,9 +515,11 @@ pub(crate) struct FrameLayout {
     /// each build-then-copy is sequential and the region is dead after each copy,
     /// so it is sized to the largest such destination.
     pub scratch_offset: Option<u32>,
-    /// Byte offset of the 16-byte, 8-aligned region a call to a function
-    /// returning a 128-bit integer passes as its result pointer. `None` unless
-    /// the body contains such a call, so every other function stays
+    /// Byte offset of the 8-aligned region a call to a function returning a
+    /// 128-bit integer, or to a synthesized 128-bit routine, passes as its
+    /// result pointer: 16 bytes, or 32 in a body that divides two 128-bit
+    /// integers, whose routine stores a quotient and a remainder. `None`
+    /// unless the body contains such a call, so every other function stays
     /// byte-identical.
     ///
     /// One region serves every such call in the body: a call's two words are

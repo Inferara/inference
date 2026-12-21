@@ -51,7 +51,7 @@ use std::collections::HashSet;
 use std::hash::BuildHasher;
 
 use inference_ast::arena::AstArena;
-use inference_ast::ids::{DefId, ExprId};
+use inference_ast::ids::{BlockId, DefId, ExprId};
 use inference_ast::nodes::{Def, Expr};
 use inference_fn_key::FnKey;
 use inference_type_checker::typed_context::TypedContext;
@@ -60,6 +60,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::compiler::{Compiler, FunctionOrigin};
 use crate::errors::CodegenError;
+use crate::wide_runtime::WideRoutines;
 
 #[cfg(test)]
 mod arith_polarity_tests;
@@ -80,6 +81,7 @@ mod spec_section;
 mod stellar_cli;
 pub mod target;
 mod wide;
+mod wide_runtime;
 
 pub use output::{AbiParam, AbiReturn, AbiType, CodegenOutput, ExportSignature};
 pub use stellar_cli::{stellar_cli_flag_alias, stellar_flag_collision};
@@ -1309,6 +1311,10 @@ fn traverse_t_ast_with_compiler(
         )?;
     }
 
+    for source_file in typed_context.source_files() {
+        check_reserved_function_names(arena, &source_file.defs)?;
+    }
+
     // Plan the choice lowering of every specification function before any body
     // is compiled: each `@` becomes one hidden trailing parameter (one per
     // scalar leaf for an aggregate), so a specification body compiles to
@@ -1352,7 +1358,13 @@ fn traverse_t_ast_with_compiler(
         ));
     }
 
-    register_function_indices(arena, compiler, typed_context, &buckets)?;
+    // The 128-bit `*`, `/` and `%` call routines the module synthesizes. Which
+    // ones it needs is settled over every body before indices are assigned, so
+    // registration can place them after every function derived from the
+    // source; a module that needs none gets none.
+    let wide_routines = WideRoutines::demanded_by(typed_context, buckets.bodies(arena));
+
+    register_function_indices(arena, compiler, typed_context, &buckets, wide_routines)?;
 
     // Stage 2: Compile bodies in the same order as registration. Only a
     // specification function carries a choice plan, so the top-level buckets
@@ -1401,6 +1413,7 @@ fn traverse_t_ast_with_compiler(
             choice_plans.get(entry.def_id),
         )?;
     }
+    compiler.append_wide_routines();
 
     // Proof-mode only: derive each spec function's `hassert` obligation. This
     // runs after every body is compiled so the WASM bytes are already settled;
@@ -1441,6 +1454,34 @@ fn traverse_t_ast_with_compiler(
     } else {
         Ok(HSpecMap::default())
     }
+}
+
+/// Refuses a function among `defs` — free, a method, or inside a `spec`, in
+/// every compilation mode — whose own name starts with the prefix of the
+/// routines code generation synthesizes, so that no function of the program
+/// can share a `name`-section symbol with one.
+///
+/// An `external fn` is not checked: it is an import, named by its module and
+/// field, and never enters the `name` section.
+fn check_reserved_function_names(arena: &AstArena, defs: &[DefId]) -> Result<(), CodegenError> {
+    for &def_id in defs {
+        match &arena[def_id].kind {
+            Def::Function { name, .. } => {
+                let ident = &arena[*name];
+                if ident.name.starts_with(wide_runtime::RESERVED_PREFIX) {
+                    cov_mark::hit!(wasm_codegen_reserved_function_name_rejected);
+                    return Err(CodegenError::ReservedFunctionName {
+                        name: ident.name.clone(),
+                        location: ident.location,
+                    });
+                }
+            }
+            Def::Struct { methods, .. } => check_reserved_function_names(arena, methods)?,
+            Def::Spec { defs: inner, .. } => check_reserved_function_names(arena, inner)?,
+            Def::ExternFunction { .. } | Def::Enum { .. } | Def::Constant { .. } => {}
+        }
+    }
+    Ok(())
 }
 
 /// File-qualifies a spec name by prefixing its defining file's module-path
@@ -1846,7 +1887,8 @@ fn suggest_clean_segment(offender_kind: &str, offender: &str) -> String {
 
 /// Stage 1: register every WASM function index up front so forward references
 /// resolve correctly during body compilation. Index order:
-///   imports (base 0) → regular fns → regular methods → spec fns → spec methods.
+///   imports (base 0) → regular fns → regular methods → spec fns → spec methods
+///   → the synthesized 128-bit routines.
 ///
 /// Imported `external fn`s occupy the lowest WASM function indices, so every
 /// local function is shifted by the import count. `set_local_func_base` seeds the
@@ -1857,6 +1899,7 @@ fn register_function_indices(
     compiler: &mut Compiler,
     typed_context: &TypedContext,
     buckets: &EmittableFunctions,
+    wide_routines: WideRoutines,
 ) -> Result<(), CodegenError> {
     let import_count = compiler.register_imports(arena, &buckets.imports, typed_context)?;
     compiler.set_local_func_base(import_count);
@@ -1918,6 +1961,13 @@ fn register_function_indices(
             *assigned_idx,
         );
     }
+
+    // The synthesized routines trail every function derived from the source,
+    // the specification functions included. They are named by no source
+    // function key, so they add no entry to the map the check below counts.
+    let spec_method_indices_len = u32::try_from(spec_method_indices.len())
+        .expect("more than u32::MAX spec-inner methods");
+    compiler.place_wide_routines(wide_routines, spec_method_base + spec_method_indices_len);
 
     // Verify Stage 1 produced the expected number of index entries.
     // Catches index calculation bugs before they manifest as wrong `call` targets.
@@ -2025,6 +2075,24 @@ struct EmittableFunctions {
     /// so an empty user `spec MySpec { }` still surfaces a per-spec
     /// `Definition` and `Theorem` in the Rocq output.
     visited_specs: Vec<VisitedSpec>,
+}
+
+impl EmittableFunctions {
+    /// The body of every function with one, in registration order: top-level
+    /// functions, methods, specification functions, specification methods.
+    fn bodies<'a>(&'a self, arena: &'a AstArena) -> impl Iterator<Item = BlockId> + 'a {
+        let def_ids = self
+            .funcs
+            .iter()
+            .map(|entry| entry.def_id)
+            .chain(self.methods.iter().map(|entry| entry.def_id))
+            .chain(self.spec_funcs.iter().map(|entry| entry.def_id))
+            .chain(self.spec_methods.iter().map(|entry| entry.def_id));
+        def_ids.filter_map(|def_id| match &arena[def_id].kind {
+            Def::Function { body, .. } => Some(*body),
+            _ => None,
+        })
+    }
 }
 
 /// Folds one source file's top-level defs into `buckets`, tagging each entry

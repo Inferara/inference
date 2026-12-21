@@ -864,13 +864,18 @@ mod linked_library {
     }
 
     fn link_in(dir: &Path) -> Result<(Vec<u8>, usize), String> {
-        let typed = type_check(parse(MAIN).expect("parses")).expect("type-checks");
+        link_program(MAIN, dir)
+    }
+
+    /// Links `program` against the libraries in `dir`.
+    fn link_program(program: &str, dir: &Path) -> Result<(Vec<u8>, usize), String> {
+        let typed = type_check(parse(program).expect("parses")).expect("type-checks");
         let mut search_path = SearchPath::new();
         search_path.push_lib_dir(dir.to_path_buf());
         let externals =
             resolve_external_modules(&typed, &search_path, None).expect("the external resolves");
         link_with_options(
-            &compile(MAIN, CompilationMode::Compile),
+            &compile(program, CompilationMode::Compile),
             &externals.module_bytes(),
             Some(&externals.contracts),
             &LinkOptions::default(),
@@ -944,5 +949,85 @@ mod linked_library {
             link(STRUCT_CALL).unwrap_err(),
             "a 128-bit-returning inner call is refused exactly as a struct-returning one"
         );
+    }
+
+    /// `mix` multiplies two words into a 128-bit product.
+    const MUL: &str = "pub fn mix(a: u64, b: u64) -> u64 { let p: u128 = (a as u128) * (b as u128); return wrapping((p >> 64) as u64) ^ wrapping(p as u64); }";
+
+    /// `mix` divides a 128-bit value.
+    const DIV: &str = "pub fn mix(a: u64, b: u64) -> u64 { let w: u128 = ((a as u128) << 64) | (b as u128); return wrapping((w % ((b as u128) + 1)) as u64); }";
+
+    fn mul_value(a: u64, b: u64) -> u64 {
+        let p = u128::from(a) * u128::from(b);
+        (p >> 64) as u64 ^ p as u64
+    }
+
+    fn div_value(a: u64, b: u64) -> u64 {
+        let w = u128::from(a) << 64 | u128::from(b);
+        (w % (u128::from(b) + 1)) as u64
+    }
+
+    /// A product or a division gives `mix` a frame for its staging region, so
+    /// a library that multiplies or divides is refused exactly as one making
+    /// a 128-bit-returning call is — and runs on its own.
+    #[test]
+    fn a_library_that_multiplies_or_divides_needs_a_relocatable_build() {
+        for (library, value) in [(MUL, mul_value as fn(u64, u64) -> u64), (DIV, div_value)] {
+            assert!(mix_touches_memory(library), "the staging region is a frame: {library}");
+            for (a, b) in [(0u64, 0u64), (u64::MAX, u64::MAX), (0x0123_4567_89AB_CDEF, 5)] {
+                assert_eq!(library_value(library, a, b), value(a, b) as i64, "{library}");
+            }
+            assert_eq!(
+                link(library).expect_err("a library whose function has a frame is refused"),
+                link(WIDE_CALL).unwrap_err(),
+                "{library} is refused as a 128-bit-returning call is"
+            );
+        }
+    }
+
+    /// The program's own products and divisions call routines the program
+    /// carries; linking a pure-arithmetic library leaves them, their names
+    /// and their callers intact, and the merged module runs.
+    #[test]
+    fn a_program_that_multiplies_and_divides_links_and_runs() {
+        let program = "external fn mix(a: u64, b: u64) -> u64;\nuse { mix } from mathlib;\n\
+                       pub fn run(a: u64, b: u64) -> u64 { let p: u128 = (mix(a, b) as u128) * (b as u128); \
+                       return wrapping((p / 3) as u64) ^ wrapping((p % 1000) as u64); }\n\
+                       pub fn signed(a: i64, b: i64) -> i64 { let p: i128 = (a as i128) * (b as i128); \
+                       return wrapping((p / 7) as i64) ^ wrapping((p % 5) as i64); }";
+        let dir = tempfile::tempdir().expect("a library directory");
+        std::fs::write(
+            dir.path().join("mathlib.wasm"),
+            compile(LOCALS_ONLY, CompilationMode::Compile),
+        )
+        .expect("write the library");
+        let (merged, warnings) =
+            link_program(program, dir.path()).unwrap_or_else(|e| panic!("must link: {e}"));
+        assert_eq!(warnings, 0, "no warning");
+        let routines = super::super::wide_runtime::routine_names(&merged);
+        assert_eq!(
+            routines,
+            ["__inf_mul128_u", "__inf_mul128_s", "__inf_divmod128_u", "__inf_divmod128_s"],
+            "each routine survives the link once, under its name"
+        );
+        let engine = wasmtime::Engine::default();
+        let module = wasmtime::Module::new(&engine, &merged).expect("the merged module");
+        let mut store = wasmtime::Store::new(&engine, ());
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).expect("instantiates");
+        let run = instance
+            .get_typed_func::<(i64, i64), i64>(&mut store, "run")
+            .expect("`run` is exported");
+        let signed = instance
+            .get_typed_func::<(i64, i64), i64>(&mut store, "signed")
+            .expect("`signed` is exported");
+        for (a, b) in [(0u64, 0u64), (u64::MAX, 1), (u64::MAX, u64::MAX), (0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210)] {
+            let p = u128::from(a ^ !b) * u128::from(b);
+            let want = (p / 3) as u64 ^ (p % 1000) as u64;
+            assert_eq!(run.call(&mut store, (a as i64, b as i64)).expect("no trap"), want as i64);
+            let (sa, sb) = (a as i64, b as i64);
+            let q = i128::from(sa) * i128::from(sb);
+            let want = (q / 7) as i64 ^ (q % 5) as i64;
+            assert_eq!(signed.call(&mut store, (sa, sb)).expect("no trap"), want);
+        }
     }
 }

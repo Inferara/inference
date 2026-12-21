@@ -152,7 +152,7 @@ The current behavior therefore matches C's integer promotion rule (arithmetic is
 
 ### Division and Modulo
 
-**Division overflow traps at every width**, and unlike the four arithmetic operators it does so under either annotation and under none: `checked(...)` and `wrapping(...)` never govern `/` or `%`. Divide-by-zero and remainder-by-zero pass through as native WASM traps at every width, and so does signed division's single overflow case, `MIN / -1`.
+**Division overflow traps at every width**, and unlike the four arithmetic operators it does so under either annotation and under none: `checked(...)` and `wrapping(...)` never govern `/` or `%`. Up to 64 bits, divide-by-zero and remainder-by-zero pass through as native WASM traps, and so does signed division's single overflow case, `MIN / -1`, at `i32` and `i64`; the 128-bit types, which have no division instruction, trap on both through `if unreachable end` (below).
 
 For `i32`/`i64`, wasm's own `div_s` already traps on `(MIN, -1)`. The narrow signed types (`i8`/`i16`) divide in the promoted i32 width, where the overflowing quotient (`+128`/`+32768`) is representable — so no wasm trap fires — and the mandatory re-narrowing would silently sign-wrap it back to `MIN`. The compiler closes that gap with a guard on the promoted quotient, emitted after `div_s` and before the re-narrowing:
 
@@ -170,6 +170,24 @@ local.get $scratch
 A single equality is exhaustive because the operands are canonical sign-extended values (ABI entry normalization, producing-instruction re-narrowing, and sign-extending loads all keep a narrow local in range), so `|q| <= |a| <= 2^(w-1)` and the promoted quotient equals `+2^(w-1)` only for `(MIN, -1)`. Running the guard *after* `div_s` preserves the native divide-by-zero trap. The guard is emitted in both compile and proof modes, so a proof carries the same cannot-trap obligation at every width.
 
 `MIN % -1` is `0` at every width — the mathematically correct remainder, always representable — and is intentionally **not** trapped; only `x % 0` traps (natively). The trap *kind* differs by width: the narrow guard traps as `unreachable`, while `i32`/`i64` report wasm's native integer-overflow trap. It is the trap-or-not contract, not the trap code, that is width-uniform.
+
+`u128` and `i128` have no division instruction at all. A 128-bit `/` or `%` calls one of two routines the module synthesizes, `__inf_divmod128_u` or `__inf_divmod128_s`, which take the dividend's and the divisor's words and the address of a 32-byte region of the caller's frame, and store the quotient at `+0` and the remainder at `+16`; the call site loads the pair its operator asked for. Given the 32 writable bytes the call site provides from its frame, the routines trap for no operand values — their two division instructions, one `i64.div_u` and one `i64.rem_u` on the path where both operands fit one word, run only behind a test that the divisor is not zero — so every trap is the call site's, made *before* the call and, like every 128-bit trap, through `if unreachable end`:
+
+```wat
+;; [n.lo, n.hi, d.lo, d.hi]
+local.set $d.hi  local.tee $d.lo  local.get $d.hi
+local.get $d.lo  local.get $d.hi  i64.or  i64.eqz
+if unreachable end                ;; d == 0
+;; i128 `/` only: n == i128::MIN && d == -1
+... i64.const 0x8000000000000000 i64.xor i64.or i64.eqz ... i64.and i64.const -1 i64.eq i32.and
+if unreachable end
+local.get $__frame_ptr            ;; + the region's offset, when it is not 0
+call $__inf_divmod128_s
+local.get $__frame_ptr  i64.load offset=<region>        ;; offset=<region + 16> for `%`
+local.get $__frame_ptr  i64.load offset=<region + 8>    ;; offset=<region + 24> for `%`
+```
+
+So at 128 bits a zero divisor traps as `unreachable`, where `i32`/`i64` division by zero reports wasm's native trap; `i128::MIN / -1` traps as `unreachable` too, and `i128::MIN % -1` is `0`, as at every other width. The division itself is the restoring shift–subtract algorithm, a loop of exactly 128 iterations over the dividend's bits that the fast path for an operand pair fitting one word each skips — chosen over faster long divisions for the simplicity of the invariant a proof has to follow.
 
 ### Exported ABI Parameter Guards
 
@@ -199,7 +217,7 @@ An operator no annotation encloses has the language's default mode, which is che
 
 ### The guard shapes
 
-A guarded operator is emitted inline: the operation, then a test of what it produced, then `unreachable` on the failing side. Nothing is factored into a helper function, because a synthetic function would renumber every index an obligation names its callee by.
+A guarded operator is emitted inline: the operation, then a test of what it produced, then `unreachable` on the failing side. Nothing is factored into a helper function. The one exception is the arithmetic itself of a 128-bit product, quotient or remainder, which calls a routine the module synthesizes; those routines sit after every function derived from the source, so they renumber no index an obligation names its callee by, and the product's guard is still the inline trap at its own site.
 
 There is no wider width to compute a candidate result in — an `i64` product has nowhere to be checked — so each row saves its operands or its result in a scratch local and recomputes the question from those. The scratch is one shared pool per function, reserved before the body is emitted and holding at most three slots per width class present; a function whose governed operators are all inside a `wrapping(...)`, or that has none, reserves nothing.
 
@@ -218,8 +236,9 @@ There is no wider width to compute a candidate result in — an `i64` product ha
 | unary `-` at i128 | `r == MIN` | +28 |
 | unsigned `+` at u128 | `r <u a`, compared across both words | +23 |
 | unsigned `-` at u128 | `a <u b`, compared across both words | +21 |
+| `*` at i128/u128 | the overflow flag the multiplication routine returns | +3 |
 
-Each width class the pool holds costs a further 2 bytes of locals declarations. The 128-bit rows declare nothing: they use the function's 128-bit scratch. The sum and difference rows read the operand words their two-word sequence already spilled there; the negation row spills the result into it itself. `*` at 128 bits has no row, because code generation refuses it (issue #559). The figures are instruction bytes over the same source with the operator written `wrapping(...)`. There is no unsigned negation row because there is no unsigned negation: `-x` at a `u32` is a type error, not an operation that could overflow.
+Each width class the pool holds costs a further 2 bytes of locals declarations. The 128-bit rows declare nothing: they use the function's 128-bit scratch. The sum and difference rows read the operand words their two-word sequence already spilled there; the negation row spills the result into it itself. The `*` row at 128 bits is the trap on the overflow flag the routine `__inf_mul128_u`/`__inf_mul128_s` returns beside the wrapped product, where the wrapping form drops it. The figures are instruction bytes over the same source with the operator written `wrapping(...)`. There is no unsigned negation row because there is no unsigned negation: `-x` at a `u32` is a type error, not an operation that could overflow.
 
 Four things about that table are worth a sentence each.
 
@@ -411,7 +430,7 @@ Arithmetic lowering is in `core/wasm-codegen/src/compiler.rs`, and the guard cat
 
 `overflow_guard::guard_kind` is the single guard catalogue, fed by `TypedContext::governed_operator`, the classifier analysis asks too. All three lowering sites ask it what to emit, and the pre-body pass that reserves the scratch pool asks it what to reserve, so a body cannot reach a guard whose scratch was never reserved.
 
-**`lower_binary_expression`** classifies both operands with `ScalarRepr::of` — one `i32`, one `i64`, or the two `i64` words of a 128-bit integer — and reads the signedness off the left operand with `is_unsigned_type()`. A 128-bit operand on either side takes the two-word path, `lower_wide_binary`, which compares, combines, adds, subtracts and shifts the operands word by word — a carry or a borrow crossing from the low word into the high one, and a shift choosing between its two cross-word candidates with `select` — and refuses `*`, `/` and `%`, which have no 128-bit lowering yet (issue #559). Otherwise the left operand's width picks the instruction, and where the effective mode is wrapping it emits a single WASM instruction with no surrounding guards:
+**`lower_binary_expression`** classifies both operands with `ScalarRepr::of` — one `i32`, one `i64`, or the two `i64` words of a 128-bit integer — and reads the signedness off the left operand with `is_unsigned_type()`. A 128-bit operand on either side takes the two-word path, `lower_wide_binary`, which compares, combines, adds, subtracts and shifts the operands word by word — a carry or a borrow crossing from the low word into the high one, and a shift choosing between its two cross-word candidates with `select` — and calls a synthesized routine for `*`, `/` and `%` (see [128-bit multiplication and division](#128-bit-multiplication-and-division)). Otherwise the left operand's width picks the instruction, and where the effective mode is wrapping it emits a single WASM instruction with no surrounding guards:
 
 ```rust
 OperatorKind::Add => {
@@ -442,6 +461,28 @@ func.instruction(&Instruction::I32Const(val));
 The boundary suite is `tests/src/codegen/wasm/arith_overflow.rs`, and it carries eight cases twice. `i32::MAX + 1`, `i32::MIN - 1`, `i64::MAX + 1`, `i64::MIN - 1`, `u32::MAX + 1`, `i32::MAX * 2`, `-i32::MIN` and `-i64::MIN` are each written once with `wrapping(...)` over constants, asserting the modular value, and once over parameters with no annotation, asserting that the call traps on the vector its twin wraps at. Parameters are what makes the second half writable at all: a constant whose result leaves its type is refused by A052 before code generation, and the golden path runs analysis.
 
 The guarded half is `tests/src/codegen/wasm/checked_arith.rs`, over a fixture carrying one exported function per arithmetic catalogue row plus the reproducer; the conversion rows, `CastFit`, live in the `cast` fixture and `tests/src/codegen/wasm/cast.rs`, which also runs every ordered pair of the eight integer types against Rust's `as`. Its execution matrix runs each row at its boundary vectors and asserts the trap *kind* rather than merely that a trap occurred — the vector that makes that necessary is `(MIN, -1)` at a signed multiply, which is the one an unguarded round-trip check would fail through the machine's `integer overflow` trap instead. It also pins the vectors that must **not** trap, `2^62 * -2` landing exactly on `i64::MIN` among them.
+
+### 128-bit multiplication and division
+
+A 128-bit `*`, `/` or `%` would be a long inline sequence at every site, so each calls one of four routines the module synthesizes (`core/wasm-codegen/src/wide_runtime.rs`): `__inf_mul128_u`, `__inf_mul128_s`, `__inf_divmod128_u` and `__inf_divmod128_s`. A module carries a routine only when one of its bodies applies the operator it implements, after every function derived from the source in that fixed order, so a module without such an operator is byte for byte what it was before they existed. A program function named with the `__inf_` prefix is refused, so no function shares a routine's name.
+
+A routine takes the operands' words `(a.lo, a.hi, b.lo, b.hi)` and the address of the caller's 128-bit staging region, and stores its result there. Its body uses its own locals only — no frame, no global, no call, so its bytes are the same in every module — and contains no `unreachable`; given an `out` address with the 16 or 32 writable bytes every call site provides from its frame, no operand values make it trap, and it terminates for every input. A multiplication builds each 64×64→128-bit word product from four 32×32→64-bit partial products, stores the wrapped product, and returns whether the exact product leaves the type; the signed routine works on magnitudes, restores the sign, and allows exactly one product of magnitude `2^127`, the negative one, `i128::MIN`. The checked call site traps on that flag, `if unreachable end`; the wrapping one drops it. A division is described under [Division and Modulo](#division-and-modulo).
+
+Measured sizes, in bytes (a routine's body with its locals declarations; a call site from the end of the operand lowering to the second result load, with the staging region at frame offset 0 — 3 or 4 more bytes when it sits further on — and before the frame a function with no other frame now needs):
+
+| Routine | Body bytes |
+|---------|-----------:|
+| `__inf_mul128_u` | 409 |
+| `__inf_mul128_s` | 536 |
+| `__inf_divmod128_u` | 175 |
+| `__inf_divmod128_s` | 302 |
+
+| Call site | Bytes |
+|-----------|------:|
+| checked `*`, `u128` or `i128` | 18 |
+| wrapping `*`, `u128` or `i128` | 15 |
+| `/` or `%` at `u128`, `%` at `i128` | 30 |
+| `/` at `i128` (adds the `MIN / -1` check) | 75 |
 
 ## Limitations and Open Questions
 

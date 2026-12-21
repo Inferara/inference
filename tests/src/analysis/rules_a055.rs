@@ -891,16 +891,46 @@ mod param_words_differential_tests {
         names
     }
 
+    /// The prefix of the name every routine code generation synthesizes for a
+    /// 128-bit `*`, `/` or `%` carries, and which no function of a program may.
+    const ROUTINE_PREFIX: &str = "__inf_";
+
+    /// The parameter words of every such routine: the two `i64` words of each
+    /// 128-bit operand, and the `i32` address of the caller's staging region.
+    const ROUTINE_PARAM_WORDS: u32 = 9;
+
     /// Compares one conformant program's two readings and returns how many
-    /// functions were compared.
-    fn assert_agrees(label: &str, ctx: &TypedContext, wasm: &[u8]) -> usize {
+    /// source functions were compared and how many routines the module
+    /// carried beside them.
+    ///
+    /// A routine is not a function of the program, so A055 does not count
+    /// one; it is the module's, so the conformance check does. It is set
+    /// apart by its reserved prefix, and its own words are asserted: the
+    /// module must still fit the target with it.
+    fn assert_agrees(label: &str, ctx: &TypedContext, wasm: &[u8]) -> (usize, usize) {
         let counted = counted(ctx);
-        let emitted = emitted(label, wasm);
+        let mut emitted = emitted(label, wasm);
+        let routines: Vec<(String, u32)> = emitted
+            .iter()
+            .filter(|(name, _)| name.starts_with(ROUTINE_PREFIX))
+            .map(|(name, words)| (name.clone(), *words))
+            .collect();
+        emitted.retain(|name, _| !name.starts_with(ROUTINE_PREFIX));
+        for (name, words) in &routines {
+            assert_eq!(
+                *words, ROUTINE_PARAM_WORDS,
+                "{label}: `{name}` takes two 128-bit operands and a result address"
+            );
+        }
+        assert!(
+            counted.keys().all(|name| !name.starts_with(ROUTINE_PREFIX)),
+            "{label}: no function of the program carries the reserved prefix: {counted:?}"
+        );
         assert_eq!(
             counted, emitted,
             "{label}: A055's parameter words must be the words the module declares"
         );
-        emitted.len()
+        (emitted.len(), routines.len())
     }
 
     /// Whether a bare or `::`-qualified type written in `module_path` names a
@@ -1268,6 +1298,8 @@ pub fn there(t: Thing, n: i64) -> Thing {
         let mut programs = 0;
         let mut functions = 0;
         let mut wide_programs = 0;
+        let mut routine_programs = 0;
+        let mut routine_names = BTreeSet::new();
         let mut census = BTreeSet::new();
         for (label, ctx) in corpus_programs() {
             // The rule runs on every program that type-checks — in the editor,
@@ -1276,7 +1308,14 @@ pub fn there(t: Thing, n: i64) -> Thing {
             let Some(wasm) = spacewasm_module(&ctx) else {
                 continue;
             };
-            functions += assert_agrees(&label, &ctx, &wasm);
+            let (compared, routines) = assert_agrees(&label, &ctx, &wasm);
+            functions += compared;
+            routine_programs += usize::from(routines > 0);
+            routine_names.extend(
+                emitted(&label, &wasm)
+                    .into_keys()
+                    .filter(|name| name.starts_with(ROUTINE_PREFIX)),
+            );
             programs += 1;
             let program_shapes = shapes(&ctx);
             if program_shapes.iter().any(|shape| shape.contains("128-bit")) {
@@ -1294,6 +1333,18 @@ pub fn there(t: Thing, n: i64) -> Thing {
         assert!(
             programs >= CORPUS_PROGRAM_FLOOR,
             "only {programs} corpus programs built for the target"
+        );
+        // A 128-bit `*`, `/` or `%` makes the module carry a routine the
+        // source does not declare; the corpus must reach all four, so the
+        // exclusion above is exercised rather than assumed.
+        assert!(
+            routine_programs >= 2,
+            "only {routine_programs} corpus programs carried a 128-bit routine"
+        );
+        assert_eq!(
+            routine_names.into_iter().collect::<Vec<_>>(),
+            ["__inf_divmod128_s", "__inf_divmod128_u", "__inf_mul128_s", "__inf_mul128_u"],
+            "the corpus reaches every routine"
         );
         assert!(
             functions >= CORPUS_FUNCTION_FLOOR,

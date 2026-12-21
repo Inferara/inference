@@ -1,3 +1,4 @@
-// A `u128` product compared with zero: 128-bit multiplication has no lowering
-// yet, so the product is refused ahead of its two converted operands.
+// A `u128` product compared with zero: the product calls the multiplication
+// routine the module synthesizes, and its checked site traps on the routine's
+// overflow flag.
 pub fn f(x: u64) -> bool { return x as u128 * x as u128 == 0; }

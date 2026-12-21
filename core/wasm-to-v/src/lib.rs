@@ -2395,6 +2395,82 @@ mod reachability_emission {
         );
     }
 
+    /// The routines code generation appends for 128-bit `*`, `/` and `%` sit
+    /// after every specification function, so an omitted universal one below
+    /// them moves each down by one: every call to a routine is renumbered,
+    /// each keeps its `Definition` under its escaped name, in order, and the
+    /// division loop's unsigned `i64` division survives as written. A retained
+    /// existential one moves nothing.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn routines_after_a_specification_function_are_renumbered_with_the_rest() {
+        const MODULE: &str = r#"
+            (module
+              (memory 1)
+              (func $f (param i32 i64 i64 i64 i64) (result i32)
+                local.get 1 local.get 2 local.get 3 local.get 4 local.get 0
+                call $__inf_mul128_u
+                local.get 1 local.get 2 local.get 3 local.get 4 local.get 0
+                call $__inf_divmod128_u
+                drop)
+              (func $spec_fn (param i32))
+              (func $__inf_mul128_u (param i64 i64 i64 i64 i32) (result i32)
+                local.get 4 local.get 0 local.get 2 i64.mul i64.store
+                i32.const 0)
+              (func $__inf_divmod128_u (param i64 i64 i64 i64 i32) (local i32)
+                i32.const 128 local.set 5
+                (loop
+                  local.get 5 i32.const 1 i32.sub local.tee 5 br_if 0)
+                local.get 4 local.get 0 local.get 2 i64.div_u i64.store
+                local.get 4 local.get 0 local.get 2 i64.rem_u i64.store offset=16))
+            "#;
+        for (kind, mul, divmod) in [
+            (SpecKind::Forall, 1, 2),
+            (SpecKind::Exists(ReachMeta { entry_arity: 0, visible_locs: vec![0] }), 2, 3),
+        ] {
+            let omitted = matches!(kind, SpecKind::Forall);
+            let (spec_funcs, hspecs) = spec_maps(
+                "Wide",
+                vec![1],
+                vec![HSpecEntry::new(
+                    HFnRef("spec_fn".to_string()),
+                    HAssert::Defined(HTerm::Local(0)),
+                    kind,
+                )],
+            );
+            let output = translate(MODULE, &spec_funcs, &hspecs)
+                .expect("a module with trailing routines translates");
+            assert!(
+                output.contains(&format!("BI_call {mul}%N"))
+                    && output.contains(&format!("BI_call {divmod}%N"))
+                    && !output.contains(&format!("BI_call {}%N", divmod + 1)),
+                "omitted = {omitted}: the calls reach the routines at {mul} and {divmod}; \
+                 got:\n{output}",
+            );
+            assert_eq!(
+                output.contains("Definition spec_fn : module_func :="),
+                !omitted,
+                "omitted = {omitted}; got:\n{output}",
+            );
+            let mul_def = output
+                .find("Definition f_inf_mul128_u : module_func :=")
+                .unwrap_or_else(|| panic!("no multiplication routine; got:\n{output}"));
+            let divmod_def = output
+                .find("Definition f_inf_divmod128_u : module_func :=")
+                .unwrap_or_else(|| panic!("no division routine; got:\n{output}"));
+            assert!(mul_def < divmod_def, "the routines keep their order; got:\n{output}");
+            assert!(
+                output.contains("f_inf_mul128_u ::") && output.contains("f_inf_divmod128_u ::"),
+                "both routines are listed in `mod_funcs`; got:\n{output}",
+            );
+            assert!(
+                output.contains("BI_binop T_i64 (Binop_i (BOI_div SX_U))")
+                    && output.contains("BI_binop T_i64 (Binop_i (BOI_rem SX_U))"),
+                "the routine's unsigned division is translated as written; got:\n{output}",
+            );
+        }
+    }
+
     /// Renumbering in both directions at once: an omitted forall spec function
     /// below a retained exists spec function shifts both the retained
     /// function's `reach_func` and a surviving cross-call down by one, while

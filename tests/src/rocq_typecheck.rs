@@ -182,6 +182,7 @@ pub(crate) mod gate {
         ),
         ("rocq_name_collisions.inf", "rocq_name_collisions"),
         ("spec_cast_conversions.inf", "spec_cast_conversions"),
+        ("spec_wide_routines.inf", "spec_wide_routines"),
     ];
 
     /// Corpus fixtures that only type-check once their externals are merged in,

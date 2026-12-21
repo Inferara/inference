@@ -23,7 +23,12 @@
 //! `i32.and`/`i32.or`, a carry or a borrow is a 0/1 comparison widened to a
 //! word, and a shift picks between its two cross-word candidates with `select`.
 //! Where a sum, a difference or a negation can leave its type, a sequence
-//! reports it as a 0/1 `i32` on top of the result for the caller to trap on.
+//! reports it as a 0/1 `i32` on top of the result for the caller to trap on,
+//! and a division's tests of its operands report the same way, on top of the
+//! operands.
+//!
+//! Multiplication, division and remainder have no sequence here: they call
+//! the routines of [`crate::wide_runtime`].
 
 use wasm_encoder::{Function, Instruction, MemArg, ValType};
 
@@ -111,6 +116,44 @@ pub(crate) fn emit_load(func: &mut Function, scratch: WideScratch) {
     func.instruction(&Instruction::I64Load(word_memarg(0)));
     func.instruction(&Instruction::LocalGet(scratch.address));
     func.instruction(&Instruction::I64Load(word_memarg(HIGH_WORD_OFFSET)));
+}
+
+/// `[n.lo, n.hi, d.lo, d.hi] -> [n.lo, n.hi, d.lo, d.hi, d == 0]`: whether a
+/// division's divisor is zero, as a 0/1 `i32` on top of its operands.
+pub(crate) fn emit_zero_divisor_test(func: &mut Function, scratch: WideScratch) {
+    func.instruction(&Instruction::LocalSet(scratch.b_hi));
+    func.instruction(&Instruction::LocalTee(scratch.b_lo));
+    func.instruction(&Instruction::LocalGet(scratch.b_hi));
+    func.instruction(&Instruction::LocalGet(scratch.b_lo));
+    func.instruction(&Instruction::LocalGet(scratch.b_hi));
+    func.instruction(&Instruction::I64Or);
+    func.instruction(&Instruction::I64Eqz);
+}
+
+/// `[n.lo, n.hi, d.lo, d.hi] -> [n.lo, n.hi, d.lo, d.hi, n == MIN & d == -1]`:
+/// whether a signed division is the one whose quotient, `2^127`, leaves
+/// `i128`, as a 0/1 `i32` on top of its operands. `n == MIN` is
+/// `(n.lo | (n.hi ^ i64::MIN)) == 0`, `d == -1` is `(d.lo & d.hi) == -1`.
+pub(crate) fn emit_min_over_minus_one_test(func: &mut Function, scratch: WideScratch) {
+    func.instruction(&Instruction::LocalSet(scratch.b_hi));
+    func.instruction(&Instruction::LocalSet(scratch.b_lo));
+    func.instruction(&Instruction::LocalSet(scratch.a_hi));
+    func.instruction(&Instruction::LocalTee(scratch.a_lo));
+    func.instruction(&Instruction::LocalGet(scratch.a_hi));
+    func.instruction(&Instruction::LocalGet(scratch.b_lo));
+    func.instruction(&Instruction::LocalGet(scratch.b_hi));
+    func.instruction(&Instruction::LocalGet(scratch.a_lo));
+    func.instruction(&Instruction::LocalGet(scratch.a_hi));
+    func.instruction(&Instruction::I64Const(i64::MIN));
+    func.instruction(&Instruction::I64Xor);
+    func.instruction(&Instruction::I64Or);
+    func.instruction(&Instruction::I64Eqz);
+    func.instruction(&Instruction::LocalGet(scratch.b_lo));
+    func.instruction(&Instruction::LocalGet(scratch.b_hi));
+    func.instruction(&Instruction::I64And);
+    func.instruction(&Instruction::I64Const(-1));
+    func.instruction(&Instruction::I64Eq);
+    func.instruction(&Instruction::I32And);
 }
 
 /// `[] -> [lo, hi]`: the 128-bit value stored at `offset` past the address the

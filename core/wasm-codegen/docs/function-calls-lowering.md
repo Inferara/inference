@@ -254,10 +254,55 @@ i64.load offset=<wide_ret_offset + 8>
 One region serves every such call in the function, because no other call runs between a
 call's store and its load: in `f(g(x), h(y))` the result of `g` is on the operand stack
 before `h` writes the region. The region exists only when the body contains a call typed as
-a 128-bit integer, so every other function keeps its frame byte for byte; one that has it
-gets a frame — a `__frame_ptr`, a prologue and an epilogue — even with no compound slot.
-A standalone `f(x);` passes the pointer and loads nothing. Analysis rule A036 charges the
-region by the same question, and A055 counts the hidden pointer as one parameter word.
+a 128-bit integer or a 128-bit `*`, `/` or `%` (below), so every other function keeps its
+frame byte for byte; one that has it gets a frame — a `__frame_ptr`, a prologue and an
+epilogue — even with no compound slot. It is 16 bytes, or 32 when the body divides. A
+standalone `f(x);` passes the pointer and loads nothing. Analysis rule A036 charges the
+region by the same questions, and A055 counts the hidden pointer as one parameter word.
+
+### Synthesized 128-bit routines
+
+A 128-bit `*`, `/` or `%` is a call too, to one of four functions the module synthesizes
+(`wide_runtime.rs`): `__inf_mul128_u`, `__inf_mul128_s`, `__inf_divmod128_u` and
+`__inf_divmod128_s`. A module carries a routine only when one of its bodies applies the
+operator it implements, after every function derived from the source — specification
+functions included — in that fixed order; a module that applies none of them is unchanged.
+A routine is named in the `name` section and nowhere else: it has no export, no
+shadow-stack frame, no entry in `frame_sizes` or `inference.checked`, and no source
+identity. A program function whose own name starts with `__inf_` is refused
+(`CodegenError::ReservedFunctionName`), in every mode, so no function shares a routine's
+name.
+
+Each routine takes `(a.lo, a.hi, b.lo, b.hi, out: i32)`. The operands are lowered first,
+left then right, and the staging region's address is pushed last, so an operand that itself
+multiplies, divides or calls a 128-bit-returning function has loaded its own result before
+this call writes the region:
+
+```text
+<a> <b>                          ; [a.lo, a.hi, b.lo, b.hi]
+local.get $__frame_ptr
+i32.const <wide_ret_offset>      ; omitted, with the i32.add, when the offset is 0
+i32.add
+call $__inf_mul128_u             ; -> [overflowed: i32]; the product is at +0
+if unreachable end               ; checked; `drop` under wrapping
+local.get $__frame_ptr
+i64.load offset=<wide_ret_offset>
+local.get $__frame_ptr
+i64.load offset=<wide_ret_offset + 8>
+```
+
+A division tests its operands before the call, under either arithmetic mode — division is
+governed by neither: `if unreachable end` when the divisor is zero, and for an `i128`
+quotient when the pair is `i128::MIN / -1`. `__inf_divmod128_*` returns nothing; it stores
+the quotient at `+0` and the remainder at `+16`, and the site loads the pair its operator
+asked for. `i128::MIN % -1` is `0` and does not trap.
+
+A routine uses its own locals only and contains no `unreachable`. Given an `out` address
+with 16 writable bytes for a product and 32 for a quotient and its remainder — which every
+call site provides from its own frame — no operand values make it trap: its two division
+instructions, one `i64.div_u` and one `i64.rem_u` on the one-word fast path, run only when
+the divisor is not zero. It terminates for every input: its one loop, which the fast path
+skips, runs exactly 128 times when it runs. Its body's bytes are the same in every module.
 
 ## Drop Emission Rules
 
@@ -460,6 +505,12 @@ position supplies none.
 | `wasm_codegen_emit_wide_result_call` | varies | A call to a 128-bit-returning function passes the frame's staging region as its result pointer |
 | `wasm_codegen_discarded_wide_result_call` | varies | Such a call is a statement of its own, so its result is not loaded |
 | `wasm_codegen_emit_wide_result_return` | varies | A `return` in a 128-bit-returning function stores both words through the result pointer |
+| `wasm_codegen_wide_mul_call` | varies | A 128-bit `*` calls its multiplication routine |
+| `wasm_codegen_wide_divmod_call` | varies | A 128-bit `/` or `%` calls its division routine |
+| `wasm_codegen_wide_zero_divisor_check` | varies | A 128-bit division traps on a zero divisor before its call |
+| `wasm_codegen_wide_min_over_minus_one_check` | varies | An `i128` quotient traps on `i128::MIN / -1` before its call |
+| `wasm_codegen_wide_routine_appended` | varies | A demanded routine is appended to the module, once per routine |
+| `wasm_codegen_reserved_function_name_rejected` | varies | A function named with the reserved `__inf_` prefix is refused |
 | `wasm_codegen_extern_out_of_scope` | varies | A callee name that is a bound `external fn` elsewhere in the program is not one in the calling scope, so the call resolves as a local function instead |
 
 The `fn_params_test` verifies `wasm_codegen_emit_function_params` fires exactly 7 times

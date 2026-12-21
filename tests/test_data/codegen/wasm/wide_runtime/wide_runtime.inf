@@ -1,0 +1,59 @@
+// The four routines code generation synthesizes for 128-bit `*`, `/` and `%`:
+// `__inf_mul128_u`, `__inf_mul128_s`, `__inf_divmod128_u` and
+// `__inf_divmod128_s`, demanded here by every operator at both types, checked
+// and wrapping, and appended after every function of the source in that
+// order.
+//
+// The exports reach the routines from a bare operator, from a module constant,
+// from a method, from a loop and from operands that are calls and products
+// themselves, so the golden pins the routines' bytes together with the call
+// sites, the 16- and 32-byte staging regions and the checks around them.
+
+const HORIZON: u128 = 604800;
+
+struct Ledger {
+    id: i32;
+    funds: u128;
+
+    fn share(self, parts: u128) -> u128 {
+        return self.funds / parts;
+    }
+}
+
+fn scale(a: u128, k: u128) -> u128 {
+    return a * k;
+}
+
+// --- the operators on their own ---
+pub fn mul_u(a: u128, b: u128) -> u128 { return a * b; }
+pub fn mul_u_wrapping(a: u128, b: u128) -> u128 { return wrapping(a * b); }
+pub fn mul_i(a: i128, b: i128) -> i128 { return a * b; }
+pub fn mul_i_wrapping(a: i128, b: i128) -> i128 { return wrapping(a * b); }
+pub fn div_u(a: u128, b: u128) -> u128 { return a / b; }
+pub fn rem_u(a: u128, b: u128) -> u128 { return a % b; }
+pub fn div_i(a: i128, b: i128) -> i128 { return a / b; }
+pub fn rem_i(a: i128, b: i128) -> i128 { return a % b; }
+
+// --- the stored head of a week-based schedule ---
+pub fn whole_weeks(n: u128) -> u64 { return (n / HORIZON) as u64; }
+pub fn seconds_left(n: u128) -> u32 { return (n % HORIZON) as u32; }
+pub fn round_trip(n: u128) -> bool { return HORIZON * (n / HORIZON) + n % HORIZON == n; }
+
+// --- operands that call, multiply and divide ---
+pub fn scaled_quotient(a: u128, b: u128, c: u128) -> u128 { return scale(a, b) / c + a % c; }
+pub fn ledger_share(funds: u128, parts: u128) -> u128 {
+    let ledger: Ledger = Ledger { id: 1, funds: funds };
+    return ledger.share(parts);
+}
+
+pub fn power(x: i128, n: i32) -> i128 {
+    let mut r: i128 = 1;
+    let mut k: i32 = 0;
+    loop k < n {
+        r = r * x;
+        k = k + 1;
+    }
+    return r;
+}
+
+pub fn mean(a: i128, b: i128) -> i128 { return wrapping(a + b) / 2; }

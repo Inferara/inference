@@ -36,23 +36,23 @@
 //! missing; [`gate::every_panic_free_fixture_is_listed`] closes it in both
 //! directions so a file cannot escape the table by being added beside it.
 //!
-//! The three sources, 261 fixtures and 522 compilations between them:
+//! The three sources, 266 fixtures and 532 compilations between them:
 //!
 //! - `tests/test_data/inf/` — the language corpus, every `.inf` in the
-//!   directory: 55.
+//!   directory: 56.
 //! - `tests/test_data/codegen/wasm/` — the canonical paired golden fixtures,
 //!   selected by the rule that a fixture's file stem equals its parent directory
-//!   name: 155. That rule admits both paired layouts, the one with a module
+//!   name: 156. That rule admits both paired layouts, the one with a module
 //!   directory above the fixture directory and the flat one without, and the 22
 //!   files it excludes are exactly the multi-file project trees under `src/`,
 //!   whose `use` clauses need a project driver this in-process pipeline does not
 //!   have.
 //! - `tests/test_data/panic_free/` — one minimal program per construct whose
-//!   verdict this sweep is written to pin, 51 of them; eight are stopped by
-//!   the type checker and one by code generation, which refuses 128-bit
-//!   multiplication, division and remainder until their lowering exists
-//!   (#559). Each is a single offence, so that the stage it stops at is
-//!   attributable to the construct it is named for.
+//!   verdict this sweep is written to pin, 54 of them; nine are stopped by
+//!   the type checker and one by code generation, which refuses a function
+//!   named with the prefix reserved for the routines it synthesizes. Each is
+//!   a single offence, so that the stage it stops at is attributable to the
+//!   construct it is named for.
 //!
 //! ## The single-offence constraint
 //!
@@ -100,11 +100,11 @@ mod gate {
     /// other construct in [`SHAPES`] that cannot be lowered is owned by an
     /// analysis rule, and analysis runs first, so no such fixture can reach a
     /// code generation refusal — the backstop behind each rule is pinned by the
-    /// negative codegen tests, which skip analysis in order to get to it. The
-    /// 128-bit integers are the exception: their multiplication, division and
-    /// remainder are valid programs that pass analysis, and code generation is
-    /// the stage that refuses them, because the two-word lowering does not
-    /// cover those yet (#559).
+    /// negative codegen tests, which skip analysis in order to get to it. A
+    /// function named with the `__inf_` prefix is the exception: the program
+    /// is well-typed and passes analysis, and code generation is the stage
+    /// that refuses it, because the prefix is reserved for the routines it
+    /// synthesizes and only it knows what they are called.
     #[derive(Debug, Clone, Copy)]
     enum Declared {
         /// The construct has a lowering: the pipeline runs to a module.
@@ -113,10 +113,9 @@ mod gate {
         TypeCheck,
         /// Analysis refuses it, reporting exactly these rule ids and no others.
         Analysis(&'static [&'static str]),
-        /// Code generation refuses a 128-bit construct at this `line:column`
-        /// with a message opening with `refusal` and citing #559, the issue
-        /// that tracks its lowering.
-        WideIntegerRefused {
+        /// Code generation refuses the construct at this `line:column` with a
+        /// message opening with `refusal`.
+        CodegenRefused {
             refusal: &'static str,
             at: &'static str,
         },
@@ -132,18 +131,19 @@ mod gate {
         why: &'static str,
     }
 
-    use Declared::{Analysis, Module, TypeCheck, WideIntegerRefused};
+    use Declared::{Analysis, CodegenRefused, Module, TypeCheck};
 
     /// Every `.inf` under `tests/test_data/panic_free/`.
     ///
     /// Most of these name a construct the compiler once had no lowering for and
-    /// has since gained either a lowering or a rule that refuses it. Twenty-two
-    /// run to a module, eighteen are refused by analysis, three are refused by
-    /// code generation for a 128-bit construct with no lowering yet, and eight are
-    /// stopped by the type checker: one before its rule is reached, the two
-    /// repeated array literal shapes the type checker owns, a module constant whose
-    /// initializer is not a constant expression, and the four `as`
-    /// conversions the type checker refuses. Each analysis row names the
+    /// has since gained either a lowering or a rule that refuses it. Twenty-six
+    /// run to a module, eighteen are refused by analysis, one is refused by
+    /// code generation for a name reserved to the routines it synthesizes, and
+    /// nine are stopped by the type checker: one before its rule is reached, the
+    /// two repeated array literal shapes the type checker owns, a module constant
+    /// whose initializer is not a constant expression, the four `as`
+    /// conversions the type checker refuses, and a 128-bit division by a
+    /// literal zero. Each analysis row names the
     /// rule that owns the construct. A construct in that group is refused by analysis
     /// rather than by code generation because analysis runs first — the code
     /// generation backstop behind each of them is pinned separately, by the
@@ -459,12 +459,33 @@ mod gate {
         },
         Shape {
             stem: "wide_integer_operand",
-            declared: WideIntegerRefused {
-                refusal: "the operator `*` on `u128` cannot be lowered to WebAssembly yet",
-                at: "3:35",
+            declared: Module,
+            why: "a `u128` product of two converted operands calls the multiplication routine \
+                  the module synthesizes, whose overflow flag the checked site traps on",
+        },
+        Shape {
+            stem: "wide_integer_division_by_constant_zero",
+            declared: Module,
+            why: "a `u128` quotient and remainder by a module constant that is zero call the \
+                  division routine behind a zero-divisor test, which traps when the program \
+                  runs; no stage refuses it ahead of time",
+        },
+        Shape {
+            stem: "wide_integer_division_by_zero",
+            declared: TypeCheck,
+            why: "a 128-bit `/` whose divisor is the literal `0` is a division by zero the type \
+                  checker sees before any later stage",
+        },
+        Shape {
+            stem: "reserved_function_name",
+            declared: CodegenRefused {
+                refusal: "the function `__inf_mul128_u` is named with the prefix `__inf_`, which \
+                          is reserved for the routines the compiler generates",
+                at: "3:8",
             },
-            why: "128-bit multiplication has no lowering yet, so a `u128` product is refused \
-                  at the operator, ahead of its two converted operands",
+            why: "the prefix names the routines code generation synthesizes for 128-bit `*`, `/` \
+                  and `%`, so a function of the program could share a routine's name; the \
+                  refusal does not wait for the module to need the routine",
         },
         Shape {
             stem: "wide_integer_negation",
@@ -866,12 +887,11 @@ mod gate {
             );
             match (shape.declared, &outcome) {
                 (Module, Outcome::Module) | (TypeCheck, Outcome::TypeCheckFailed) => {}
-                (WideIntegerRefused { refusal, at }, Outcome::CodegenFailed(message)) => {
+                (CodegenRefused { refusal, at }, Outcome::CodegenFailed(message)) => {
                     let expected = format!("{at}: {refusal}");
-                    if !message.starts_with(&expected) || !message.contains("#559") {
+                    if !message.starts_with(&expected) {
                         failures.push(format!(
-                            "{stem}: expected a refusal starting {expected:?} and citing \
-                             #559, got {message:?}",
+                            "{stem}: expected a refusal starting {expected:?}, got {message:?}",
                             stem = shape.stem
                         ));
                     }

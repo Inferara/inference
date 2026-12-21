@@ -66,4 +66,6 @@ mod void_forms;
 mod wide_arith;
 mod wide_harness;
 mod wide_integer;
+mod wide_muldiv;
 mod wide_results;
+mod wide_runtime;

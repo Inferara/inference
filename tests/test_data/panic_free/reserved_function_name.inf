@@ -1,0 +1,3 @@
+// A function named like a routine code generation synthesizes, in a module that
+// multiplies no 128-bit value: the reserved prefix is refused all the same.
+pub fn __inf_mul128_u(x: i32) -> i32 { return x; }

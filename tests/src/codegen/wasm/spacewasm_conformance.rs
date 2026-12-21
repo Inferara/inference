@@ -304,6 +304,7 @@ mod spacewasm_conformance_tests {
         Maxima(1, 1, 1),
     ),
     ("codegen/wasm/void_forms/void_return_inside_if/void_return_inside_if.wasm", Maxima(2, 2, 3)),
+    ("codegen/wasm/wide_runtime/wide_runtime.wasm", Maxima(4, 9, 17)),
     ];
 
     /// Reads a golden, panicking with the path rather than with an io error

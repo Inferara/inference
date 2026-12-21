@@ -1,0 +1,5 @@
+// A `u128` quotient and remainder by a module constant that is zero: nothing
+// refuses it ahead of time, and the zero-divisor test before each routine call
+// traps when it runs.
+const ZERO: u128 = 0;
+pub fn f(x: u128) -> bool { return x / ZERO == x % ZERO; }

@@ -41,8 +41,9 @@
 //! rows at [`GuardWidth::I128`] read the overflow condition from the words
 //! their sequence left there; the negation row spills the result into the
 //! same scratch itself. Either way they borrow that scratch instead of
-//! reserving slots of their own. There is no two-word multiplication row: `*`
-//! at 128 bits is refused before a guard is asked of it.
+//! reserving slots of their own. A product is computed by a routine the module
+//! synthesizes ([`crate::wide_runtime`]), which returns its overflow test with
+//! it; the multiplication row at [`GuardWidth::I128`] only traps on that flag.
 //!
 //! [`guard_kind`] is the single source of truth for whether a row applies: both
 //! the emission sites and the pre-body scratch reservation ask it, so the two
@@ -213,6 +214,14 @@ fn machine_width(number: NumberType) -> Word {
 
 /// One row of the catalogue: an operator at a width, with the check that
 /// decides whether its result fits.
+///
+/// Each row's stack effect, as [`emit`] states it in full: a one-word binary
+/// row `[a, b] -> [r]`, emitting the operation itself; a negation or narrow
+/// row `[p] -> [p]`, a post-check; a conversion row `[s] -> [s]`, a pre-check
+/// (both words of a 128-bit source); a 128-bit sum or difference
+/// `[a.lo, a.hi, b.lo, b.hi] -> [r.lo, r.hi]`; a 128-bit negation
+/// `[r.lo, r.hi] -> [r.lo, r.hi]`; and a 128-bit product `[flag] -> []`, the
+/// trap on the overflow flag its routine returned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum GuardKind {
     /// `a + b` signed: overflow iff `(r <s a) != (b <s 0)`; at 128 bits, iff
@@ -221,8 +230,8 @@ pub(crate) enum GuardKind {
     /// `a - b` signed: overflow iff `(r <s a) != (b >s 0)`; at 128 bits, iff
     /// `a` and `b` differ in sign and `r` has the sign of `b`.
     SignedSub(GuardWidth),
-    /// `a * b` signed, checked by dividing the product back by `b`. Never at
-    /// 128 bits.
+    /// `a * b` signed, checked by dividing the product back by `b`; at 128
+    /// bits, by the overflow flag the multiplication routine returns.
     SignedMul(GuardWidth),
     /// `-a` signed: overflow iff the result is the width's minimum, the one
     /// value whose negation is not representable.
@@ -233,8 +242,8 @@ pub(crate) enum GuardKind {
     /// `a - b` unsigned: overflow iff `a <u b`, tested before subtracting at
     /// one word and after it at two.
     UnsignedSub(GuardWidth),
-    /// `a * b` unsigned, checked by dividing the product back by `b`. Never at
-    /// 128 bits.
+    /// `a * b` unsigned, checked by dividing the product back by `b`; at 128
+    /// bits, by the overflow flag the multiplication routine returns.
     UnsignedMul(GuardWidth),
     /// A promoted-i32 operator at a narrow width: overflow iff re-narrowing the
     /// promoted result changes it.
@@ -268,14 +277,11 @@ pub(crate) enum ModeSource {
 /// the analysis rules ask too — so which operators are governed, a conversion's
 /// included, is decided once.
 ///
-/// `None` covers three separate cases. Two lower exactly as they do without
-/// guards: an operator whose effective mode is wrapping, and an operator the
-/// type does not have — unsigned negation, which the type checker rejects, so
-/// no unsigned row exists. That question is `NumberType::has_operator`, the one
-/// the classifier asks as well. The third lowers not at all: a multiplication
-/// of 128-bit integers has no row, because code generation refuses the
-/// operator before it could emit it or its guard (#559). Their sums,
-/// differences and negations, and a conversion from or to one, do have rows.
+/// `None` covers two separate cases, both of which lower exactly as they do
+/// without guards: an operator whose effective mode is wrapping, and an
+/// operator the type does not have — unsigned negation, which the type checker
+/// rejects, so no unsigned row exists. That question is
+/// `NumberType::has_operator`, the one the classifier asks as well.
 #[must_use = "the classification is the answer; this emits nothing on its own"]
 pub(crate) fn guard_kind(governed: GovernedOperator, mode: ArithMode) -> Option<GuardKind> {
     if mode != ArithMode::Checked {
@@ -302,9 +308,6 @@ pub(crate) fn guard_kind(governed: GovernedOperator, mode: ArithMode) -> Option<
         })),
         GuardedOp::Add => row(GuardKind::SignedAdd, Some(GuardKind::UnsignedAdd)),
         GuardedOp::Sub => row(GuardKind::SignedSub, Some(GuardKind::UnsignedSub)),
-        // No row multiplies two words: code generation refuses `*` on a
-        // 128-bit operand before it would ask for one (#559).
-        GuardedOp::Mul if source.bits() == 128 => None,
         GuardedOp::Mul => row(GuardKind::SignedMul, Some(GuardKind::UnsignedMul)),
         GuardedOp::Neg => row(GuardKind::SignedNeg, None),
     }
@@ -343,19 +346,25 @@ impl GuardKind {
     ///
     /// The full-width binary rows do: their test reads operands the operation
     /// consumes, so the guard has to save them before operating. The negation
-    /// and narrow rows are post-checks on a value already on the stack. The
-    /// conversion row emits no operation either, for the opposite reason: it is
-    /// a pre-check on the operand, and the caller converts after it.
+    /// and narrow rows are post-checks on a value already on the stack, and so
+    /// is the 128-bit multiplication row, a test of the flag the routine the
+    /// call site called returns. The conversion row emits no operation either,
+    /// for the opposite reason: it is a pre-check on the operand, and the
+    /// caller converts after it.
     #[must_use = "the answer decides whether the caller emits the operation itself"]
     pub(crate) fn replaces_the_operation(self) -> bool {
         match self {
+            GuardKind::SignedMul(GuardWidth::I128)
+            | GuardKind::UnsignedMul(GuardWidth::I128)
+            | GuardKind::SignedNeg(_)
+            | GuardKind::NarrowFit(_)
+            | GuardKind::CastFit(_) => false,
             GuardKind::SignedAdd(_)
             | GuardKind::SignedSub(_)
             | GuardKind::SignedMul(_)
             | GuardKind::UnsignedAdd(_)
             | GuardKind::UnsignedSub(_)
             | GuardKind::UnsignedMul(_) => true,
-            GuardKind::SignedNeg(_) | GuardKind::NarrowFit(_) | GuardKind::CastFit(_) => false,
         }
     }
 
@@ -591,7 +600,9 @@ impl GuardScratchPool {
 /// a sum or a difference consumes `[a.lo, a.hi, b.lo, b.hi]` and leaves
 /// `[r.lo, r.hi]`, emitting the two-word operation itself, and a negation's
 /// row is a post-check on `[r.lo, r.hi]`. They write the function's 128-bit
-/// scratch, which `scratch` then is.
+/// scratch, which `scratch` then is. A product's row is the exception: its
+/// routine computes the overflow test along with the product and returns it,
+/// so the row consumes that `[flag]` and leaves nothing, writing no scratch.
 ///
 /// `depth` is the enclosing block depth, bumped around every `if` this emits so
 /// that a `break` in surrounding code still counts its levels correctly.
@@ -652,7 +663,9 @@ fn emit_in_one_word(func: &mut Function, depth: &mut u32, kind: GuardKind, scrat
 }
 
 /// [`emit`] for a 128-bit row: the two-word sum or difference with its
-/// overflow test, or the test of a negation's result, then the trap.
+/// overflow test, the test of a negation's result, or nothing for a product,
+/// whose routine has left its test, the overflow flag, on the stack; then the
+/// trap.
 ///
 /// # Panics
 ///
@@ -681,13 +694,16 @@ fn emit_in_two_words(func: &mut Function, depth: &mut u32, kind: GuardKind, scra
             cov_mark::hit!(wasm_codegen_overflow_guard_neg);
             wide::emit_is_min(func, scratch);
         }
+        GuardKind::SignedMul(GuardWidth::I128) | GuardKind::UnsignedMul(GuardWidth::I128) => {
+            cov_mark::hit!(wasm_codegen_overflow_guard_mul);
+        }
         GuardKind::SignedAdd(GuardWidth::I32 | GuardWidth::I64)
         | GuardKind::SignedSub(GuardWidth::I32 | GuardWidth::I64)
         | GuardKind::SignedNeg(GuardWidth::I32 | GuardWidth::I64)
         | GuardKind::UnsignedAdd(GuardWidth::I32 | GuardWidth::I64)
         | GuardKind::UnsignedSub(GuardWidth::I32 | GuardWidth::I64)
-        | GuardKind::SignedMul(_)
-        | GuardKind::UnsignedMul(_)
+        | GuardKind::SignedMul(GuardWidth::I32 | GuardWidth::I64)
+        | GuardKind::UnsignedMul(GuardWidth::I32 | GuardWidth::I64)
         | GuardKind::NarrowFit(_)
         | GuardKind::CastFit(_) => {
             panic!("{kind:?} has no two-word sequence and is handed one-word slots")
@@ -1192,11 +1208,11 @@ mod tests {
             (NumberType::U64, GuardedOp::Neg, None),
             (NumberType::I128, GuardedOp::Add, Some(SignedAdd(I128))),
             (NumberType::I128, GuardedOp::Sub, Some(SignedSub(I128))),
-            (NumberType::I128, GuardedOp::Mul, None),
+            (NumberType::I128, GuardedOp::Mul, Some(SignedMul(I128))),
             (NumberType::I128, GuardedOp::Neg, Some(SignedNeg(I128))),
             (NumberType::U128, GuardedOp::Add, Some(UnsignedAdd(I128))),
             (NumberType::U128, GuardedOp::Sub, Some(UnsignedSub(I128))),
-            (NumberType::U128, GuardedOp::Mul, None),
+            (NumberType::U128, GuardedOp::Mul, Some(UnsignedMul(I128))),
             (NumberType::U128, GuardedOp::Neg, None),
         ];
         assert_eq!(
@@ -1225,20 +1241,13 @@ mod tests {
     /// would be a rule speaking about a guard the bytes do not carry.
     ///
     /// The 128-bit types have every operator their narrower kin have, and a
-    /// row for each but multiplication: code generation refuses `*` on a
-    /// 128-bit operand before it would emit the operator, so no guard is asked
-    /// of one (#559).
+    /// row for each.
     #[test]
     fn a_guard_exists_exactly_where_the_type_has_the_operator() {
         for &number in NumberType::ALL {
             for op in ARITHMETIC {
                 let guarded = guard_kind(arithmetic(op, number), ArithMode::Checked).is_some();
-                if number.bits() == 128 && op == GuardedOp::Mul {
-                    assert!(!guarded, "{number:?} under {op:?} has no row");
-                    assert!(number.has_operator(op), "{number:?} under {op:?}");
-                } else {
-                    assert_eq!(guarded, number.has_operator(op), "{number:?} under {op:?}");
-                }
+                assert_eq!(guarded, number.has_operator(op), "{number:?} under {op:?}");
             }
         }
     }
@@ -1666,7 +1675,8 @@ mod tests {
 
     /// A module whose single exported function feeds `kind` the operands it
     /// claims to consume and returns the value it leaves — both words of each,
-    /// for a conversion from a 128-bit source and for a 128-bit row.
+    /// for a conversion from a 128-bit source and for a 128-bit row, and the
+    /// routine's flag for a 128-bit product.
     ///
     /// The pool is declared at the base the reservation would give it in a
     /// function with no other locals, so the guard writes the slots it was
@@ -1686,9 +1696,17 @@ mod tests {
         };
         let words = if two_words { 2 } else { 1 };
         let operands = if kind.replaces_the_operation() { 2 } else { 1 };
-        let arity = operands * words;
-        let params = vec![valtype; arity];
-        let results = vec![valtype; words];
+        // A 128-bit product's row consumes the overflow flag its routine
+        // returned, and leaves nothing.
+        let (params, results) = if matches!(
+            kind,
+            GuardKind::SignedMul(GuardWidth::I128) | GuardKind::UnsignedMul(GuardWidth::I128)
+        ) {
+            (vec![ValType::I32], Vec::new())
+        } else {
+            (vec![valtype; operands * words], vec![valtype; words])
+        };
+        let arity = params.len();
 
         let mut types = TypeSection::new();
         types.ty().function(params.clone(), results);

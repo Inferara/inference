@@ -559,14 +559,16 @@ struct GuardRow {
 /// the machine's own division trap. And negation, which the emitter lowers as a
 /// subtraction from zero, costs the width of the constant it compares against.
 ///
-/// The 128-bit rows are `+` and `-` at both types and negation at `i128`; `*`
-/// has no row there. Each costs only its test and the trap: the sum or
-/// difference it checks is the same two-word sequence the unguarded operator
-/// emits, and its test reads the words that sequence left in the function's
-/// 128-bit scratch. The unsigned rows cost more than the signed ones because
-/// their test is a two-word comparison, where a signed test reads only the
-/// signs of high words; negation pays for its `i128::MIN` constant, as the
-/// one-word negations pay for theirs.
+/// The 128-bit rows are `+`, `-` and `*` at both types and negation at `i128`.
+/// Each costs only its test and the trap: the sum or difference it checks is
+/// the same two-word sequence the unguarded operator emits, and its test reads
+/// the words that sequence left in the function's 128-bit scratch. The
+/// unsigned rows cost more than the signed ones because their test is a
+/// two-word comparison, where a signed test reads only the signs of high
+/// words; negation pays for its `i128::MIN` constant, as the one-word
+/// negations pay for theirs. A product is computed by a routine in both
+/// sources, which returns its overflow test with it, so the guard is the trap
+/// on that flag where the unguarded product drops it: 3 bytes.
 const CATALOGUE: &[GuardRow] = &[
     GuardRow { width: "i8", form: Binary("+"), guard: 13 },
     GuardRow { width: "i8", form: Binary("-"), guard: 13 },
@@ -598,9 +600,11 @@ const CATALOGUE: &[GuardRow] = &[
     GuardRow { width: "u64", form: Binary("*"), guard: 30 },
     GuardRow { width: "i128", form: Binary("+"), guard: 20 },
     GuardRow { width: "i128", form: Binary("-"), guard: 20 },
+    GuardRow { width: "i128", form: Binary("*"), guard: 3 },
     GuardRow { width: "i128", form: Negation, guard: 28 },
     GuardRow { width: "u128", form: Binary("+"), guard: 23 },
     GuardRow { width: "u128", form: Binary("-"), guard: 21 },
+    GuardRow { width: "u128", form: Binary("*"), guard: 3 },
 ];
 
 /// What a function's local declarations grow by when a guard first reserves
