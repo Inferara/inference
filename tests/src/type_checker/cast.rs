@@ -1009,3 +1009,133 @@ fn operand_mismatch_advice_type_checks() {
         assert_eq!(diagnostics(source), Vec::<String>::new(), "{source}");
     }
 }
+
+/// An enum is refused as a target as it is as an operand: a stored tag does
+/// not come back as a variant, and an integer that is not a tag has none.
+#[test]
+fn invalid_conversion_to_an_enum() {
+    let source = "enum Color { Red, Green } fn f(tag: u8) -> Color { return tag as Color; }";
+    assert_eq!(
+        diagnostics(source),
+        [format!(
+            "{} cannot convert `u8` to `Color` with `as`; {HEAD}",
+            at(source, "tag as")
+        )]
+    );
+    let source = "enum Color { Red, Green } fn f() -> i32 { return Color::Green as i32; }";
+    assert_eq!(
+        diagnostics(source),
+        [format!(
+            "{} cannot convert `Color` to `i32` with `as`; {HEAD}",
+            at(source, "Color::Green as")
+        )]
+    );
+}
+
+/// The C idioms that count with a comparison: the operand is a `bool`
+/// expression rather than a `bool` variable, and the refusal is the same.
+#[test]
+fn invalid_conversion_of_a_comparison() {
+    for (source, needle, to) in [
+        ("fn f(x: i32) -> i32 { return (x > 0) as i32 - (x < 0) as i32; }", "(x > 0)", "i32"),
+        ("fn f(n: u8, x: u8) -> u8 { return n + (x == 7) as u8; }", "(x == 7)", "u8"),
+        ("fn f(a: bool, b: bool) -> u64 { return (a && !b) as u64; }", "(a && !b)", "u64"),
+    ] {
+        let errors = diagnostics(source);
+        assert_eq!(
+            errors[0],
+            format!(
+                "{} cannot convert `bool` to `{to}` with `as`; {HEAD}\n{BOOL_OPERAND_NOTE}",
+                at(source, needle)
+            ),
+            "{source}"
+        );
+        assert_eq!(errors.len(), source.matches(" as ").count(), "{source}: {errors:?}");
+    }
+}
+
+/// A conversion is redundant against the type its operand was declared with,
+/// wherever that declaration is: a field, an element, a callee's result, a
+/// method's result.
+#[test]
+fn redundant_conversion_of_a_field_an_element_and_a_call() {
+    for (source, needle, ty) in [
+        ("struct P { a: u16; } fn f(p: P) -> u16 { return p.a as u16; }", "p.a as", "u16"),
+        ("fn f(a: [u8; 4]) -> u8 { return a[1] as u8; }", "a[1] as", "u8"),
+        ("fn g() -> i64 { return 3; } fn f() -> i64 { return g() as i64; }", "g() as", "i64"),
+        (
+            "struct P { a: i8; fn get(self) -> i8 { return self.a; } } \
+             fn f(p: P) -> i8 { return p.get() as i8; }",
+            "p.get() as",
+            "i8",
+        ),
+    ] {
+        assert_eq!(
+            diagnostics(source),
+            [format!(
+                "{} the operand already has type `{ty}`, so `as {ty}` converts nothing; remove it",
+                at(source, needle)
+            )],
+            "{source}"
+        );
+    }
+}
+
+/// `as` binds tighter than the arithmetic around it, so converting only the
+/// last operand of a narrow sum widens that operand and leaves the sum mixed.
+/// Widening after the addition or widening both operands is accepted.
+#[test]
+fn converting_only_the_last_operand_does_not_widen_the_expression() {
+    for (source, symbol, operator, left, right) in [
+        ("fn f(a: u32, b: u32) -> u64 { return a + b as u64; }", "+", "Add", "u32", "u64"),
+        ("fn f(a: i16, b: i16) -> i32 { return a * b as i32; }", "*", "Mul", "i16", "i32"),
+        ("fn f(a: u8, n: u32) -> u32 { return a << n as u16; }", "<<", "Shl", "u8", "u16"),
+        ("fn f(a: u32, b: u32) -> bool { return a < b as u64; }", "<", "Lt", "u32", "u64"),
+    ] {
+        let errors = diagnostics(source);
+        let expected = format!(
+            "{} cannot apply operator `{operator}` to operands of different types: `{left}` and \
+             `{right}`\n",
+            at(source, &format!("a {symbol}"))
+        );
+        assert!(errors.iter().any(|e| e.starts_with(&expected)), "{expected}: {errors:?}");
+    }
+    for source in [
+        "fn f(a: u32, b: u32) -> u64 { return (a + b) as u64; }",
+        "fn f(a: u32, b: u32) -> u64 { return a as u64 + b as u64; }",
+        "fn f(a: i16, b: i16) -> i32 { return a as i32 * b as i32; }",
+        "fn f(a: u8, n: u32) -> u8 { return a << n as u8; }",
+        "fn f(a: u32, b: u64) -> bool { return a as u64 < b; }",
+    ] {
+        assert_eq!(diagnostics(source), Vec::<String>::new(), "{source}");
+    }
+}
+
+/// Without its conversion a value of another width is refused in each position
+/// that names a type; the same program with the conversion checks.
+#[test]
+fn a_missing_conversion_is_a_mismatch_in_every_position() {
+    for (source, converted, expected, found) in [
+        (
+            "fn g(v: u8) -> u8 { return v; } fn f(x: u32) -> u8 { return g(x); }",
+            "g(x as u8)",
+            "u8",
+            "u32",
+        ),
+        ("fn f(x: u8) -> u64 { return (x); }", "(x as u64)", "u64", "u8"),
+        ("fn f(x: i64) { let mut y: i32 = 0; y = (x); }", "(x as i32)", "i32", "i64"),
+        ("struct P { a: u16; } fn f(x: i8) -> P { return P { a: (x) }; }", "(x as u16)", "u16", "i8"),
+        ("fn f(x: u32) { let mut a: [u8; 2] = [0, 0]; a[0] = (x); }", "(x as u8)", "u8", "u32"),
+    ] {
+        let errors = diagnostics(source);
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        assert!(
+            errors[0].contains(&format!("expected `{expected}`, found `{found}`")),
+            "{source}: {errors:?}"
+        );
+        let bare = if converted.starts_with('g') { "g(x)" } else { "(x)" };
+        let fixed = source.replace(bare, converted);
+        assert_ne!(fixed, source);
+        assert_eq!(diagnostics(&fixed), Vec::<String>::new(), "{fixed}");
+    }
+}
