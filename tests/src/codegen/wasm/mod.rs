@@ -64,6 +64,7 @@ mod unnamed_params;
 mod validation;
 mod void_forms;
 mod wide_arith;
+mod wide_examples;
 mod wide_harness;
 mod wide_integer;
 mod wide_muldiv;
