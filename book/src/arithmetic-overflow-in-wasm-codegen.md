@@ -2,7 +2,7 @@
 
 Inference compiles to WebAssembly. WebAssembly integer arithmetic wraps silently on overflow for add, subtract, and multiply. This document explains what that means exactly, how it differs from other languages, what Inference's codegen does, and why this matters for a language that targets formal verification.
 
-Inference does not pass that behavior through. `+`, `-`, `*` and unary `-` trap when the result leaves the operand type, and `wrapping(e)` is how a program asks for the machine's answer instead: it makes every one of those operators written between its parentheses wrap. `checked(e)` names the other direction, which is what an operator no annotation encloses already does. [Checked and Wrapping Arithmetic](#checked-and-wrapping-arithmetic) is the surface, the guard shapes it emits, and what a proof can say about them. The lowering examples before it are the wrapping ones, and each carries the annotation that selects them.
+Inference does not pass that behavior through. `+`, `-`, `*` and unary `-` trap when the result leaves the operand type, an `as` conversion that can lose a value traps when the value does not fit its target, and `wrapping(e)` is how a program asks for the machine's answer instead: it makes every one of those operators written between its parentheses wrap. `checked(e)` names the other direction, which is what an operator no annotation encloses already does. [Checked and Wrapping Arithmetic](#checked-and-wrapping-arithmetic) is the surface, the guard shapes it emits, and what a proof can say about them. The lowering examples before it are the wrapping ones, and each carries the annotation that selects them.
 
 ## The Problem
 
@@ -179,17 +179,18 @@ This is the same `rem_u` opcode the uzumaki draw uses to constrain an enum draw 
 
 ## Checked and Wrapping Arithmetic
 
-`checked(e)` and `wrapping(e)` are prefix expression forms that fix how the arithmetic written inside `e` behaves on overflow. `checked(e)` makes every `+`, `-`, `*` and unary `-` between its parentheses trap when the mathematical result leaves the operand type; `wrapping(e)` makes them compute the result modulo two to the power of the width, which is what the bare WebAssembly operator does. The expression has the type of `e`.
+`checked(e)` and `wrapping(e)` are prefix expression forms that fix how the arithmetic written inside `e` behaves on overflow. `checked(e)` makes every `+`, `-`, `*` and unary `-` between its parentheses trap when the mathematical result leaves the operand type, and every `as` conversion that can lose a value trap when the value does not fit its target; `wrapping(e)` makes them compute the result modulo two to the power of the width, which is what the bare WebAssembly operator does, and makes such a conversion keep the target's low bits. The expression has the type of `e`.
 
 Both words are reserved. Nothing in a program may be named `checked` or `wrapping` — not a variable, a constant or a function, not a struct field, a method or an enum variant, and not a source file, whose stem becomes a module path segment.
 
 ### What an annotation governs
 
-The rule is lexical and it is about the parentheses. An annotation reaches the `+`, `-`, `*` and unary `-` written between its own, and no others:
+The rule is lexical and it is about the parentheses. An annotation reaches the `+`, `-`, `*`, unary `-` and lossy `as` conversions written between its own, and no others:
 
 - **They nest, innermost first.** In `checked(a * wrapping(b + c))` the multiply traps and the addition wraps. The inner annotation restores wrapping inside a region the outer one had made checked.
 - **They do not reach into a callee.** `wrapping(f(x))` annotates the call, not `f`'s body, which keeps whatever its own source says. This is the mistake authors of hashes, mixers and pseudo-random generators make most often, so the compiler rejects an annotation with no operator to govern outright (analysis rule **A053**) rather than letting it read as a guarantee nothing backs.
 - **A negative number is one token, not a negation.** `-2147483648` carries its own sign, so `wrapping(-2147483648)` governs no operator and is the same A053 error.
+- **A conversion is governed only when it can lose a value.** `x as u8` on an `i32` traps, checked, on a value outside `0..=255` and keeps the low eight bits under `wrapping(...)`; `x as u64` on a `u32` cannot lose a value, so `wrapping(x as u64)` governs nothing and is the same A053 error. A change of sign counts as lossy whenever it can drop a value — `i8 as u64` widens yet traps, checked, on a negative operand.
 - **`/`, `%`, the shifts and the bitwise operators are never governed.** Signed division traps on its own at the one quotient a width cannot hold, `%` cannot overflow at any width, and a shift discards the bits it moves out by definition.
 - **The inner expression may be any scalar.** `checked(a + b > c)` is a boundary shape authors write, and the `bool` the comparison yields is a fine thing to annotate — the arithmetic being governed is inside it. A struct, an array, a unit value or a function has no arithmetic to govern and is a type error.
 - **A `const` initializer is an ordinary expression.** `const SCALE: i32 = wrapping(2147483647 + 1);` is how a wrapped constant is written.
@@ -217,7 +218,7 @@ Each width class the pool holds costs a further 2 bytes of locals declarations. 
 
 Four things about that table are worth a sentence each.
 
-**Multiply is checked by dividing back.** There is no wider width and no conversion opcode in the emitter's vocabulary, so the product is recovered by `r /s b` and compared against `a`. That check has two inputs it must not be handed: `b == 0`, where the division traps, and `(a, b) = (MIN, -1)`, where the division would reach WebAssembly's own `integer overflow` trap. Both arms are therefore explicit and both come before any division runs. Without the `b == -1` arm the multiply would still refuse the overflow, but by the wrong trap.
+**Multiply is checked by dividing back.** There is no wider width to compute an `i64` product in, so the product is recovered by `r /s b` and compared against `a`. That check has two inputs it must not be handed: `b == 0`, where the division traps, and `(a, b) = (MIN, -1)`, where the division would reach WebAssembly's own `integer overflow` trap. Both arms are therefore explicit and both come before any division runs. Without the `b == -1` arm the multiply would still refuse the overflow, but by the wrong trap.
 
 **Narrow widths are cheap because the promoted value is still there.** An `i8` operator runs at `i32` and is re-narrowed afterwards, so overflow is exactly "re-narrowing changes the result". The guard runs the same re-narrowing every narrow operation already ends with and leaves its value behind, which is why the lowering site does not emit that re-narrowing a second time.
 
@@ -267,7 +268,7 @@ pub fn run() -> i64 {
 }
 ```
 
-`run` traps. Write the multiply as `wrapping(a * b)` and it returns -814970044416 for a true value of 16777216000000, which is the failure mode this design exists to end. The language cannot compute the right answer here — there is no wider type, no cast and no widening multiply — so what the guard buys is a loud failure in place of a quiet wrong number.
+`run` traps. Write the multiply as `wrapping(a * b)` and it returns -814970044416 for a true value of 16777216000000, which is the failure mode this design exists to end. The language cannot compute the right answer here — there is no type wider than `i64` and no widening multiply — so what the guard buys is a loud failure in place of a quiet wrong number.
 
 ### What a proof can say about it
 
@@ -401,9 +402,9 @@ Inference treats a checked overflow check as both things at once: a runtime trap
 
 ## Current Implementation Details
 
-Arithmetic lowering is in `core/wasm-codegen/src/compiler.rs`, and the guard catalogue it consults is `core/wasm-codegen/src/overflow_guard.rs`. There are exactly two source-level arithmetic lowering sites — the binary expression and the prefix unary one — which is what keeps the annotation's reach tractable: the several dozen other add/sub/mul emissions in the crate are frame, offset and index arithmetic reached through different code paths, so they are never inside an annotated expression and are excluded by construction rather than by a predicate.
+Arithmetic lowering is in `core/wasm-codegen/src/compiler.rs`, and the guard catalogue it consults is `core/wasm-codegen/src/overflow_guard.rs`. There are exactly three source-level lowering sites an annotation governs — the binary expression, the prefix unary one and the `as` conversion (`lower_cast_expression`) — which is what keeps the annotation's reach tractable: the several dozen other add/sub/mul emissions in the crate are frame, offset and index arithmetic reached through different code paths, so they are never inside an annotated expression and are excluded by construction rather than by a predicate.
 
-`overflow_guard::guard_kind` is the single classifier. Both lowering sites ask it what to emit, and the pre-body pass that reserves the scratch pool asks it what to reserve, so a body cannot reach a guard whose scratch was never reserved.
+`overflow_guard::guard_kind` is the single guard catalogue, fed by `TypedContext::governed_operator`, the classifier analysis asks too. All three lowering sites ask it what to emit, and the pre-body pass that reserves the scratch pool asks it what to reserve, so a body cannot reach a guard whose scratch was never reserved.
 
 **`lower_binary_expression`** dispatches on the left operand's `TypeInfoKind` using `is_i64_type()` and `is_unsigned_type()`. Where the effective mode is wrapping it emits a single WASM instruction with no surrounding guards:
 
@@ -435,15 +436,15 @@ func.instruction(&Instruction::I32Const(val));
 
 The boundary suite is `tests/src/codegen/wasm/arith_overflow.rs`, and it carries eight cases twice. `i32::MAX + 1`, `i32::MIN - 1`, `i64::MAX + 1`, `i64::MIN - 1`, `u32::MAX + 1`, `i32::MAX * 2`, `-i32::MIN` and `-i64::MIN` are each written once with `wrapping(...)` over constants, asserting the modular value, and once over parameters with no annotation, asserting that the call traps on the vector its twin wraps at. Parameters are what makes the second half writable at all: a constant whose result leaves its type is refused by A052 before code generation, and the golden path runs analysis.
 
-The guarded half is `tests/src/codegen/wasm/checked_arith.rs`, over a fixture carrying one exported function per catalogue row plus the reproducer. Its execution matrix runs each row at its boundary vectors and asserts the trap *kind* rather than merely that a trap occurred — the vector that makes that necessary is `(MIN, -1)` at a signed multiply, which is the one an unguarded round-trip check would fail through the machine's `integer overflow` trap instead. It also pins the vectors that must **not** trap, `2^62 * -2` landing exactly on `i64::MIN` among them.
+The guarded half is `tests/src/codegen/wasm/checked_arith.rs`, over a fixture carrying one exported function per arithmetic catalogue row plus the reproducer; the conversion rows, `CastFit`, live in the `cast` fixture and `tests/src/codegen/wasm/cast.rs`, which also runs every ordered pair of the eight integer types against Rust's `as`. Its execution matrix runs each row at its boundary vectors and asserts the trap *kind* rather than merely that a trap occurred — the vector that makes that necessary is `(MIN, -1)` at a signed multiply, which is the one an unguarded round-trip check would fail through the machine's `integer overflow` trap instead. It also pins the vectors that must **not** trap, `2^62 * -2` landing exactly on `i64::MIN` among them.
 
 ## Limitations and Open Questions
 
 ### Reaching a Value the Language Cannot Compute
 
-A guard turns a wrong answer into a trap; it does not produce the right one. The reproducer above needs the high half of a 64-by-64 product, and there is nothing in the language to hold it: no type wider than `i64`, no cast operator, and no widening multiply. An author who needs that value has to change the algorithm, not the annotation.
+A guard turns a wrong answer into a trap; it does not produce the right one. The reproducer above needs the high half of a 64-by-64 product, and there is nothing in the language to hold it: no type wider than `i64`, and no widening multiply. An author who needs that value has to change the algorithm, not the annotation.
 
-The narrow types are the same shape of problem at the other end. `i8` and `u8` arithmetic reaches its boundary early, and Rust's escape of widening each operand is unavailable — two different types never combine, and there is no cast to reach a wider one. Declare the arithmetic at the width the result needs; narrow types are for storage and boundaries.
+The narrow types reach their boundary early, and two different types never combine implicitly. Widen each operand with `as` — `a as i32 * b as i32` for two `i8`s cannot overflow — or declare the arithmetic at the width the result needs; narrow types are for storage and boundaries.
 
 ### Constant Folding and Compile-Time Detection
 

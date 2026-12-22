@@ -2,16 +2,20 @@
 //!
 //! Expression precedence is encoded as numeric binding powers, defined in the
 //! `bp` module below.
-//! Binary operators are left-associative except `**`, which is right. Prefix
-//! `! - ~` bind at `UNARY`; postfix call `(`, member `.`, type-member `::` and
-//! index `[` bind tighter still.
+//! Binary operators are left-associative except `**`, which is right. The
+//! conversion `expression as type` binds tighter than every binary operator,
+//! `**` included, and is left-associative, so `a * b as T` is `a * (b as T)` and
+//! `a as T as U` is `(a as T) as U`; its right side is a full type. Prefix
+//! `! - ~` bind tighter than `as`, so `-x as T` is `(-x) as T`; postfix call
+//! `(`, member `.`, type-member `::` and index `[` bind tighter still.
 //!
-//! Named expression nodes (`binary_expression`, `prefix_unary_expression`,
-//! `function_call_expression`, `member_access_expression`,
-//! `type_member_access_expression`, `array_index_access_expression`,
-//! `parenthesized_expression`, `struct_expression`, the literals,
-//! `uzumaki_keyword`, `arith_mode_expression`) each emit a CST node. The hidden
-//! `_expression`, `_literal`, `_name` arms only dispatch.
+//! Named expression nodes (`binary_expression`, `cast_expression`,
+//! `prefix_unary_expression`, `function_call_expression`,
+//! `member_access_expression`, `type_member_access_expression`,
+//! `array_index_access_expression`, `parenthesized_expression`,
+//! `struct_expression`, the literals, `uzumaki_keyword`,
+//! `arith_mode_expression`) each emit a CST node. The hidden `_expression`,
+//! `_literal`, `_name` arms only dispatch.
 
 use crate::grammar::types;
 use crate::lexer::is_ident_start;
@@ -33,6 +37,7 @@ mod bp {
     pub(super) const ADD: u8 = 97;
     pub(super) const MUL: u8 = 98;
     pub(super) const POW: u8 = 99;
+    pub(super) const CAST: u8 = 100;
 }
 
 /// The left binding power of a binary operator token, or `None` if the token is
@@ -92,13 +97,26 @@ pub(crate) fn expr_no_struct(p: &mut Parser) {
     expr_bp(p, 0, false);
 }
 
-/// The Pratt loop: parse a unary/atom operand, then fold in binary operators
-/// whose binding power exceeds `min_bp`. `allow_struct` controls whether a name
-/// followed by `{` is read as a struct literal.
+/// The Pratt loop: parse a unary/atom operand, then fold in `as` conversions
+/// and binary operators whose binding power exceeds `min_bp`. `allow_struct`
+/// controls whether a name followed by `{` is read as a struct literal.
 fn expr_bp(p: &mut Parser, min_bp: u8, allow_struct: bool) -> Option<CompletedMarker> {
     let mut lhs = unary_expr(p, allow_struct)?;
 
-    while let Some((op_bp, right_assoc)) = binary_bp(p.current()) {
+    loop {
+        if p.at(SyntaxKind::AsKw) {
+            if bp::CAST <= min_bp {
+                break;
+            }
+            let m = lhs.precede(p);
+            p.bump_any(); // `as`
+            types::type_(p);
+            lhs = m.complete(p, SyntaxKind::CastExpression);
+            continue;
+        }
+        let Some((op_bp, right_assoc)) = binary_bp(p.current()) else {
+            break;
+        };
         // Stop when the operator binds no tighter than the caller's floor. For a
         // right-associative operator at exactly the floor we still recurse, so
         // `a ** b ** c` nests to the right.

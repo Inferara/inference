@@ -2339,6 +2339,7 @@ fn canonicalize_in_term(
             canonicalize_in_term(left, aliases, applied);
             canonicalize_in_term(right, aliases, applied);
         }
+        HTerm::Cvt(_, operand) => canonicalize_in_term(operand, aliases, applied),
     }
 }
 

@@ -931,6 +931,21 @@ impl<'s> Lowering<'s> {
                 })
             }
             SyntaxKind::BinaryExpression => self.lower_binary_expression(node),
+            SyntaxKind::CastExpression => {
+                // The operand precedes `as`. The target is found by position, not
+                // by kind: a name is both a type and an expression node kind. A
+                // target the grammar could not parse has already been reported,
+                // so it falls back to the unit type without a second diagnostic.
+                let expr = self.lower_expression_or_error(node.nth_node(0), node);
+                let ty = match self.node_after_token(node, SyntaxKind::AsKw) {
+                    Some(type_node) => self.lower_type(type_node),
+                    None => self.alloc_simple_type(location, SimpleTypeKind::Unit),
+                };
+                self.arena.exprs.alloc(ExprData {
+                    location,
+                    kind: Expr::Cast { expr, ty },
+                })
+            }
             SyntaxKind::BoolLiteral
             | SyntaxKind::StringLiteral
             | SyntaxKind::NumberLiteral
@@ -1757,6 +1772,7 @@ fn is_expression_node(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::BinaryExpression
+            | SyntaxKind::CastExpression
             | SyntaxKind::PrefixUnaryExpression
             | SyntaxKind::ParenthesizedExpression
             | SyntaxKind::FunctionCallExpression
@@ -2925,6 +2941,218 @@ mod tests {
             Expr::PrefixUnary { op, .. } => assert_eq!(*op, UnaryOperatorKind::BitNot),
             other => panic!("expected prefix unary, got {other:?}"),
         }
+    }
+
+    /// The operand and target of the single conversion statement in `src`.
+    fn single_cast(arena: &AstArena) -> (ExprId, TypeId) {
+        match single_expr(arena) {
+            Expr::Cast { expr, ty } => (*expr, *ty),
+            other => panic!("expected a conversion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lowers_cast_to_each_primitive_target() {
+        for (src, expected) in [
+            ("fn f() { x as i8; }", SimpleTypeKind::I8),
+            ("fn f() { x as i16; }", SimpleTypeKind::I16),
+            ("fn f() { x as i32; }", SimpleTypeKind::I32),
+            ("fn f() { x as i64; }", SimpleTypeKind::I64),
+            ("fn f() { x as u8; }", SimpleTypeKind::U8),
+            ("fn f() { x as u16; }", SimpleTypeKind::U16),
+            ("fn f() { x as u32; }", SimpleTypeKind::U32),
+            ("fn f() { x as u64; }", SimpleTypeKind::U64),
+            ("fn f() { x as bool; }", SimpleTypeKind::Bool),
+            ("fn f() { x as (); }", SimpleTypeKind::Unit),
+        ] {
+            let arena = lower(src);
+            let (operand, ty) = single_cast(&arena);
+            assert_cond_ident(&arena, operand, "x");
+            assert_eq!(
+                type_kind(&arena, ty),
+                &TypeNode::Simple(expected),
+                "wrong target for {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lowers_cast_to_named_and_array_targets() {
+        let arena = lower("fn f() { x as Foo; }");
+        let (_, ty) = single_cast(&arena);
+        match type_kind(&arena, ty) {
+            TypeNode::Custom(name) => assert_eq!(arena.ident_name(*name), "Foo"),
+            other => panic!("expected a custom target, got {other:?}"),
+        }
+
+        let arena = lower("fn f() { x as m::Foo; }");
+        let (_, ty) = single_cast(&arena);
+        match type_kind(&arena, ty) {
+            TypeNode::Qualified { qualifier, name } => {
+                let qualifier: Vec<&str> =
+                    qualifier.iter().map(|id| arena.ident_name(*id)).collect();
+                assert_eq!(qualifier, ["m"]);
+                assert_eq!(arena.ident_name(*name), "Foo");
+            }
+            other => panic!("expected a qualified target, got {other:?}"),
+        }
+
+        let arena = lower("fn f() { x as [u8; 4]; }");
+        let (_, ty) = single_cast(&arena);
+        match type_kind(&arena, ty) {
+            TypeNode::Array { element, size } => {
+                assert_eq!(
+                    type_kind(&arena, *element),
+                    &TypeNode::Simple(SimpleTypeKind::U8)
+                );
+                assert!(
+                    matches!(&arena[*size].kind, Expr::NumberLiteral { value } if value == "4")
+                );
+            }
+            other => panic!("expected an array target, got {other:?}"),
+        }
+    }
+
+    /// The operand keeps its own kind: the conversion wraps a prefix operator,
+    /// a call, a postfix chain or a parenthesized sum, and the conversion's
+    /// location spans operand through target.
+    #[test]
+    fn lowers_cast_operand_of_each_kind() {
+        let src = "fn f() { -x as i64; }";
+        let arena = lower(src);
+        let (operand, _) = single_cast(&arena);
+        assert!(matches!(
+            arena[operand].kind,
+            Expr::PrefixUnary {
+                op: UnaryOperatorKind::Neg,
+                ..
+            }
+        ));
+
+        let arena = lower("fn f() { g(y) as u64; }");
+        let (operand, _) = single_cast(&arena);
+        assert!(matches!(arena[operand].kind, Expr::FunctionCall { .. }));
+
+        let arena = lower("fn f() { s.a[0] as u64; }");
+        let (operand, _) = single_cast(&arena);
+        assert!(matches!(arena[operand].kind, Expr::ArrayIndexAccess { .. }));
+
+        let arena = lower("fn f() { (a + b) as u64; }");
+        let (operand, _) = single_cast(&arena);
+        match &arena[operand].kind {
+            Expr::Parenthesized { expr } => assert!(matches!(
+                arena[*expr].kind,
+                Expr::Binary {
+                    op: OperatorKind::Add,
+                    ..
+                }
+            )),
+            other => panic!("expected a parenthesized operand, got {other:?}"),
+        }
+
+        let arena = lower("fn f() { 5 as u64; }");
+        let (operand, _) = single_cast(&arena);
+        assert!(matches!(&arena[operand].kind, Expr::NumberLiteral { value } if value == "5"));
+
+        let src = "fn f() { abc as u16; }";
+        let arena = lower(src);
+        let Stmt::Expr(cast) = single_stmt(&arena) else {
+            panic!("expected an expression statement");
+        };
+        let location = arena[*cast].location;
+        assert_eq!(
+            &src[location.offset_start as usize..location.offset_end as usize],
+            "abc as u16"
+        );
+    }
+
+    #[test]
+    fn lowers_chained_casts_inside_out() {
+        let arena = lower("fn f() { x as u8 as u16 as u32; }");
+        let (middle, outer_ty) = single_cast(&arena);
+        assert_eq!(
+            type_kind(&arena, outer_ty),
+            &TypeNode::Simple(SimpleTypeKind::U32)
+        );
+        let Expr::Cast {
+            expr: inner,
+            ty: middle_ty,
+        } = &arena[middle].kind
+        else {
+            panic!("expected a conversion, got {:?}", arena[middle].kind);
+        };
+        assert_eq!(
+            type_kind(&arena, *middle_ty),
+            &TypeNode::Simple(SimpleTypeKind::U16)
+        );
+        let Expr::Cast {
+            expr: x,
+            ty: inner_ty,
+        } = &arena[*inner].kind
+        else {
+            panic!("expected a conversion, got {:?}", arena[*inner].kind);
+        };
+        assert_eq!(
+            type_kind(&arena, *inner_ty),
+            &TypeNode::Simple(SimpleTypeKind::U8)
+        );
+        assert_cond_ident(&arena, *x, "x");
+    }
+
+    /// Under a binary operator the conversion is the operand it binds to, not
+    /// the operator's whole expression.
+    #[test]
+    fn lowers_cast_under_a_binary_operator() {
+        let arena = lower("fn f() { a * b as u64; }");
+        let Expr::Binary { left, right, op } = single_expr(&arena) else {
+            panic!("expected a binary expression");
+        };
+        assert_eq!(*op, OperatorKind::Mul);
+        assert_cond_ident(&arena, *left, "a");
+        let Expr::Cast { expr, .. } = &arena[*right].kind else {
+            panic!("expected the right operand to be the conversion");
+        };
+        assert_cond_ident(&arena, *expr, "b");
+
+        let arena = lower("fn f() { x as i64 -1; }");
+        let Expr::Binary { left, right, op } = single_expr(&arena) else {
+            panic!("expected a subtraction");
+        };
+        assert_eq!(*op, OperatorKind::Sub);
+        assert!(matches!(arena[*left].kind, Expr::Cast { .. }));
+        assert!(matches!(&arena[*right].kind, Expr::NumberLiteral { value } if value == "1"));
+    }
+
+    #[test]
+    fn lowers_cast_as_a_condition_root() {
+        let arena = lower("fn f() { if x as bool { } }");
+        let Stmt::If { condition, .. } = single_stmt(&arena) else {
+            panic!("expected an if statement");
+        };
+        assert!(matches!(arena[*condition].kind, Expr::Cast { .. }));
+
+        let arena = lower("fn f() { loop x as bool { break; } }");
+        let Stmt::Loop {
+            condition: Some(condition),
+            ..
+        } = single_stmt(&arena)
+        else {
+            panic!("expected a conditional loop");
+        };
+        assert!(matches!(arena[*condition].kind, Expr::Cast { .. }));
+    }
+
+    /// A target the grammar could not parse has been reported once; lowering
+    /// adds no second diagnostic and stands the unit type in for it.
+    #[test]
+    fn lowers_cast_with_missing_target_to_the_unit_type() {
+        let arena = lower_rejected("fn f() { x as; }", &["expected a type"]);
+        let (operand, ty) = single_cast(&arena);
+        assert_cond_ident(&arena, operand, "x");
+        assert_eq!(
+            type_kind(&arena, ty),
+            &TypeNode::Simple(SimpleTypeKind::Unit)
+        );
     }
 
     #[test]

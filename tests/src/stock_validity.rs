@@ -258,6 +258,12 @@ mod gate {
             why: "the bitwise and shift operator family over drawn scalars",
         },
         Fixture {
+            stem: "spec_cast_conversions",
+            expected: StockValid(ScalarChoice),
+            why: "`as` conversions in executable bodies and in `forall` bodies over drawn \
+                  scalars, every width-changing and sub-word shape",
+        },
+        Fixture {
             stem: "spec_bounded_iteration",
             expected: StockValid(AggregateLeaves),
             why: "iteration over a drawn record and a drawn row, both leaf-expanded",

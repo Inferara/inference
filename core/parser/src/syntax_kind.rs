@@ -51,6 +51,7 @@
 //! | `AssertStatement`             | `assert_statement`               |
 //! | `BreakStatement`              | `break_statement`                |
 //! | `BinaryExpression`            | `binary_expression`              |
+//! | `CastExpression`              | `cast_expression`                |
 //! | `PrefixUnaryExpression`       | `prefix_unary_expression`        |
 //! | `ParenthesizedExpression`     | `parenthesized_expression`       |
 //! | `FunctionCallExpression`      | `function_call_expression`       |
@@ -130,6 +131,8 @@ pub enum SyntaxKind {
     UniqueKw,
     CheckedKw,
     WrappingKw,
+    /// `as`, the conversion operator between integer types.
+    AsKw,
 
     // -- Type keywords (token) --
     I8Kw,
@@ -229,6 +232,9 @@ pub enum SyntaxKind {
     AssertStatement,
     BreakStatement,
     BinaryExpression,
+    /// `expression as type`: an integer conversion. The first child is the
+    /// operand, the node after the `as` token the target type.
+    CastExpression,
     PrefixUnaryExpression,
     ParenthesizedExpression,
     FunctionCallExpression,
@@ -332,6 +338,7 @@ impl SyntaxKind {
             "unique" => SyntaxKind::UniqueKw,
             "checked" => SyntaxKind::CheckedKw,
             "wrapping" => SyntaxKind::WrappingKw,
+            "as" => SyntaxKind::AsKw,
             "i8" => SyntaxKind::I8Kw,
             "i16" => SyntaxKind::I16Kw,
             "i32" => SyntaxKind::I32Kw,
@@ -415,6 +422,7 @@ mod tests {
             SyntaxKind::from_keyword("wrapping"),
             Some(SyntaxKind::WrappingKw)
         );
+        assert_eq!(SyntaxKind::from_keyword("as"), Some(SyntaxKind::AsKw));
     }
 
     #[test]

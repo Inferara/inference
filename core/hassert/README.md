@@ -20,7 +20,10 @@ pub enum HTerm {
     App(HFnRef, Vec<HTerm>),
     Binop(HNumType, HBinop, Box<HTerm>, Box<HTerm>),
     Relop(HNumType, HRelop, Box<HTerm>, Box<HTerm>),
+    Cvt(HCvt, Box<HTerm>),
 }
+
+pub enum HCvt { WrapI64, ExtendS, ExtendU }
 
 pub enum HAssert {
     True, False,
@@ -33,9 +36,9 @@ pub enum HAssert {
 }
 ```
 
-Each variant mirrors a wasm-verifier inductive (`HA_not`, `HA_and`, `Himpl`, `Hor`, `HA_ex`, `term_eq`, `HA_has_type`, `HA_defined`, `HA_app_ok`, `Hall`) — the variant doc comments name the counterpart.
+Each variant mirrors a wasm-verifier inductive (`HA_not`, `HA_and`, `Himpl`, `Hor`, `HA_ex`, `term_eq`, `HA_has_type`, `HA_defined`, `HA_app_ok`, `Hall`) — the variant doc comments name the counterpart. `Cvt` is `T_cvtop`, and each `HCvt` fixes all four of its leading arguments: `WrapI64` is `T_i32 CVO_wrap T_i64 None`, `ExtendS` and `ExtendU` are `T_i64 CVO_extend T_i32 (Some SX_S)` and `(Some SX_U)` — the three integer conversions between the two widths, which is every conversion an `as` in a specification body can need.
 
-`All` sits last against its meaning: the wire tags follow declaration order and are part of the format, so a new variant is appended rather than filed beside the relative it reads like.
+`All` sits last against its meaning, as `Cvt` does in `HTerm`: the wire tags follow declaration order and are part of the format, so a new variant is appended rather than filed beside the relative it reads like.
 
 Each obligation entry carries its quantifier kind alongside the tree:
 

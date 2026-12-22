@@ -87,8 +87,9 @@ fn a_struct_operand_is_refused() {
     assert!(
         err.contains("`checked(...)` cannot be applied to `P`")
             && err.contains(
-                "the annotation fixes how `+`, `-`, `*` and unary `-` behave when their result \
-                 leaves the operand type, which is a property of the scalar number types, and \
+                "the annotation fixes how `+`, `-`, `*`, unary `-` and a lossy `as` behave when \
+                 their result does not fit its type, which is a property of the scalar number \
+                 types, and \
                  `P` is an aggregate, which those operators never combine\nnote: annotate the \
                  arithmetic on the scalar leaves instead, as in `P { x: checked(a + b) }` or \
                  `arr[checked(i + 1)]`"

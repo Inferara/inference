@@ -233,6 +233,39 @@ mod analysis_rules_tests {
         );
     }
 
+    /// A call written as a conversion's operand is a call like any other: the
+    /// chain `a -> b -> c` reaches `b` only through `b() as i32`.
+    #[test]
+    fn a036_call_under_a_conversion_is_on_the_chain() {
+        let source = r#"
+            fn a() -> i32 {
+                forall {
+                    let arr: [i32; 6000] = @;
+                    let x: i32 = arr[0];
+                }
+                return b() as i32;
+            }
+            fn b() -> i64 {
+                forall {
+                    let arr: [i32; 6000] = @;
+                    let x: i32 = arr[0];
+                }
+                return c() as i64;
+            }
+            fn c() -> i32 {
+                forall {
+                    let arr: [i32; 6000] = @;
+                    let x: i32 = arr[0];
+                }
+                return 0;
+            }
+        "#;
+        assert!(
+            has_stack_depth_exceeded(source),
+            "expected StackDepthExceeded for the chain a -> b -> c through conversions"
+        );
+    }
+
     #[test]
     fn a036_over_budget_chain_names_the_chain() {
         let source = r#"

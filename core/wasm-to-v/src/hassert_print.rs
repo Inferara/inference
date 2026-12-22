@@ -12,7 +12,7 @@
 //! application/precedence rules.
 
 use crate::gallina::z_literal;
-use inference_hassert::{HAssert, HBinop, HConst, HFnRef, HNumType, HRelop, HTerm};
+use inference_hassert::{HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HTerm};
 use rustc_hash::FxHashMap;
 
 /// Renders one obligation as the right-hand side of a
@@ -71,6 +71,7 @@ fn collect_term_symbols<'a>(t: &'a HTerm, acc: &mut Vec<(&'a str, usize)>) {
             collect_term_symbols(l, acc);
             collect_term_symbols(r, acc);
         }
+        HTerm::Cvt(_, operand) => collect_term_symbols(operand, acc),
     }
 }
 
@@ -117,6 +118,7 @@ fn term_str(t: &HTerm, r: &FxHashMap<String, u32>) -> String {
             paren_term(l, r),
             paren_term(rr, r)
         ),
+        HTerm::Cvt(op, operand) => format!("T_cvtop {} {}", cvtop(*op), paren_term(operand, r)),
     }
 }
 
@@ -186,10 +188,120 @@ fn relop(op: HRelop) -> &'static str {
     }
 }
 
+/// The four leading `T_cvtop` arguments — target type, operator, source type,
+/// signedness — in upstream's argument order.
+fn cvtop(op: HCvt) -> &'static str {
+    match op {
+        HCvt::WrapI64 => "T_i32 CVO_wrap T_i64 None",
+        HCvt::ExtendS => "T_i64 CVO_extend T_i32 (Some SX_S)",
+        HCvt::ExtendU => "T_i64 CVO_extend T_i32 (Some SX_U)",
+    }
+}
+
 /// Renders a numeric constant as the emitted `Vi32`/`Vi64` helper application.
 fn const_str(c: HConst) -> String {
     match c {
         HConst::I32(v) => format!("Vi32 {}", z_literal(i64::from(v))),
         HConst::I64(v) => format!("Vi64 {}", z_literal(v)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{collect_symbols, print_assert};
+    use inference_hassert::{HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HTerm};
+    use rustc_hash::FxHashMap;
+
+    fn cvt(op: HCvt, operand: HTerm) -> HTerm {
+        HTerm::Cvt(op, Box::new(operand))
+    }
+
+    fn printed(a: &HAssert) -> String {
+        print_assert(a, &FxHashMap::default())
+    }
+
+    /// Each conversion prints the four leading `T_cvtop` arguments in
+    /// upstream's order — target type, operator, source type, signedness — and
+    /// then its parenthesized operand.
+    #[test]
+    fn each_conversion_prints_its_exact_t_cvtop_spelling() {
+        for (op, expected) in [
+            (
+                HCvt::WrapI64,
+                "HA_defined (T_cvtop T_i32 CVO_wrap T_i64 None (T_local 0%N))",
+            ),
+            (
+                HCvt::ExtendS,
+                "HA_defined (T_cvtop T_i64 CVO_extend T_i32 (Some SX_S) (T_local 0%N))",
+            ),
+            (
+                HCvt::ExtendU,
+                "HA_defined (T_cvtop T_i64 CVO_extend T_i32 (Some SX_U) (T_local 0%N))",
+            ),
+        ] {
+            assert_eq!(printed(&HAssert::Defined(cvt(op, HTerm::Local(0)))), expected);
+        }
+    }
+
+    /// A conversion nested as a binop operand, with a compound operand of its
+    /// own and another conversion inside that, parenthesizes at every level.
+    #[test]
+    fn a_nested_conversion_parenthesizes_at_every_level() {
+        let term = HTerm::Binop(
+            HNumType::I32,
+            HBinop::And,
+            Box::new(cvt(
+                HCvt::WrapI64,
+                HTerm::Binop(
+                    HNumType::I64,
+                    HBinop::Add,
+                    Box::new(cvt(HCvt::ExtendU, HTerm::LVar(1))),
+                    Box::new(HTerm::Const(HConst::I64(-1))),
+                ),
+            )),
+            Box::new(HTerm::Const(HConst::I32(255))),
+        );
+        assert_eq!(
+            printed(&HAssert::TermEq(term, HTerm::Const(HConst::I32(0)))),
+            "term_eq (T_binop T_i32 (Binop_i BOI_and) (T_cvtop T_i32 CVO_wrap T_i64 None \
+             (T_binop T_i64 (Binop_i BOI_add) (T_cvtop T_i64 CVO_extend T_i32 (Some SX_U) \
+             (T_lvar 1)) (T_const (Vi64 (-1))))) (T_const (Vi32 255))) (T_const (Vi32 0))"
+        );
+    }
+
+    /// A conversion as a relop operand, and the relop's own class read off
+    /// the conversion's target.
+    #[test]
+    fn a_conversion_under_a_relop_prints_inside_its_operand_slot() {
+        let a = HAssert::nz(HTerm::Relop(
+            HNumType::I64,
+            HRelop::GeS,
+            Box::new(cvt(HCvt::ExtendS, HTerm::Local(2))),
+            Box::new(HTerm::Const(HConst::I64(0))),
+        ));
+        assert_eq!(
+            printed(&a),
+            "HA_not (term_eq (T_relop T_i64 (Relop_i (ROI_ge SX_S)) (T_cvtop T_i64 CVO_extend \
+             T_i32 (Some SX_S) (T_local 2%N)) (T_const (Vi64 0))) (T_const (Vi32 0)))"
+        );
+    }
+
+    /// An application under a conversion is still collected for resolution,
+    /// and the conversion prints around the resolved `T_app`.
+    #[test]
+    fn an_application_under_a_conversion_is_collected_and_resolved() {
+        let a = HAssert::Defined(cvt(
+            HCvt::WrapI64,
+            HTerm::App(HFnRef("callee".to_string()), vec![HTerm::Local(0)]),
+        ));
+        let mut symbols = Vec::new();
+        collect_symbols(&a, &mut symbols);
+        assert_eq!(symbols, [("callee", 1)]);
+        let mut resolved = FxHashMap::default();
+        resolved.insert("callee".to_string(), 4);
+        assert_eq!(
+            print_assert(&a, &resolved),
+            "HA_defined (T_cvtop T_i32 CVO_wrap T_i64 None (T_app 4 ((T_local 0%N) :: nil)))"
+        );
     }
 }

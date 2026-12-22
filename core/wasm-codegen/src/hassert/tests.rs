@@ -12,7 +12,8 @@
 use inference_ast::arena::AstArena;
 use inference_ast::nodes::ArithMode;
 use inference_hassert::{
-    HAssert, HBinop, HConst, HFnRef, HNumType, HRelop, HSpecMap, HTerm, ReachMeta, SpecKind,
+    HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HSpecMap, HTerm, ReachMeta,
+    SpecKind,
 };
 use inference_type_checker::TypeCheckerBuilder;
 use inference_type_checker::typed_context::TypedContext;
@@ -191,6 +192,7 @@ fn applied_symbols(a: &HAssert) -> Vec<String> {
                 walk_term(l, acc);
                 walk_term(r, acc);
             }
+            HTerm::Cvt(_, operand) => walk_term(operand, acc),
         }
     }
     let mut acc = Vec::new();
@@ -2047,6 +2049,7 @@ fn unguarded_term_reads(term: &HTerm, guarded: &[u32], out: &mut Vec<u32>) {
             unguarded_term_reads(l, guarded, out);
             unguarded_term_reads(r, guarded, out);
         }
+        HTerm::Cvt(_, operand) => unguarded_term_reads(operand, guarded, out),
     }
 }
 
@@ -7250,6 +7253,25 @@ fn p018_counts_an_unresolvable_callee_as_trapping() {
     );
 }
 
+/// A callee whose only guard is a checked conversion that can lose a value is
+/// reached all the same, and the message says a conversion can be what traps.
+#[test]
+fn p018_counts_a_callee_whose_only_guard_is_a_conversion() {
+    let e = err(
+        "fn narrow(a: i32) -> u8 { return a as u8; } \
+         spec S { fn f(lo: i32) exists { let n: i32 = @; assume { assert(n >= lo); } \
+         narrow(n); assert(n >= lo); } }",
+    );
+    assert!(e.contains("error[P018]"), "{e}");
+    assert!(
+        e.contains(
+            "reaches arithmetic that traps on overflow, or a conversion that traps on a value \
+             its target cannot hold, in `narrow`"
+        ),
+        "{e}"
+    );
+}
+
 /// The same call in a `forall` body raises nothing: no judgment reduces that
 /// body, so there is no activation for a callee's trap to empty.
 #[test]
@@ -7609,7 +7631,7 @@ fn no_reachability_fixture_reaches_an_overflow_guard() {
          failure rather than a narrowing"
     );
     assert_eq!(
-        examined, 51,
+        examined, 52,
         "the corpus this sweep examines is pinned; a fixture added to it belongs in this count"
     );
     assert_eq!(
@@ -7617,4 +7639,1032 @@ fn no_reachability_fixture_reaches_an_overflow_guard() {
         "the retained `exists`/`unique` bodies are what the two rules are about, so their \
          number is what says this sweep is not passing over an empty corpus"
     );
+}
+
+/// A conversion in a `forall` body translates to the conversion the compiled
+/// program performs: an `i32` widened to `i64` is a sign extension, and the
+/// comparison it feeds runs at the target's class.
+#[test]
+fn a_conversion_in_a_forall_body_translates_to_its_extension() {
+    let source = "fn main() -> i32 { return 0; } \
+                  spec S { fn f() forall { let n: i32 = @; assert(n as i64 >= 0); } }";
+    let obligation = sole_obligation(&ok(source), "S");
+    assert_eq!(
+        obligation,
+        imp(
+            guard(0),
+            nz(rel(
+                HNumType::I64,
+                HRelop::GeS,
+                HTerm::Cvt(HCvt::ExtendS, Box::new(local(0))),
+                i64c(0),
+            )),
+        )
+    );
+}
+
+/// A diagnostic that quotes an expression back renders a conversion inside it
+/// as written, `operand as type`. The conversions themselves cannot lose a
+/// value, so they need no annotation in a reachability body and raise nothing.
+#[test]
+fn a_quoted_expression_renders_its_conversion() {
+    let source = "fn main() -> i32 { return 0; } \
+                  spec S { fn f(lo: i64) exists { let n: i32 = @; \
+                  assume { assert(n as i64 >= lo); } assert(n as i64 + lo >= lo); } }";
+    let ctx = type_check(source);
+    let (_, diagnostics) = translate_under(&ctx, ArithMode::Checked);
+    let second = source.find("n as i64 +").unwrap() + 1;
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].starts_with(&format!(
+            "1:{second}: error[P017]: a `+` at `i64` has no place unmarked in the body of an \
+             `exists`-quantified spec function"
+        )),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics[0].contains("write `wrapping(n as i64 + lo)` if this body's arithmetic"),
+        "{diagnostics:?}"
+    );
+}
+
+/// A checked conversion that can lose a value in a reachability body is
+/// `P017` alone, named as a conversion between its two types — not as an
+/// operator that overflows — and offering `wrapping(...)` around the whole
+/// conversion, which the translator accepts.
+#[test]
+fn p017_names_a_checked_lossy_conversion_and_offers_wrapping() {
+    let source = "fn main() -> i32 { return 0; } \
+                  spec S { fn r() exists { let n: i32 = @; assume { assert(n == 3); } \
+                  let m: u8 = n as u8; assert(m == 3); } }";
+    let ctx = type_check(source);
+    let (_, diagnostics) = translate_under(&ctx, ArithMode::Checked);
+    let column = source.find("n as u8").unwrap() + 1;
+    assert_eq!(
+        diagnostics,
+        [format!(
+            "1:{column}: error[P017]: an `as` conversion from `i32` to `u8`, `n as u8`, has no \
+             place unmarked in the body of an `exists`-quantified spec function: a conversion \
+             that can lose a value traps on one its target cannot hold everywhere else in the \
+             language, and this is the one specification body the downstream judgment reduces, \
+             so this conversion's trap is the claim's trap — the judgment fixes an arbitrary \
+             typed entry vector first and only then lets the choices range, so a trap does not \
+             narrow the claim to the entries whose `i32` value `u8` can hold: at every entry \
+             where it cannot, no choice reaches an exit state, the observation set is empty, and \
+             the theorem is false rather than restricted; in a `unique` body it is worse than \
+             false, because a trapping choice shrinks the successful set and can make a \
+             uniqueness claim hold for a reason the source does not state, and the Rocq \
+             type-check gate sees neither outcome because it admits open proofs; write \
+             `wrapping(n as u8)` if this body means a value `u8` cannot hold to wrap into its \
+             range, which is the only reading the obligation language can describe anyway, or \
+             move the claim to a `forall`-bodied spec function, whose body no judgment reduces \
+             and where the same conversion is written unmarked"
+        )]
+    );
+}
+
+/// Under an explicit `checked(...)` the `P017` conversion message says so, as
+/// the arithmetic one does, and its remedy quotes the conversion alone.
+#[test]
+fn p017_on_a_conversion_under_checked_names_the_annotation() {
+    let source = "fn main() -> i32 { return 0; } \
+                  spec S { fn r() unique { let n: i64 = @; assume { assert(n == 3); } \
+                  let m: i8 = checked(n as i8); assert(m == 3); } }";
+    let ctx = type_check(source);
+    let (_, diagnostics) = translate_under(&ctx, ArithMode::Checked);
+    let column = source.find("n as i8").unwrap() + 1;
+    assert!(
+        diagnostics.iter().any(|d| d.starts_with(&format!(
+            "1:{column}: error[P017]: an `as` conversion from `i64` to `i8`, `n as i8`, inside a \
+             `checked(...)` has no place in the body of a `unique`-quantified spec function: a \
+             conversion that can lose a value traps on one its target cannot hold everywhere \
+             else in the language"
+        ))),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().any(|d| d.contains("write `wrapping(n as i8)` if this body means")),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().all(|d| !d.contains("error[P002]")),
+        "{diagnostics:?}"
+    );
+}
+
+// ----- 21. `as` conversions -------------------------------------------------
+
+/// The eight integer types a conversion is written between.
+const INTEGER_TYPES: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
+
+/// The values `ty` holds, as an inclusive range of mathematical integers.
+fn integer_range(ty: &str) -> (i128, i128) {
+    match ty {
+        "i8" => (-(1 << 7), (1 << 7) - 1),
+        "i16" => (-(1 << 15), (1 << 15) - 1),
+        "i32" => (-(1 << 31), (1 << 31) - 1),
+        "i64" => (-(1 << 63), (1 << 63) - 1),
+        "u8" => (0, (1 << 8) - 1),
+        "u16" => (0, (1 << 16) - 1),
+        "u32" => (0, (1 << 32) - 1),
+        "u64" => (0, (1 << 64) - 1),
+        other => panic!("`{other}` is not an integer type"),
+    }
+}
+
+fn is_64_bit(ty: &str) -> bool {
+    matches!(ty, "i64" | "u64")
+}
+
+fn is_signed(ty: &str) -> bool {
+    ty.starts_with('i')
+}
+
+/// The machine class a value of `ty` rides in.
+fn class_of(ty: &str) -> HNumType {
+    if is_64_bit(ty) {
+        HNumType::I64
+    } else {
+        HNumType::I32
+    }
+}
+
+/// The term the translator produces for `x as to`, with `x: from` drawn at
+/// slot 0, read out of `assert((x as to) == y)` for a second slot `y: to`.
+/// The comparison's class is checked on the way: it is the target's.
+fn cast_term(from: &str, to: &str) -> HTerm {
+    let body =
+        format!("forall {{ let x: {from} = @; let y: {to} = @; assert((x as {to}) == y); }}");
+    let obligation = obligation_of("", &body);
+    let HAssert::Imp(antecedent, claim) = obligation else {
+        panic!("expected a guarded implication for `{from} as {to}`, got {obligation:?}");
+    };
+    assert_eq!(*antecedent, guards_of(&[(from, 0), (to, 1)]), "{from} as {to}");
+    match *claim {
+        HAssert::Not(inner) => match *inner {
+            HAssert::TermEq(HTerm::Relop(ty, HRelop::Eq, lhs, rhs), zero) => {
+                assert_eq!(ty, class_of(to), "the comparison runs at `{to}`'s class");
+                assert_eq!(*rhs, local(1), "{from} as {to}");
+                assert_eq!(zero, i32c(0), "{from} as {to}");
+                *lhs
+            }
+            other => panic!("expected nz(relop Eq ..) for `{from} as {to}`, got {other:?}"),
+        },
+        other => panic!("expected nz(..) for `{from} as {to}`, got {other:?}"),
+    }
+}
+
+/// The oracle for a conversion's term, derived from the two types' value
+/// ranges rather than from the type checker's classification: the class
+/// changes first — an extension by the *source's* signedness, or a wrap —
+/// and then, where the target's range does not contain the source's, a
+/// sub-word target is re-narrowed by its own mask or sign-extending shift
+/// pair.
+fn expected_cast_term(from: &str, to: &str, operand: HTerm) -> HTerm {
+    let converted = match (is_64_bit(from), is_64_bit(to)) {
+        (false, true) if is_signed(from) => HTerm::Cvt(HCvt::ExtendS, Box::new(operand)),
+        (false, true) => HTerm::Cvt(HCvt::ExtendU, Box::new(operand)),
+        (true, false) => HTerm::Cvt(HCvt::WrapI64, Box::new(operand)),
+        _ => operand,
+    };
+    let (source, target) = (integer_range(from), integer_range(to));
+    if target.0 <= source.0 && source.1 <= target.1 {
+        return converted;
+    }
+    let shifted = |shift: i32| {
+        bin(
+            HNumType::I32,
+            HBinop::ShrS,
+            bin(HNumType::I32, HBinop::Shl, converted.clone(), i32c(shift)),
+            i32c(shift),
+        )
+    };
+    match to {
+        "i8" => shifted(24),
+        "i16" => shifted(16),
+        "u8" => bin(HNumType::I32, HBinop::And, converted, i32c(0xFF)),
+        "u16" => bin(HNumType::I32, HBinop::And, converted, i32c(0xFFFF)),
+        _ => converted,
+    }
+}
+
+/// Every ordered pair of distinct integer types translates `x as T` in a
+/// `forall` body to the term the range oracle predicts.
+#[test]
+fn every_ordered_conversion_pair_translates_to_the_oracles_term() {
+    let mut pairs = 0;
+    for from in INTEGER_TYPES {
+        for to in INTEGER_TYPES {
+            if from == to {
+                continue;
+            }
+            assert_eq!(
+                cast_term(from, to),
+                expected_cast_term(from, to, local(0)),
+                "`x as {to}` for `x: {from}`"
+            );
+            pairs += 1;
+        }
+    }
+    assert_eq!(pairs, 56, "every ordered pair of distinct types is visited");
+}
+
+/// The extension a widening to 64 bits takes is the source's signedness, not
+/// the target's: an `i32` read as `u64` is sign-extended — a negative value
+/// becomes the large unsigned one `as` produces — and a `u32` read as `i64`
+/// is zero-extended.
+#[test]
+fn the_extension_follows_the_source_signedness() {
+    assert_eq!(
+        cast_term("i32", "u64"),
+        HTerm::Cvt(HCvt::ExtendS, Box::new(local(0)))
+    );
+    assert_eq!(
+        cast_term("u32", "i64"),
+        HTerm::Cvt(HCvt::ExtendU, Box::new(local(0)))
+    );
+    assert_eq!(
+        cast_term("i8", "u64"),
+        HTerm::Cvt(HCvt::ExtendS, Box::new(local(0)))
+    );
+    assert_eq!(
+        cast_term("u16", "i64"),
+        HTerm::Cvt(HCvt::ExtendU, Box::new(local(0)))
+    );
+}
+
+/// A change of signedness at one width is no term at all — the bits already
+/// are the result's — but the comparison the converted value feeds is read
+/// at the target's signedness.
+#[test]
+fn a_same_width_sign_change_is_the_operand_but_flips_the_comparison() {
+    assert_eq!(
+        obligation_of("", "forall { let x: i32 = @; assert((x as u32) > 0); }"),
+        imp(
+            guard(0),
+            nz(rel(HNumType::I32, HRelop::GtU, local(0), i32c(0)))
+        )
+    );
+    assert_eq!(
+        obligation_of("", "forall { let x: u32 = @; assert((x as i32) < 0); }"),
+        imp(guard(0), nz(lts(local(0), i32c(0))))
+    );
+    assert_eq!(
+        obligation_of("", "forall { let x: i64 = @; let y: u64 = @; assert((x as u64) >= y); }"),
+        imp(
+            guards_of(&[("i64", 0), ("u64", 1)]),
+            nz(rel(HNumType::I64, HRelop::GeU, local(0), local(1)))
+        )
+    );
+}
+
+/// A chain of conversions composes their terms innermost first: the widening
+/// step's extension sits under the narrowing step's wrap, and the mask goes
+/// on last.
+#[test]
+fn chained_conversions_compose_innermost_first() {
+    assert_eq!(
+        obligation_of(
+            "",
+            "forall { let x: i32 = @; let y: u8 = @; assert((x as i64 as u8) == y); }"
+        ),
+        imp(
+            guards_of(&[("i32", 0), ("u8", 1)]),
+            nz(eqs(
+                bin(
+                    HNumType::I32,
+                    HBinop::And,
+                    HTerm::Cvt(
+                        HCvt::WrapI64,
+                        Box::new(HTerm::Cvt(HCvt::ExtendS, Box::new(local(0))))
+                    ),
+                    i32c(0xFF)
+                ),
+                local(1)
+            ))
+        )
+    );
+}
+
+/// The round trip through a narrower type is the claim that a value fits:
+/// the narrowing masks, the widening back adds nothing, and the equality with
+/// the original is what is left to prove.
+#[test]
+fn a_round_trip_through_a_narrower_type_is_the_masked_equality() {
+    assert_eq!(
+        obligation_of("", "forall { let x: i32 = @; assert((x as u8) as i32 == x); }"),
+        imp(
+            guard(0),
+            nz(eqs(
+                bin(HNumType::I32, HBinop::And, local(0), i32c(0xFF)),
+                local(0)
+            ))
+        )
+    );
+    assert_eq!(
+        obligation_of("", "forall { let x: i64 = @; assert((x as i16) as i64 == x); }"),
+        imp(
+            hastype(local(0), HNumType::I64),
+            nz(rel(
+                HNumType::I64,
+                HRelop::Eq,
+                HTerm::Cvt(
+                    HCvt::ExtendS,
+                    Box::new(bin(
+                        HNumType::I32,
+                        HBinop::ShrS,
+                        bin(
+                            HNumType::I32,
+                            HBinop::Shl,
+                            HTerm::Cvt(HCvt::WrapI64, Box::new(local(0))),
+                            i32c(16)
+                        ),
+                        i32c(16)
+                    ))
+                ),
+                local(0)
+            ))
+        )
+    );
+}
+
+/// A conversion of an arithmetic result converts the term the arithmetic
+/// translates to, narrowing included, and the parentheses around it are
+/// transparent.
+#[test]
+fn a_conversion_of_arithmetic_converts_the_arithmetic_term() {
+    assert_eq!(
+        obligation_of(
+            "",
+            "forall { let a: i32 = @; let b: i32 = @; let c: u64 = @; \
+             assert((a + b) as u64 == c); }"
+        ),
+        imp(
+            guards_of(&[("i32", 0), ("i32", 1), ("u64", 2)]),
+            nz(rel(
+                HNumType::I64,
+                HRelop::Eq,
+                HTerm::Cvt(
+                    HCvt::ExtendS,
+                    Box::new(bin(HNumType::I32, HBinop::Add, local(0), local(1)))
+                ),
+                local(2)
+            ))
+        )
+    );
+    assert_eq!(
+        obligation_of(
+            "",
+            "forall { let a: u8 = @; let b: u8 = @; let c: i64 = @; \
+             assert((a + b) as i64 == c); }"
+        ),
+        imp(
+            guards_of(&[("u8", 0), ("u8", 1), ("i64", 2)]),
+            nz(rel(
+                HNumType::I64,
+                HRelop::Eq,
+                HTerm::Cvt(
+                    HCvt::ExtendU,
+                    Box::new(bin(
+                        HNumType::I32,
+                        HBinop::And,
+                        bin(HNumType::I32, HBinop::Add, local(0), local(1)),
+                        i32c(0xFF)
+                    ))
+                ),
+                local(2)
+            ))
+        )
+    );
+}
+
+/// A conversion written as a call argument is the argument's term.
+#[test]
+fn a_conversion_as_a_call_argument_is_the_argument_term() {
+    let prelude = "fn g(v: i64) -> i64 { return v; }";
+    assert_eq!(
+        obligation_of(
+            prelude,
+            "forall { let x: i32 = @; let y: i64 = @; assert(g(x as i64) == y); }"
+        ),
+        imp(
+            guards_of(&[("i32", 0), ("i64", 1)]),
+            nz(rel(
+                HNumType::I64,
+                HRelop::Eq,
+                app("g", vec![HTerm::Cvt(HCvt::ExtendS, Box::new(local(0)))]),
+                local(1)
+            ))
+        )
+    );
+}
+
+/// A conversion written as an array index is the index term the element's
+/// definition is pinned by.
+#[test]
+fn a_conversion_as_an_array_index_is_the_index_term() {
+    let body = "forall { let a: [i32; 2] = @; let i: i64 = @; assert(a[i as i32] > 0); }";
+    let index = HTerm::Cvt(HCvt::WrapI64, Box::new(local(2)));
+    let definition = element_def(&index, &lvar(0), &[local(0), local(1)]);
+    assert_eq!(
+        obligation_of("", body),
+        imp(
+            guards_of(&[("i32", 0), ("i32", 1), ("i64", 2)]),
+            ex(and(definition, nz(gts(lvar(0), i32c(0)))))
+        )
+    );
+}
+
+/// In a `forall` body a conversion denotes the wrapping one whatever the
+/// language's default, so the obligation is the same at both polarities.
+#[test]
+fn a_universal_conversion_obligation_is_the_same_under_either_default() {
+    let source = "fn g(v: u64) -> u64 { return v; } \
+                  spec S { fn f() forall { let x: i32 = @; let y: u64 = @; let z: i64 = @; \
+                  assert(g(x as u64) == y); assert((z as u8) as i8 < 0); \
+                  assert((y as i64) == z); assert((x as u16) as u32 <= 65535); } }";
+    let checked = ok_under(source, ArithMode::Checked);
+    let wrapping = ok_under(source, ArithMode::Wrapping);
+    assert_eq!(checked, wrapping);
+    assert_eq!(sole_obligation(&checked, "S"), sole_obligation(&wrapping, "S"));
+}
+
+// ----- 21a. conversions against the executable meaning ---------------------
+
+/// One machine word, tagged with its class.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Word {
+    I32(i32),
+    I64(i64),
+}
+
+/// A mathematical value of `ty` as the machine word that carries it: a 64-bit
+/// type's two's-complement bits in an `i64`, every other type's value — its
+/// bits, for `u32` — in an `i32`.
+#[allow(clippy::cast_possible_truncation)]
+fn canonical_word(ty: &str, value: i128) -> Word {
+    if is_64_bit(ty) {
+        Word::I64(value as i64)
+    } else {
+        Word::I32(value as i32)
+    }
+}
+
+/// Evaluates a term at WebAssembly's semantics with slot 0 bound to `slot0`.
+/// An operator applied to a word of the wrong class is a test failure: the
+/// term would not type-check in Rocq either.
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+fn eval_term(term: &HTerm, slot0: Word) -> Word {
+    match term {
+        HTerm::Const(HConst::I32(v)) => Word::I32(*v),
+        HTerm::Const(HConst::I64(v)) => Word::I64(*v),
+        HTerm::Local(0) => slot0,
+        HTerm::Binop(ty, op, l, r) => match (ty, eval_term(l, slot0), eval_term(r, slot0)) {
+            (HNumType::I32, Word::I32(a), Word::I32(b)) => Word::I32(match op {
+                HBinop::Add => a.wrapping_add(b),
+                HBinop::Sub => a.wrapping_sub(b),
+                HBinop::Mul => a.wrapping_mul(b),
+                HBinop::And => a & b,
+                HBinop::Or => a | b,
+                HBinop::Xor => a ^ b,
+                HBinop::Shl => a.wrapping_shl(b as u32),
+                HBinop::ShrS => a.wrapping_shr(b as u32),
+                HBinop::ShrU => (a as u32).wrapping_shr(b as u32).cast_signed(),
+                other => panic!("the evaluator has no {other:?}"),
+            }),
+            (HNumType::I64, Word::I64(a), Word::I64(b)) => Word::I64(match op {
+                HBinop::Add => a.wrapping_add(b),
+                HBinop::Sub => a.wrapping_sub(b),
+                HBinop::Mul => a.wrapping_mul(b),
+                HBinop::And => a & b,
+                HBinop::Or => a | b,
+                HBinop::Xor => a ^ b,
+                HBinop::Shl => a.wrapping_shl(b as u32),
+                HBinop::ShrS => a.wrapping_shr(b as u32),
+                HBinop::ShrU => (a as u64).wrapping_shr(b as u32).cast_signed(),
+                other => panic!("the evaluator has no {other:?}"),
+            }),
+            (ty, a, b) => panic!("ill-typed binop at {ty:?}: {a:?}, {b:?}"),
+        },
+        HTerm::Relop(ty, op, l, r) => {
+            let ordering = match (ty, eval_term(l, slot0), eval_term(r, slot0)) {
+                (HNumType::I32, Word::I32(a), Word::I32(b)) => {
+                    (i128::from(a).cmp(&i128::from(b)), (a as u32).cmp(&(b as u32)))
+                }
+                (HNumType::I64, Word::I64(a), Word::I64(b)) => {
+                    (i128::from(a).cmp(&i128::from(b)), (a as u64).cmp(&(b as u64)))
+                }
+                (ty, a, b) => panic!("ill-typed relop at {ty:?}: {a:?}, {b:?}"),
+            };
+            let (signed, unsigned) = ordering;
+            Word::I32(i32::from(match op {
+                HRelop::Eq => signed.is_eq(),
+                HRelop::Ne => signed.is_ne(),
+                HRelop::LtS => signed.is_lt(),
+                HRelop::LtU => unsigned.is_lt(),
+                HRelop::GtS => signed.is_gt(),
+                HRelop::GtU => unsigned.is_gt(),
+                HRelop::LeS => signed.is_le(),
+                HRelop::LeU => unsigned.is_le(),
+                HRelop::GeS => signed.is_ge(),
+                HRelop::GeU => unsigned.is_ge(),
+            }))
+        }
+        HTerm::Cvt(op, operand) => match (op, eval_term(operand, slot0)) {
+            (HCvt::WrapI64, Word::I64(v)) => Word::I32(v as i32),
+            (HCvt::ExtendS, Word::I32(v)) => Word::I64(i64::from(v)),
+            (HCvt::ExtendU, Word::I32(v)) => Word::I64(i64::from(v as u32)),
+            (op, word) => panic!("ill-typed conversion {op:?} of {word:?}"),
+        },
+        other => panic!("the evaluator has no {other:?}"),
+    }
+}
+
+/// Rust's `as` from `$source` to the target named `to`, for a value of
+/// `$source`, as the target's mathematical value.
+macro_rules! rust_as_from {
+    ($value:expr, $source:ty, $to:expr) => {{
+        let typed = <$source>::try_from($value).expect("the value is one of the source type");
+        match $to {
+            "i8" => i128::from(typed as i8),
+            "i16" => i128::from(typed as i16),
+            "i32" => i128::from(typed as i32),
+            "i64" => i128::from(typed as i64),
+            "u8" => i128::from(typed as u8),
+            "u16" => i128::from(typed as u16),
+            "u32" => i128::from(typed as u32),
+            "u64" => i128::from(typed as u64),
+            other => panic!("`{other}` is not an integer type"),
+        }
+    }};
+}
+
+/// What Rust's `as` makes of `value`, a value of `from`, converted to `to`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_lossless,
+    clippy::unnecessary_cast
+)]
+fn rust_as(value: i128, from: &str, to: &str) -> i128 {
+    match from {
+        "i8" => rust_as_from!(value, i8, to),
+        "i16" => rust_as_from!(value, i16, to),
+        "i32" => rust_as_from!(value, i32, to),
+        "i64" => rust_as_from!(value, i64, to),
+        "u8" => rust_as_from!(value, u8, to),
+        "u16" => rust_as_from!(value, u16, to),
+        "u32" => rust_as_from!(value, u32, to),
+        "u64" => rust_as_from!(value, u64, to),
+        other => panic!("`{other}` is not an integer type"),
+    }
+}
+
+/// The edge inputs a conversion is evaluated at: every type's bounds, the
+/// values either side of each sub-word boundary, and the small values.
+const CONVERSION_EDGE_INPUTS: [i128; 24] = [
+    0,
+    1,
+    -1,
+    127,
+    128,
+    -128,
+    -129,
+    255,
+    256,
+    32767,
+    32768,
+    -32768,
+    -32769,
+    65535,
+    65536,
+    i32::MIN as i128,
+    i32::MAX as i128,
+    i32::MAX as i128 + 1,
+    i32::MIN as i128 - 1,
+    u32::MAX as i128,
+    u32::MAX as i128 + 1,
+    i64::MIN as i128,
+    i64::MAX as i128,
+    u64::MAX as i128,
+];
+
+/// The translated term of every conversion computes, at WebAssembly's
+/// semantics, exactly what Rust's `as` computes — the agreement that makes the
+/// obligation a statement about the program the compiled wrapping conversion
+/// is. A wrong extension, a missing re-narrowing, or a conversion applied at
+/// the wrong class each disagrees at one of the edge inputs.
+#[test]
+fn every_translated_conversion_evaluates_to_rusts_as() {
+    let mut checked = 0;
+    let mut failures = Vec::new();
+    for from in INTEGER_TYPES {
+        let (lo, hi) = integer_range(from);
+        for to in INTEGER_TYPES {
+            if from == to {
+                continue;
+            }
+            let term = cast_term(from, to);
+            for value in CONVERSION_EDGE_INPUTS
+                .into_iter()
+                .filter(|v| (lo..=hi).contains(v))
+            {
+                let actual = eval_term(&term, canonical_word(from, value));
+                let expected = canonical_word(to, rust_as(value, from, to));
+                if actual != expected {
+                    failures.push(format!(
+                        "`{value}_{from} as {to}`: the term gives {actual:?}, Rust gives \
+                         {expected:?}"
+                    ));
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(checked > 500, "only {checked} conversions were evaluated");
+}
+
+// ----- 21b. annotations over a conversion in a `forall` body (P017) ---------
+
+/// The diagnostics a source raises at the given default, one string each.
+fn diagnostics_under(source: &str, default: ArithMode) -> Vec<String> {
+    let ctx = type_check(source);
+    translate_under(&ctx, default).1
+}
+
+/// The `assume { assert(...); }` snippet a conversion-annotation message
+/// offers.
+fn suggested_fit_snippet(message: &str) -> &str {
+    let start = message
+        .find("one `assume {")
+        .unwrap_or_else(|| panic!("no fit snippet in: {message}"))
+        + "one `".len();
+    let len = message[start..]
+        .find("` over the value it comes from")
+        .unwrap_or_else(|| panic!("the fit snippet is unterminated in: {message}"));
+    &message[start..start + len]
+}
+
+/// The full conversion message for `wrapping(x as u8)` over an `i32`, at the
+/// language's default, at the annotation.
+#[test]
+fn p017_pins_the_conversion_annotation_message_in_a_forall_body() {
+    let source = "spec S { fn f() forall { let x: i32 = @; let y: u8 = @; \
+                  assert(wrapping(x as u8) == y); } }";
+    let column = source.find("wrapping(").unwrap() + 1;
+    assert_eq!(
+        diagnostics_under(source, ArithMode::DEFAULT),
+        [format!(
+            "1:{column}: error[P017]: `wrapping(...)` has no meaning inside a specification \
+             body: an obligation's conversions, like its arithmetic, are the wrapping machine \
+             operation and there is no other one for it to denote — `x as u8` translates to the \
+             bits of `x` wrapped into `u8`, a mask, a sign extension, a `CVO_wrap` or a \
+             `CVO_extend` at the operand width, or nothing at all when the two types share a \
+             representation — so `checked(x as u8)` and `wrapping(x as u8)` translate to the \
+             identical term and whichever you wrote would be silently dropped, leaving a claim \
+             about the wrapped value; that is also what an unmarked `as` means here, and it is \
+             the one place in the language where a conversion does not trap on a value its \
+             target cannot hold, because no term states that a value fits on its own; to claim \
+             that `x` fits `u8`, state it — one `assume {{ assert(0 <= x && x <= 255); }}` over \
+             the value it comes from, or the same `assert` in this body — and leave the \
+             conversion whose fit you want proved in the executable function this \
+             specification claims the realization of, where the trap is emitted and where \
+             `HA_app_ok` is what carries it"
+        )]
+    );
+}
+
+/// The suggested fit keeps only the bounds the operand's own type does not
+/// already guarantee: both for a signed source cut to a narrower unsigned
+/// target, the upper one alone for an unsigned source, the lower one alone for
+/// a signed source whose maximum the target holds.
+#[test]
+fn p017_suggests_only_the_bounds_the_source_type_does_not_guarantee() {
+    for (from, to, annotation, fit) in [
+        ("i32", "u8", "wrapping", "0 <= x && x <= 255"),
+        ("u64", "i8", "wrapping", "x <= 127"),
+        ("i32", "u32", "checked", "0 <= x"),
+        ("i32", "u64", "wrapping", "0 <= x"),
+        ("i64", "i32", "checked", "-2147483648 <= x && x <= 2147483647"),
+        ("u32", "i16", "wrapping", "x <= 32767"),
+        ("i8", "u16", "checked", "0 <= x"),
+    ] {
+        let source = format!(
+            "spec S {{ fn f() forall {{ let x: {from} = @; let y: {to} = @; \
+             assert({annotation}(x as {to}) == y); }} }}"
+        );
+        let diagnostics = diagnostics_under(&source, ArithMode::Checked);
+        assert_eq!(diagnostics.len(), 1, "{from} as {to}: {diagnostics:?}");
+        assert!(
+            diagnostics[0].contains(&format!("`{annotation}(...)` has no meaning")),
+            "{diagnostics:?}"
+        );
+        assert_eq!(
+            suggested_fit_snippet(&diagnostics[0]),
+            format!("assume {{ assert({fit}); }}"),
+            "{from} as {to}"
+        );
+    }
+}
+
+/// Every fit the message suggests is source that compiles: pasted into a
+/// `forall` body over the same operand, for every ordered pair whose
+/// conversion can lose a value, it translates with no diagnostics. A message
+/// whose remedy does not compile sends the author from one error to the next.
+#[test]
+fn every_suggested_fit_compiles_where_the_message_says_to_put_it() {
+    let mut suggested = 0;
+    for from in INTEGER_TYPES {
+        let (source_lo, source_hi) = integer_range(from);
+        for to in INTEGER_TYPES {
+            let (target_lo, target_hi) = integer_range(to);
+            if from == to || (target_lo <= source_lo && source_hi <= target_hi) {
+                continue;
+            }
+            let source = format!(
+                "spec S {{ fn f() forall {{ let x: {from} = @; let y: {to} = @; \
+                 assert(wrapping(x as {to}) == y); }} }}"
+            );
+            let diagnostics = diagnostics_under(&source, ArithMode::Checked);
+            assert_eq!(diagnostics.len(), 1, "{from} as {to}: {diagnostics:?}");
+            let snippet = suggested_fit_snippet(&diagnostics[0]);
+            let remedied = format!(
+                "spec S {{ fn f() forall {{ let x: {from} = @; let y: {to} = @; {snippet} \
+                 assert((x as {to}) == y); }} }}"
+            );
+            let parsed = inference_parser::parse(&remedied);
+            assert!(parsed.errors.is_empty(), "`{snippet}` does not parse: {parsed:?}");
+            let built = TypeCheckerBuilder::build_typed_context(parsed.arena);
+            assert!(built.is_ok(), "`{snippet}` for `{from} as {to}` does not type-check");
+            let (_, remaining) = translate(&built.unwrap().typed_context());
+            assert!(remaining.is_empty(), "`{snippet}`: {remaining:?}");
+            suggested += 1;
+        }
+    }
+    assert_eq!(suggested, 38, "the conversions that can lose a value");
+}
+
+/// An annotation reached through parentheses is still the conversion's, and
+/// takes its wording, once.
+#[test]
+fn p017_reads_a_parenthesized_conversion_under_checked_as_a_conversion() {
+    let source = "spec S { fn f() forall { let x: i32 = @; let y: u8 = @; \
+                  assert(checked(((x as u8))) == y); } }";
+    let diagnostics = diagnostics_under(source, ArithMode::Checked);
+    let column = source.find("checked(").unwrap() + 1;
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].starts_with(&format!(
+            "1:{column}: error[P017]: `checked(...)` has no meaning inside a specification body: \
+             an obligation's conversions"
+        )),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics[0].contains("`x as u8` translates to the bits of `x` wrapped into `u8`"),
+        "{diagnostics:?}"
+    );
+}
+
+/// A conversion of a parenthesized sum under an annotation is still a
+/// conversion: the annotation's operand is the `as`, and the fit it suggests
+/// is over the sum, parenthesized as written.
+#[test]
+fn p017_on_a_converted_sum_takes_the_conversion_wording() {
+    let source = "spec S { fn f() forall { let a: i32 = @; let b: i32 = @; let y: u8 = @; \
+                  assert(wrapping((a + b) as u8) == y); } }";
+    let diagnostics = diagnostics_under(source, ArithMode::Checked);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].contains("`(a + b) as u8` translates to the bits of `(a + b)`"),
+        "{diagnostics:?}"
+    );
+    assert_eq!(
+        suggested_fit_snippet(&diagnostics[0]),
+        "assume { assert(0 <= (a + b) && (a + b) <= 255); }"
+    );
+}
+
+/// An annotation over arithmetic that merely contains a conversion keeps the
+/// arithmetic wording, whose list of what an unmarked operator means here now
+/// names `as`.
+#[test]
+fn p017_on_arithmetic_containing_a_conversion_takes_the_arithmetic_wording() {
+    let source = "spec S { fn f() forall { let x: i32 = @; let y: u8 = @; \
+                  assert(wrapping((x as u8) + y) == y); } }";
+    let diagnostics = diagnostics_under(source, ArithMode::Checked);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].contains("the term for `a * b` is `T_binop ... BOI_mul`"),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics[0].contains("that is also what unmarked `+`, `-`, `*` and `as` mean here"),
+        "{diagnostics:?}"
+    );
+    assert!(
+        !diagnostics[0].contains("an obligation's conversions"),
+        "{diagnostics:?}"
+    );
+}
+
+/// Two annotated conversions are two diagnostics, one at each annotation, and
+/// neither is followed by anything else.
+#[test]
+fn p017_reports_each_annotated_conversion_once() {
+    let source = "spec S { fn f() forall { let x: i64 = @; let y: u16 = @; \
+                  assert(wrapping(x as u16) == y); assert(checked(x as i32) == 0); } }";
+    let diagnostics = diagnostics_under(source, ArithMode::Checked);
+    let first = source.find("wrapping(").unwrap() + 1;
+    let second = source.find("checked(").unwrap() + 1;
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].starts_with(&format!("1:{first}: error[P017]: `wrapping(...)`")),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics[1].starts_with(&format!("1:{second}: error[P017]: `checked(...)`")),
+        "{diagnostics:?}"
+    );
+}
+
+/// Under a wrapping default the conversion message drops the clause that
+/// contrasts a specification body with the rest of the language, which then
+/// has nothing to contrast.
+#[test]
+fn p017_conversion_wording_reads_the_default() {
+    let source = "spec S { fn f() forall { let x: i32 = @; let y: u8 = @; \
+                  assert(wrapping(x as u8) == y); } }";
+    let checked = diagnostics_under(source, ArithMode::Checked);
+    let wrapping = diagnostics_under(source, ArithMode::Wrapping);
+    assert_eq!((checked.len(), wrapping.len()), (1, 1));
+    assert!(
+        checked[0].contains("and it is the one place in the language where a conversion does not"),
+        "{checked:?}"
+    );
+    assert!(
+        !wrapping[0].contains("the one place in the language"),
+        "{wrapping:?}"
+    );
+    assert!(
+        wrapping[0].contains("that is also what an unmarked `as` means here, because no term"),
+        "{wrapping:?}"
+    );
+}
+
+// ----- 21c. conversions in reachability bodies (P017) -----------------------
+
+/// A reachability body converting a drawn `n: from` with `conversion` into
+/// `m: to`.
+fn reach_conversion(kind: &str, from: &str, to: &str, conversion: &str) -> String {
+    format!(
+        "spec S {{ fn r() {kind} {{ let n: {from} = @; assume {{ assert(n == 3); }} \
+         let m: {to} = {conversion}; assert(m == 3); }} }}"
+    )
+}
+
+/// A conversion that can lose a value, unmarked or under `checked(...)`, is
+/// refused in both reachability kinds with exactly one `P017` at the
+/// conversion, offering `wrapping(...)` around it, and nothing after it.
+#[test]
+fn p017_refuses_each_trapping_conversion_in_a_reachability_body() {
+    for kind in ["exists", "unique"] {
+        for (from, to, conversion, annotated) in [
+            ("i32", "u32", "n as u32", false),
+            ("i32", "u64", "n as u64", false),
+            ("u64", "u8", "checked(n as u8)", true),
+            ("u64", "u8", "n as u8", false),
+            ("i16", "u8", "n as u8", false),
+            ("u32", "i32", "checked(n as i32)", true),
+        ] {
+            let source = reach_conversion(kind, from, to, conversion);
+            let diagnostics = diagnostics_under(&source, ArithMode::Checked);
+            let column = source.find("n as").unwrap() + 1;
+            let opening = if annotated {
+                "inside a `checked(...)` has no place in the body of"
+            } else {
+                "has no place unmarked in the body of"
+            };
+            assert_eq!(diagnostics.len(), 1, "{kind} {conversion}: {diagnostics:?}");
+            assert!(
+                diagnostics[0].starts_with(&format!(
+                    "1:{column}: error[P017]: an `as` conversion from `{from}` to `{to}`, \
+                     `n as {to}`, {opening}"
+                )),
+                "{kind} {conversion}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics[0].contains(&format!("`{kind}`-quantified spec function")),
+                "{diagnostics:?}"
+            );
+            assert!(
+                diagnostics[0].contains(&format!("write `wrapping(n as {to})` if this body")),
+                "{diagnostics:?}"
+            );
+        }
+    }
+}
+
+/// A conversion that cannot lose a value, and one spelled `wrapping(...)`,
+/// translate in both reachability kinds with no diagnostics.
+#[test]
+fn reachability_bodies_accept_lossless_and_wrapping_conversions() {
+    for kind in ["exists", "unique"] {
+        for (from, to, conversion) in [
+            ("u32", "i64", "n as i64"),
+            ("u8", "i32", "n as i32"),
+            ("i8", "i64", "n as i64"),
+            ("u16", "u64", "n as u64"),
+            ("i32", "u32", "wrapping(n as u32)"),
+            ("u64", "u8", "wrapping(n as u8)"),
+            ("i64", "i16", "wrapping(n as i16)"),
+        ] {
+            let source = reach_conversion(kind, from, to, conversion);
+            let diagnostics = diagnostics_under(&source, ArithMode::Checked);
+            assert!(diagnostics.is_empty(), "{kind} {conversion}: {diagnostics:?}");
+        }
+    }
+}
+
+/// `wrapping(a + b) as u64` annotates the sum, not the conversion: the
+/// conversion is unmarked and refused, and the remedy wraps the whole of it.
+/// The remedy is itself accepted.
+#[test]
+fn p017_on_a_conversion_of_an_annotated_sum_wraps_the_whole_conversion() {
+    let body = |conversion: &str| {
+        format!(
+            "spec S {{ fn r() exists {{ let a: i32 = @; let b: i32 = @; \
+             assume {{ assert(a == 3); }} let m: u64 = {conversion}; assert(m == 3); }} }}"
+        )
+    };
+    let source = body("wrapping(a + b) as u64");
+    let diagnostics = diagnostics_under(&source, ArithMode::Checked);
+    let column = source.find("wrapping(a + b) as").unwrap() + 1;
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].starts_with(&format!(
+            "1:{column}: error[P017]: an `as` conversion from `i32` to `u64`, \
+             `wrapping(a + b) as u64`, has no place unmarked"
+        )),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics[0].contains("write `wrapping(wrapping(a + b) as u64)` if this body"),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics_under(&body("wrapping(wrapping(a + b) as u64)"), ArithMode::Checked)
+            .is_empty(),
+        "the remedy the message offers must be accepted"
+    );
+}
+
+/// Under a wrapping default an unmarked conversion that can lose a value
+/// carries no trap and is accepted, and an explicit `checked(...)` is refused
+/// with the clause that says it would emit one.
+#[test]
+fn a_wrapping_default_accepts_unmarked_conversions_and_refuses_checked_ones() {
+    for kind in ["exists", "unique"] {
+        ok_under(&reach_conversion(kind, "u64", "u8", "n as u8"), ArithMode::Wrapping);
+        ok_under(&reach_conversion(kind, "i32", "u32", "n as u32"), ArithMode::Wrapping);
+        let refused = err_under(
+            &reach_conversion(kind, "u64", "u8", "checked(n as u8)"),
+            ArithMode::Wrapping,
+        );
+        assert_eq!(refused.lines().count(), 1, "{refused}");
+        assert!(
+            refused.contains("a `checked(...)` here would emit a trap"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("inside a `checked(...)` has no place in the body of"),
+            "{refused}"
+        );
+    }
+}
+
+/// `wrapping(...)` around a conversion in a reachability body changes what
+/// the compiled body computes and nothing about the claim: the obligation is
+/// the unmarked spelling's under a wrapping default.
+#[test]
+fn p017_accepts_a_wrapping_conversion_without_changing_its_obligation() {
+    for kind in ["exists", "unique"] {
+        for (from, to) in [("u64", "u8"), ("i32", "u32"), ("i64", "i16"), ("i16", "u64")] {
+            let annotated = ok_under(
+                &reach_conversion(kind, from, to, &format!("wrapping(n as {to})")),
+                ArithMode::Checked,
+            );
+            let unmarked = ok_under(
+                &reach_conversion(kind, from, to, &format!("n as {to}")),
+                ArithMode::Wrapping,
+            );
+            assert_eq!(
+                sole_obligation(&annotated, "S"),
+                sole_obligation(&unmarked, "S"),
+                "{kind} {from} as {to}"
+            );
+        }
+    }
 }

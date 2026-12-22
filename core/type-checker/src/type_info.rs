@@ -88,6 +88,11 @@ impl NumberType {
     /// have it, and a `-x` written at one is a type error rather than an
     /// operation that wraps or traps.
     ///
+    /// The answer for [`GuardedOp::Cast`] is `true` only to keep the match
+    /// total; nothing consults it. Whether a conversion is governed depends on
+    /// both of its types — it is when its [`CastKind`] is narrowing — and is
+    /// answered by `TypedContext::governed_operator`.
+    ///
     /// The predicate lives here because two passes ask it and must not answer
     /// differently: the rule that reports an annotation with nothing to govern
     /// and the classifier that decides which operators carry an overflow guard.
@@ -96,7 +101,7 @@ impl NumberType {
     #[must_use = "this is a pure check with no side effects"]
     pub const fn has_operator(&self, op: GuardedOp) -> bool {
         match op {
-            GuardedOp::Add | GuardedOp::Sub | GuardedOp::Mul => true,
+            GuardedOp::Add | GuardedOp::Sub | GuardedOp::Mul | GuardedOp::Cast => true,
             GuardedOp::Neg => self.is_signed(),
         }
     }
@@ -127,6 +132,108 @@ impl NumberType {
             NumberType::U64 => i128::from(u64::MIN)..=i128::from(u64::MAX),
         }
     }
+
+    /// The bit width of this type: the bound a shift count must stay below,
+    /// and the number of low bits a wrapping result keeps.
+    #[must_use = "returns the width without side effects"]
+    pub const fn bits(&self) -> u32 {
+        match self {
+            NumberType::I8 | NumberType::U8 => 8,
+            NumberType::I16 | NumberType::U16 => 16,
+            NumberType::I32 | NumberType::U32 => 32,
+            NumberType::I64 | NumberType::U64 => 64,
+        }
+    }
+
+    /// `value` reduced to this type's range by two's-complement wrapping, as
+    /// the machine instruction leaves it: the low [`Self::bits`] bits, read at
+    /// this type's signedness.
+    #[must_use = "returns the wrapped value without side effects"]
+    pub fn wrap(&self, value: i128) -> i128 {
+        let modulus = 1i128 << self.bits();
+        let reduced = value.rem_euclid(modulus);
+        if self.is_signed() && reduced >= modulus / 2 {
+            reduced - modulus
+        } else {
+            reduced
+        }
+    }
+
+    /// Whether every value of `from` is a value of `to`, which decides what an
+    /// `as` conversion from `from` to `to` can do.
+    ///
+    /// The type checker asks this once per conversion and records the answer.
+    /// It is a question about the two ranges and nothing else: a change of sign
+    /// is narrowing whenever it can lose a value (`i32` to `u64`, `u32` to
+    /// `i32`) and lossless when it cannot (`u32` to `i64`). A type converted to
+    /// itself is lossless by this measure; the type checker refuses that
+    /// conversion before it asks.
+    #[must_use = "this is a pure classification with no side effects"]
+    pub fn cast_kind(from: NumberType, to: NumberType) -> CastKind {
+        let (source, target) = (from.range(), to.range());
+        if target.start() <= source.start() && source.end() <= target.end() {
+            CastKind::Lossless
+        } else {
+            CastKind::Narrowing
+        }
+    }
+
+    /// The narrowest type that holds every value of both `a` and `b`, or `None`
+    /// when no type does (`i64` and `u64`).
+    ///
+    /// Computed from the ranges and the widths, so a wider type joins the
+    /// answer by being listed in [`NumberType::ALL`].
+    #[must_use = "this is a pure lookup with no side effects"]
+    pub fn narrowest_common(a: NumberType, b: NumberType) -> Option<NumberType> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|&candidate| {
+                Self::cast_kind(a, candidate) == CastKind::Lossless
+                    && Self::cast_kind(b, candidate) == CastKind::Lossless
+            })
+            .min_by_key(NumberType::bits)
+    }
+}
+
+/// What an `as` conversion between two integer types can do to a value.
+///
+/// Decided by [`NumberType::cast_kind`] and recorded per well-typed conversion
+/// by the type checker (see `TypedContext::cast_kind`), so a pass that needs
+/// it reads the recorded answer rather than classifying the two types again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CastKind {
+    /// The target holds every value of the operand's type, so the conversion
+    /// keeps the value and cannot fail.
+    Lossless,
+    /// Some value of the operand's type is not a value of the target. Under the
+    /// checked mode such a value traps; under `wrapping(...)` the conversion
+    /// keeps its low bits, read at the target's signedness.
+    Narrowing,
+}
+
+/// An operator an arithmetic-mode annotation governs, with the two types it is
+/// measured between.
+///
+/// An operator reads a value of `source` and produces a value that has to fit
+/// `target`. For `+`, `-`, `*` and unary `-` the two are one type — the
+/// operands' — because those operators produce a value of the type they
+/// consume. A narrowing conversion is the operator where they differ: it reads
+/// its operand's type and its result has to fit the type it names. Carrying
+/// both is what keeps a pass from measuring a conversion's result against the
+/// range it came from.
+///
+/// Classified by `TypedContext::governed_operator`, the one classifier the
+/// analysis rules and the emitter ask, which upholds `source == target` unless
+/// `op` is [`GuardedOp::Cast`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GovernedOperator {
+    /// The operator: an arithmetic one, or a conversion that can lose a value.
+    pub op: GuardedOp,
+    /// The type the operator reads its operand at.
+    pub source: NumberType,
+    /// The type the operator's result has to fit.
+    pub target: NumberType,
 }
 
 impl std::str::FromStr for NumberType {
@@ -582,6 +689,19 @@ fn extract_array_size_from_arena(arena: &AstArena, size_expr_id: inference_ast::
 #[cfg(test)]
 mod tests {
     use super::NumberType;
+
+    #[test]
+    fn wrap_reduces_into_every_width() {
+        assert_eq!(NumberType::I8.wrap(128), -128);
+        assert_eq!(NumberType::I8.wrap(-129), 127);
+        assert_eq!(NumberType::U8.wrap(256), 0);
+        assert_eq!(NumberType::U32.wrap(-1), i128::from(u32::MAX));
+        assert_eq!(
+            NumberType::I64.wrap(i128::from(i64::MAX) + 1),
+            i128::from(i64::MIN)
+        );
+        assert_eq!(NumberType::U64.wrap(-1), i128::from(u64::MAX));
+    }
 
     /// [`NumberType::range`] is the machine range of the type it names.
     ///

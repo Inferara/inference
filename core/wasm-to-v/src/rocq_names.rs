@@ -338,6 +338,7 @@ pub const ROCQ_CONTRACT_NAMES: &[(&str, &[&str])] = &[
             "T_app",
             "T_binop",
             "T_const",
+            "T_cvtop",
             "T_local",
             "T_lvar",
             "T_relop",

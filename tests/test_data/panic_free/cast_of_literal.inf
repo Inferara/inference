@@ -1,0 +1,5 @@
+// `as` over a bare integer literal: a literal takes its type from where it is
+// written, and `as` is not such a place, so the literal would default to `i32`
+// first. The type checker refuses it, naming the literal and the type to write
+// it at.
+pub fn f() -> u64 { return 5 as u64; }

@@ -264,10 +264,10 @@ use inference_ast::nodes::{
     file_label,
 };
 use inference_fn_key::{FnKey, merged_name};
-use inference_hassert::{HAssert, HBinop, HConst, HFnRef, HNumType, HRelop, HTerm};
+use inference_hassert::{HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HTerm};
 use inference_type_checker::module_consts::ConstValue;
 use inference_type_checker::{ExternIndex, ExternKind};
-use inference_type_checker::type_info::{NumberType, TypeInfo, TypeInfoKind};
+use inference_type_checker::type_info::{CastKind, NumberType, TypeInfo, TypeInfoKind};
 use inference_type_checker::typed_context::TypedContext;
 use rustc_hash::FxHashMap;
 
@@ -1973,6 +1973,10 @@ impl<'a> SpecFnTranslator<'a> {
                 self.error_no_encoding(self.arena[expr].location, "a string literal");
                 zero_sentinel()
             }
+            Expr::Cast { expr: operand, .. } => {
+                let operand = *operand;
+                self.cast(expr, operand, mode)
+            }
             // Transparent, deliberately. An annotation that has no business in
             // this body was already reported by the scan that owns `P017`, and
             // the obligation of a function that raised a diagnostic is thrown
@@ -1991,6 +1995,60 @@ impl<'a> SpecFnTranslator<'a> {
                 );
                 zero_sentinel()
             }
+        }
+    }
+
+    /// The conversion `operand as T` at `expr`: the wrapping one, whatever mode
+    /// governs it, mirroring `lower_cast_expression` in `crate::compiler` on the
+    /// path that compiles it under `wrapping(...)`.
+    ///
+    /// A value rides canonical in its machine word — a 64-bit type in an `i64`,
+    /// every other type in an `i32` holding its mathematical value — so the term
+    /// changes class exactly where the instruction does: an `i32`-class source
+    /// widened to `i64` is extended by the *source's* signedness, an `i64`
+    /// source narrowed to the `i32` class is wrapped, and within one class the
+    /// bits already are the result's. A conversion that can lose a value is
+    /// then re-narrowed to a sub-word target, as the compiled wrapping path
+    /// does; one that cannot produces a value the target holds and adds
+    /// nothing.
+    ///
+    /// No obligation that the value fits is emitted. Where a conversion may
+    /// trap — a checked one in a reachability body — the scan that owns `P017`
+    /// has already refused it, so the wrapping reading is the only one that
+    /// reaches a term.
+    fn cast(&mut self, expr: ExprId, operand: ExprId, mode: Mode) -> HTerm {
+        let (Some(from), Some(to), Some(kind)) = (
+            self.number_type_of(operand),
+            self.number_type_of(expr),
+            self.ctx.cast_kind(expr),
+        ) else {
+            // The checker records both integer types and the conversion's kind
+            // for every conversion it accepts; one that arrives without them
+            // was refused there, and the refusal is the diagnostic that matters.
+            self.error(
+                PCode::P004,
+                self.arena[expr].location,
+                unknown_type_term_message(),
+            );
+            return zero_sentinel();
+        };
+        let term = self.term(operand, mode);
+        let (from_kind, to_kind) = (TypeInfoKind::Number(from), TypeInfoKind::Number(to));
+        let converted = match (num_class(Some(&from_kind)), num_class(Some(&to_kind))) {
+            (HNumType::I32, HNumType::I64) => {
+                let extend = if from.is_signed() {
+                    HCvt::ExtendS
+                } else {
+                    HCvt::ExtendU
+                };
+                HTerm::Cvt(extend, Box::new(term))
+            }
+            (HNumType::I64, HNumType::I32) => HTerm::Cvt(HCvt::WrapI64, Box::new(term)),
+            (HNumType::I32, HNumType::I32) | (HNumType::I64, HNumType::I64) => term,
+        };
+        match kind {
+            CastKind::Narrowing => narrow(converted, Some(&to_kind)),
+            CastKind::Lossless => converted,
         }
     }
 
@@ -3204,6 +3262,7 @@ impl<'a> SpecFnTranslator<'a> {
             Expr::PrefixUnary { expr, .. }
             | Expr::Parenthesized { expr }
             | Expr::ArithMode { expr, .. }
+            | Expr::Cast { expr, .. }
             | Expr::MemberAccess { expr, .. }
             | Expr::TypeMemberAccess { expr, .. } => self.scan_unique_expr(*expr, scope),
             Expr::FunctionCall { function, args, .. } => {
@@ -3875,18 +3934,21 @@ impl<'a> SpecFnTranslator<'a> {
     fn reject_untranslatable_arithmetic(&mut self, body: BlockId) {
         let arena = self.arena;
         if self.reach.is_none() {
-            let mut sites: Vec<(Location, &'static str)> = Vec::new();
+            let mut sites: Vec<(Location, &'static str, ExprId)> = Vec::new();
             Compiler::visit_body_expressions(arena, body, &mut |arena, expr_id| {
-                if let Expr::ArithMode { mode, .. } = &arena[expr_id].kind {
-                    sites.push((arena[expr_id].location, mode.spelling()));
+                if let Expr::ArithMode { mode, expr } = &arena[expr_id].kind {
+                    sites.push((arena[expr_id].location, mode.spelling(), *expr));
                 }
             });
-            for (location, spelling) in sites {
-                self.error(
-                    PCode::P017,
-                    location,
-                    arith_mode_in_payload_message(spelling, self.default_arith_mode),
-                );
+            for (location, spelling, governed) in sites {
+                let inner = peel_parentheses(arena, governed);
+                let message = match &arena[inner].kind {
+                    Expr::Cast { expr: operand, .. } => {
+                        self.conversion_mode_in_payload_message(spelling, inner, *operand)
+                    }
+                    _ => arith_mode_in_payload_message(spelling, self.default_arith_mode),
+                };
+                self.error(PCode::P017, location, message);
             }
             return;
         }
@@ -3918,6 +3980,10 @@ impl<'a> SpecFnTranslator<'a> {
     /// to. Under a wrapping default an unmarked operator carries no guard and
     /// never reaches here, so the unmarked opening belongs to a checked default
     /// alone.
+    ///
+    /// A conversion has a message of its own: it traps on a value its target
+    /// cannot hold rather than on overflow, so the sentence that explains the
+    /// trap names a different failure, though it offers the same remedy.
     fn trapping_arithmetic_in_reach_message(
         &self,
         expr_id: ExprId,
@@ -3927,12 +3993,12 @@ impl<'a> SpecFnTranslator<'a> {
         let article = quantifier_article(kind);
         let (op, type_node) = match &self.arena[expr_id].kind {
             Expr::Binary { op, left, .. } => (binary_operator_spelling(op), *left),
+            Expr::Cast { expr, .. } => {
+                return self.trapping_conversion_in_reach_message(expr_id, *expr, source);
+            }
             _ => ("-", expr_id),
         };
-        let ty = self
-            .ctx
-            .get_node_typeinfo(node_expr(type_node))
-            .map_or_else(|| "an integer type".to_string(), |info| info.to_string());
+        let ty = self.type_spelling(type_node);
         let rendered = render_expr(self.arena, expr_id);
         let opening = match source {
             ModeSource::AnAnnotation => "inside a `checked(...)` has no place in the body of",
@@ -3959,6 +4025,120 @@ impl<'a> SpecFnTranslator<'a> {
              a `forall`-bodied spec function, whose body no judgment reduces and where the same \
              expression is written unmarked"
         )
+    }
+
+    /// The [`PCode::P017`] message for a conversion that can lose a value,
+    /// written inline in a reachability body and compiled checked — the
+    /// conversion twin of [`Self::trapping_arithmetic_in_reach_message`], with
+    /// the same two independently varying clauses and the same remedy:
+    /// `wrapping(...)` around the whole conversion, which is the term the
+    /// translator produces for it in any case.
+    fn trapping_conversion_in_reach_message(
+        &self,
+        expr_id: ExprId,
+        operand: ExprId,
+        source: ModeSource,
+    ) -> String {
+        let kind = self.reach_kind();
+        let article = quantifier_article(kind);
+        let target = self.type_spelling(expr_id);
+        let from = self.type_spelling(operand);
+        let rendered = render_expr(self.arena, expr_id);
+        let opening = match source {
+            ModeSource::AnAnnotation => "inside a `checked(...)` has no place in the body of",
+            ModeSource::TheDefault => "has no place unmarked in the body of",
+        };
+        let elsewhere = if self.default_arith_mode == ArithMode::Checked {
+            "a conversion that can lose a value traps on one its target cannot hold everywhere \
+             else in the language"
+        } else {
+            "a `checked(...)` here would emit a trap"
+        };
+        format!(
+            "an `as` conversion from `{from}` to `{target}`, `{rendered}`, {opening} {article} \
+             `{kind}`-quantified spec function: {elsewhere}, and this is the one specification \
+             body the downstream judgment reduces, so this conversion's trap is the claim's trap \
+             — the judgment fixes an arbitrary typed entry vector first and only then lets the \
+             choices range, so a trap does not narrow the claim to the entries whose `{from}` \
+             value `{target}` can hold: at every entry where it cannot, no choice reaches an exit \
+             state, the observation set is empty, and the theorem is false rather than \
+             restricted; in a `unique` body it is worse than false, because a trapping choice \
+             shrinks the successful set and can make a uniqueness claim hold for a reason the \
+             source does not state, and the Rocq type-check gate sees neither outcome because it \
+             admits open proofs; write `wrapping({rendered})` if this body means a value \
+             `{target}` cannot hold to wrap into its range, which is the only reading the \
+             obligation language can describe anyway, or move the claim to a `forall`-bodied spec \
+             function, whose body no judgment reduces and where the same conversion is written \
+             unmarked"
+        )
+    }
+
+    /// The [`PCode::P017`] message for an annotation whose operand is a
+    /// conversion, written in a body that becomes an obligation term — the
+    /// conversion sibling of [`arith_mode_in_payload_message`], for the same
+    /// mistake made over `as` instead of an arithmetic operator.
+    ///
+    /// The remedy states the fit the author meant the annotation to carry as
+    /// an `assert` over the operand. Its bounds are where the target's range
+    /// cuts the operand's, so each literal is a value of the operand's type,
+    /// and a side the operand's own type already guarantees is left out — the
+    /// condition always type-checks and never restates a tautology.
+    fn conversion_mode_in_payload_message(
+        &self,
+        annotation: &str,
+        cast: ExprId,
+        operand: ExprId,
+    ) -> String {
+        let elsewhere = match self.default_arith_mode {
+            ArithMode::Checked => {
+                " and it is the one place in the language where a conversion does not trap on \
+                 a value its target cannot hold,"
+            }
+            ArithMode::Wrapping => "",
+        };
+        let rendered = render_expr(self.arena, cast);
+        let operand_text = render_expr(self.arena, operand);
+        let target = self.type_spelling(cast);
+        let fit = match (self.number_type_of(operand), self.number_type_of(cast)) {
+            (Some(from), Some(to)) => fit_condition(&operand_text, from, to),
+            _ => format!("{operand_text} fits `{target}`"),
+        };
+        format!(
+            "`{annotation}(...)` has no meaning inside a specification body: an obligation's \
+             conversions, like its arithmetic, are the wrapping machine operation and there is \
+             no other one for it to denote — `{rendered}` translates to the bits of \
+             `{operand_text}` wrapped into `{target}`, a mask, a sign extension, a `CVO_wrap` or \
+             a `CVO_extend` at the operand width, or nothing at all when the two types share a \
+             representation — so `checked({rendered})` and `wrapping({rendered})` translate to \
+             the identical term and whichever you wrote would be silently dropped, leaving a \
+             claim about the wrapped value; that is also what an unmarked `as` means \
+             here,{elsewhere} because no term states that a value fits on its own; to claim that \
+             `{operand_text}` fits `{target}`, state it — one `assume {{ assert({fit}); }}` over \
+             the value it comes from, or the same `assert` in this body — and leave the \
+             conversion whose fit you want proved in the executable function this specification \
+             claims the realization of, where the trap is emitted and where `HA_app_ok` is what \
+             carries it"
+        )
+    }
+
+    /// The integer type recorded for `expr_id`, or `None` when it carries
+    /// another type or none.
+    fn number_type_of(&self, expr_id: ExprId) -> Option<NumberType> {
+        match self.ctx.get_node_typeinfo(node_expr(expr_id)) {
+            Some(TypeInfo {
+                kind: TypeInfoKind::Number(number),
+                ..
+            }) => Some(number),
+            _ => None,
+        }
+    }
+
+    /// The type of `expr_id` as a reader writes it, or a description when the
+    /// node carries none.
+    fn type_spelling(&self, expr_id: ExprId) -> String {
+        self.ctx
+            .get_node_typeinfo(node_expr(expr_id))
+            .map_or_else(|| "an integer type".to_string(), |info| info.to_string())
     }
 
     /// Rejects every call in this reachability body that reaches arithmetic
@@ -4029,7 +4209,8 @@ impl<'a> SpecFnTranslator<'a> {
                 };
                 format!(
                     "this call from the body of {article} `{kind}`-quantified spec function \
-                     reaches arithmetic that traps on overflow, in `{name}` at {site}: the \
+                     reaches arithmetic that traps on overflow, or a conversion that traps on a \
+                     value its target cannot hold, in `{name}` at {site}: the \
                      judgment reduces the callee's activation too, so that trap is this body's \
                      trap, and an entry value that trips it leaves no successful choice vector \
                      at all — the observation set is empty and the theorem is false rather than \
@@ -4038,8 +4219,8 @@ impl<'a> SpecFnTranslator<'a> {
                      is dataflow this pass deliberately does not do and the first is enough to \
                      keep a false obligation out of the emitted `.v`, and a callee whose body \
                      code generation cannot see is counted as reaching one; claim `{name}`'s \
-                     realization from a `forall`-bodied spec function instead, which is where a \
-                     trap on overflow is exactly what `HA_app_ok` is for — marking `{name}`'s \
+                     realization from a `forall`-bodied spec function instead, which is where \
+                     such a trap is exactly what `HA_app_ok` is for — marking `{name}`'s \
                      own operators `wrapping(...)` also silences this, but it changes what \
                      `{name}` computes for every caller and in the shipped binary, so it is a \
                      decision about the program rather than about this specification"
@@ -4872,13 +5053,36 @@ fn arith_mode_in_payload_message(annotation: &str, default: ArithMode) -> String
          to — the term for `a * b` is `T_binop ... BOI_mul`, which is `Wasm_int.int_mul`, \
          modular at the operand width — so `checked(a * b)` and `wrapping(a * b)` translate to \
          the identical term and whichever you wrote would be silently dropped, leaving a claim \
-         about the wrapped value; that is also what unmarked `+`, `-` and `*` mean \
+         about the wrapped value; that is also what unmarked `+`, `-`, `*` and `as` mean \
          here,{elsewhere} because a bound on the true mathematical result is not statable at any \
          width; state the range over the operands instead — one \
          `assume {{ assert(lo <= a && a <= hi); }}` per operand — and leave the arithmetic whose \
          overflow you want proved absent in the executable function this specification claims \
          the realization of, where the trap is emitted and where `HA_app_ok` is what carries it"
     )
+}
+
+/// The expression under any number of grouping parentheses.
+fn peel_parentheses(arena: &AstArena, mut expr: ExprId) -> ExprId {
+    while let Expr::Parenthesized { expr: inner } = &arena[expr].kind {
+        expr = *inner;
+    }
+    expr
+}
+
+/// The condition under which `operand`, a value of `from`, is one `to` holds,
+/// written as source: the bounds of `to` cut to those of `from`, keeping only a
+/// side `from` does not already guarantee. Both sides are kept when neither
+/// constrains, which a conversion that can lose a value never produces.
+fn fit_condition(operand: &str, from: NumberType, to: NumberType) -> String {
+    let (source, target) = (from.range(), to.range());
+    let lo = (*source.start()).max(*target.start());
+    let hi = (*source.end()).min(*target.end());
+    match (lo > *source.start(), hi < *source.end()) {
+        (true, false) => format!("{lo} <= {operand}"),
+        (false, true) => format!("{operand} <= {hi}"),
+        (true, true) | (false, false) => format!("{lo} <= {operand} && {operand} <= {hi}"),
+    }
 }
 
 /// The source spelling of a binary operator, for a diagnostic that quotes back
@@ -4937,6 +5141,11 @@ fn render_expr(arena: &AstArena, expr_id: ExprId) -> String {
             render_expr(arena, *expr)
         ),
         Expr::Parenthesized { expr } => format!("({})", render_expr(arena, *expr)),
+        Expr::Cast { expr, ty } => format!(
+            "{} as {}",
+            render_expr(arena, *expr),
+            TypeInfo::from_type_id(arena, *ty)
+        ),
         Expr::ArithMode { mode, expr } => {
             format!("{}({})", mode.spelling(), render_expr(arena, *expr))
         }
@@ -5765,6 +5974,7 @@ fn term_mentions_level(term: &HTerm, level: u32) -> bool {
         HTerm::Binop(_, _, l, r) | HTerm::Relop(_, _, l, r) => {
             term_mentions_level(l, level) || term_mentions_level(r, level)
         }
+        HTerm::Cvt(_, operand) => term_mentions_level(operand, level),
     }
 }
 
@@ -5823,6 +6033,7 @@ fn lower_term(term: &HTerm, depth: u32) -> HTerm {
         ),
         HTerm::Binop(ty, op, l, r) => binop(*ty, *op, lower_term(l, depth), lower_term(r, depth)),
         HTerm::Relop(ty, op, l, r) => relop(*ty, *op, lower_term(l, depth), lower_term(r, depth)),
+        HTerm::Cvt(op, operand) => HTerm::Cvt(*op, Box::new(lower_term(operand, depth))),
     }
 }
 

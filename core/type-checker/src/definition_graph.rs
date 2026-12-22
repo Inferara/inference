@@ -359,7 +359,8 @@ fn collect_expr_refs(arena: &AstArena, expr_id: ExprId, out: &mut Vec<String>) {
             collect_expr_refs(arena, *left, out);
             collect_expr_refs(arena, *right, out);
         }
-        Expr::PrefixUnary { expr, .. } => {
+        // A conversion's target is a type, which is no definition value.
+        Expr::PrefixUnary { expr, .. } | Expr::Cast { expr, .. } => {
             collect_expr_refs(arena, *expr, out);
         }
         Expr::ArrayIndexAccess { array, index } => {
@@ -498,5 +499,62 @@ mod tests {
                 "a grouping form changed the collected references"
             );
         }
+    }
+
+    /// A conversion reads its operand and nothing else: `const B: u64 = A as
+    /// u64;` depends on `A`, and a target written as a name is a type, not a
+    /// definition the constant depends on.
+    #[test]
+    fn a_conversion_collects_its_operand_references_only() {
+        use inference_ast::nodes::{SimpleTypeKind, TypeData, TypeNode};
+
+        let mut arena = AstArena::default();
+        let a = name(&mut arena, "A");
+        let b = name(&mut arena, "B");
+        let sum = push(
+            &mut arena,
+            Expr::Binary {
+                left: a,
+                right: b,
+                op: inference_ast::nodes::OperatorKind::Add,
+            },
+        );
+        let u64_ty = arena.types.alloc(TypeData {
+            location: Location::default(),
+            kind: TypeNode::Simple(SimpleTypeKind::U64),
+        });
+        let foo = arena.idents.alloc(Ident {
+            location: Location::default(),
+            name: "Foo".to_string(),
+        });
+        let foo_ty = arena.types.alloc(TypeData {
+            location: Location::default(),
+            kind: TypeNode::Custom(foo),
+        });
+
+        let cast = push(
+            &mut arena,
+            Expr::Cast {
+                expr: a,
+                ty: u64_ty,
+            },
+        );
+        assert_eq!(refs(&arena, cast), vec!["A".to_string()]);
+        let cast = push(
+            &mut arena,
+            Expr::Cast {
+                expr: sum,
+                ty: foo_ty,
+            },
+        );
+        assert_eq!(refs(&arena, cast), vec!["A".to_string(), "B".to_string()]);
+        let twice = push(
+            &mut arena,
+            Expr::Cast {
+                expr: cast,
+                ty: u64_ty,
+            },
+        );
+        assert_eq!(refs(&arena, twice), vec!["A".to_string(), "B".to_string()]);
     }
 }

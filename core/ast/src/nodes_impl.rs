@@ -288,6 +288,7 @@ impl AstArena {
             Expr::PrefixUnary { expr, .. }
             | Expr::Parenthesized { expr }
             | Expr::ArithMode { expr, .. }
+            | Expr::Cast { expr, .. }
             | Expr::MemberAccess { expr, .. }
             | Expr::TypeMemberAccess { expr, .. } => self.expr_contains_non_det_anywhere(*expr),
             Expr::FunctionCall { function, args, .. } => {
@@ -332,6 +333,10 @@ impl AstArena {
     /// changes its answer when an author writes `wrapping(…)` around a spelling
     /// it already accepted.
     ///
+    /// An [`Expr::Cast`] is not a wrapper: it denotes a value of a different type
+    /// than its operand, so `x as u64` is neither the name `x` nor, for `1 as
+    /// u64`, the literal `1`.
+    ///
     /// This is deliberately *not* a full peel to a non-wrapper node. A caller
     /// that wants that uses [`Self::peel_transparent`]; a caller matching one
     /// level at a time (a `match` arm that recurses, a `while let`) wants this.
@@ -367,6 +372,11 @@ impl AstArena {
     /// ask, so the pair is produced once here: an operand read differently in
     /// the two places would diagnose a program against arithmetic it does not
     /// have.
+    ///
+    /// A conversion answers `None` here. Whether `e as T` is governed depends on
+    /// whether it can lose a value, which only the operand's type decides, so
+    /// the typed classifier built on this one (`TypedContext::governed_operator`
+    /// in the type checker) adds it.
     #[must_use]
     pub fn guarded_operator(&self, expr_id: ExprId) -> Option<(GuardedOp, ExprId)> {
         match &self[expr_id].kind {
@@ -380,7 +390,7 @@ impl AstArena {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::IdentId;
+    use crate::ids::{IdentId, TypeId};
     use crate::nodes::{ArithMode, BlockKind, ExprData, Location};
 
     fn push(arena: &mut AstArena, kind: Expr) -> ExprId {
@@ -799,7 +809,7 @@ mod tests {
     ///
     /// A table for the reason the statement one is: the arms are many, they are
     /// alike, and a walk that lost one would still pass a test written around
-    /// the arms somebody happened to think of. These five share a `match` arm,
+    /// the arms somebody happened to think of. These six share a `match` arm,
     /// so what the table really guards is that none of them leaves it.
     ///
     /// Fails if any wrapping arm stops descending, or starts answering without
@@ -807,23 +817,27 @@ mod tests {
     /// in the same slot, which an arm hard-wired to `true` fails.
     #[test]
     fn every_single_operand_expression_wrapper_is_descended() {
-        use crate::nodes::Ident;
+        use crate::nodes::{Ident, SimpleTypeKind, TypeData, TypeNode};
 
         let mut arena = AstArena::default();
         let name = arena.idents.alloc(Ident {
             location: Location::default(),
             name: String::from("f"),
         });
+        let ty = arena.types.alloc(TypeData {
+            location: Location::default(),
+            kind: TypeNode::Simple(SimpleTypeKind::U64),
+        });
         let inner = push(&mut arena, Expr::Uzumaki);
         let plain = number(&mut arena);
 
-        each_expression_row_answers(&arena, true, single_operand_rows(inner, name));
-        each_expression_row_answers(&arena, false, single_operand_rows(plain, name));
+        each_expression_row_answers(&arena, true, single_operand_rows(inner, name, ty));
+        each_expression_row_answers(&arena, false, single_operand_rows(plain, name, ty));
     }
 
     /// One row per expression node that wraps exactly one other expression, each
     /// wrapping `inner`.
-    fn single_operand_rows(inner: ExprId, name: IdentId) -> Vec<(&'static str, Expr)> {
+    fn single_operand_rows(inner: ExprId, name: IdentId, ty: TypeId) -> Vec<(&'static str, Expr)> {
         use crate::nodes::UnaryOperatorKind;
 
         vec![
@@ -842,6 +856,7 @@ mod tests {
                     expr: inner,
                 },
             ),
+            ("a conversion", Expr::Cast { expr: inner, ty }),
             ("a field access", Expr::MemberAccess { expr: inner, name }),
             (
                 "a type member access",
@@ -1117,7 +1132,12 @@ mod tests {
             assert_eq!(arena.transparent_inner(wrapper), Some(literal));
         }
         let uzumaki = push(&mut arena, Expr::Uzumaki);
-        for opaque in [literal, uzumaki] {
+        let ty = arena.types.alloc(crate::nodes::TypeData {
+            location: Location::default(),
+            kind: crate::nodes::TypeNode::Simple(crate::nodes::SimpleTypeKind::U64),
+        });
+        let cast = push(&mut arena, Expr::Cast { expr: literal, ty });
+        for opaque in [literal, uzumaki, cast] {
             assert_eq!(arena.transparent_inner(opaque), None);
         }
     }
@@ -1139,5 +1159,77 @@ mod tests {
         }
         assert_eq!(arena.peel_transparent(current), literal);
         assert_eq!(arena.peel_transparent(literal), literal);
+    }
+
+    /// A `TypeId` naming `u64`, for the conversion nodes below.
+    fn u64_type(arena: &mut AstArena) -> TypeId {
+        use crate::nodes::{SimpleTypeKind, TypeData, TypeNode};
+
+        arena.types.alloc(TypeData {
+            location: Location::default(),
+            kind: TypeNode::Simple(SimpleTypeKind::U64),
+        })
+    }
+
+    /// Peeling stops at a conversion, even one with wrappers on both sides:
+    /// `(wrapping((1) as u64))` peels to the conversion, not to the literal.
+    #[test]
+    fn peeling_stops_at_a_conversion() {
+        let mut arena = AstArena::default();
+        let literal = number(&mut arena);
+        let inner = push(&mut arena, Expr::Parenthesized { expr: literal });
+        let ty = u64_type(&mut arena);
+        let cast = push(&mut arena, Expr::Cast { expr: inner, ty });
+        let wrapping = push(
+            &mut arena,
+            Expr::ArithMode {
+                mode: ArithMode::Wrapping,
+                expr: cast,
+            },
+        );
+        let outer = push(&mut arena, Expr::Parenthesized { expr: wrapping });
+        assert_eq!(arena.peel_transparent(outer), cast);
+        assert_eq!(arena.peel_transparent(cast), cast);
+    }
+
+    /// The syntactic classifier never reads a conversion as a governed operator
+    /// — that needs the operand's type — nor does a conversion pass on the
+    /// operator inside it: `(a + b) as u64` governs no `+` of its own.
+    #[test]
+    fn a_conversion_is_not_a_guarded_operator() {
+        use crate::nodes::OperatorKind;
+
+        let mut arena = AstArena::default();
+        let a = number(&mut arena);
+        let b = number(&mut arena);
+        let sum = push(
+            &mut arena,
+            Expr::Binary {
+                left: a,
+                right: b,
+                op: OperatorKind::Add,
+            },
+        );
+        assert_eq!(arena.guarded_operator(sum), Some((GuardedOp::Add, a)));
+        let ty = u64_type(&mut arena);
+        for operand in [a, sum] {
+            let cast = push(&mut arena, Expr::Cast { expr: operand, ty });
+            assert_eq!(arena.guarded_operator(cast), None);
+        }
+    }
+
+    /// A conversion of `@` contains non-determinism, at any depth of wrapping.
+    #[test]
+    fn a_conversion_of_uzumaki_contains_non_det() {
+        let mut arena = AstArena::default();
+        let uzumaki = push(&mut arena, Expr::Uzumaki);
+        let ty = u64_type(&mut arena);
+        let cast = push(&mut arena, Expr::Cast { expr: uzumaki, ty });
+        let twice = push(&mut arena, Expr::Cast { expr: cast, ty });
+        assert!(arena.expr_contains_non_det_anywhere(cast));
+        assert!(arena.expr_contains_non_det_anywhere(twice));
+        let plain = number(&mut arena);
+        let cast_plain = push(&mut arena, Expr::Cast { expr: plain, ty });
+        assert!(!arena.expr_contains_non_det_anywhere(cast_plain));
     }
 }

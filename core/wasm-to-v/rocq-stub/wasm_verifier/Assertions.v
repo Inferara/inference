@@ -28,13 +28,17 @@ Require Import Wasm.datatypes.
 (* Terms  tau ::= c | nu | f(tau...).  Logical variables use de Bruijn indices;
    [T_local] is the WASM local variable a quantifier slot lowers to. The real
    library also carries [T_global]; an Inference specification cannot reference
-   a global, so no such term is declared here. *)
+   a global, so no such term is declared here. [T_cvtop] carries upstream's
+   full signature -- target type, operator, source type, signedness -- and the
+   emitter fills it with the only two operators `Wasm.datatypes` declares here,
+   the integer conversions `CVO_wrap` and `CVO_extend`. *)
 Unset Elimination Schemes.
 Inductive term : Type :=
 | T_const  : value_num -> term
 | T_lvar   : nat -> term
 | T_local  : N -> term
 | T_app    : nat -> list term -> term
+| T_cvtop  : number_type -> cvtop -> number_type -> option sx -> term -> term
 | T_binop  : number_type -> binop -> term -> term -> term
 | T_relop  : number_type -> relop -> term -> term -> term.
 Set Elimination Schemes.

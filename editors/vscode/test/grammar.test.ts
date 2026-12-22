@@ -239,6 +239,21 @@ describe("Grammar: Arithmetic mode annotations", () => {
   });
 });
 
+describe("Grammar: Conversion operator", () => {
+  it("as is keyword.operator.cast", () => {
+    assertTokenScope("let w: u64 = x as u64;", "as", "keyword.operator.cast");
+  });
+
+  it("the target type after as keeps its primitive scope", () => {
+    assertTokenScope("w = x as i64;", "i64", "storage.type.primitive");
+  });
+
+  it("as is not matched inside a longer word", () => {
+    assertTokenScope("assert x;", "assert", "keyword.control.assert");
+    assertTokenNotScope("assert x;", "assert", "keyword.operator.cast");
+  });
+});
+
 describe("Grammar: Reserved word unit", () => {
   it("unit declared as a function is keyword.other.reserved, not a function name", () => {
     assertTokenScope("fn unit() {", "unit", "keyword.other.reserved.unit");

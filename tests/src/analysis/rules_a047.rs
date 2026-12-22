@@ -352,6 +352,16 @@ pub fn main() {{ store_at(128, 5); }}
         ));
     }
 
+    /// A conversion is a new number, not the operand's storage, so a `mut`
+    /// scalar parameter given one has no binding of the caller's to change.
+    #[test]
+    fn a047_accepts_a_conversion_at_a_scalar_mut_extern_parameter() {
+        assert_no_a047(
+            "external fn store_at(mut ptr: u64, val: i32);\nuse { store_at } from memlib;\n\
+             pub fn main() { let p: u32 = 128; store_at(p as u64, 5); }",
+        );
+    }
+
     #[test]
     fn a047_accepts_an_enum_typed_mut_extern_parameter() {
         // An enum lowers to a bare `i32` tag, so it is passed by value like any

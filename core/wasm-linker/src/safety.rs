@@ -23,8 +23,9 @@
 //! (`i32.extend8_s`, …), which the proof model spells as ordinary unops, and the
 //! three integer-to-integer width conversions (`i32.wrap_i64`,
 //! `i64.extend_i32_s/u`), which it spells as `BI_cvtop`. Inference codegen emits
-//! neither; they are here so a foreign external compiled by a real toolchain can
-//! link.
+//! the width conversions for an `as` conversion but never a sign-extension
+//! operator; both are here so a foreign external compiled by a real toolchain
+//! can link.
 //!
 //! Every *other* operator family — atomics, SIMD, exception handling, typed
 //! function references, GC, stack switching, tail calls, saturating
@@ -417,8 +418,9 @@ pub(crate) fn check_operator(op: &Operator) -> Result<OpEffect, LinkError> {
 /// as an unmodeled family rather than copying into a body the `-v` proof path
 /// cannot render.
 ///
-/// Inference codegen emits none of the eight admitted here — it narrows sub-i32
-/// values with shifts and masks — so they arrive only from a foreign external.
+/// Inference codegen emits the three width conversions for an `as` conversion
+/// but never a sign-extension operator — it narrows sub-i32 values with shifts
+/// and masks — so the five arrive only from a foreign external.
 /// Each has a `BI_unop`/`BI_cvtop` lowering in `wasm-to-v`, which is the
 /// standard this list is held to: an allow-listed operator must be one the
 /// translator can render. `core/wasm-linker/tests/v_alignment.rs` pins that

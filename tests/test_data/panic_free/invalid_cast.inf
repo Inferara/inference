@@ -1,0 +1,4 @@
+// `as` between a `bool` and an integer: a `bool` has no numeric value, so
+// `as` converts only between the integer types. The type checker refuses the
+// conversion, naming both types.
+pub fn f(b: bool) -> u8 { return b as u8; }

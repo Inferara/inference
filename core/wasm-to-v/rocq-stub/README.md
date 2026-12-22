@@ -109,9 +109,13 @@ them and the corpus can never exercise them:
   needs a float number type on one side or the other, and this stub
   declares none. The two integer-to-integer constructors, `CVO_wrap` and
   `CVO_extend`, *are* declared, alongside `BI_cvtop` and the
-  `Unop_extend` sign-extension operator: Inference codegen emits none of
-  those either, but a statically-linked external compiled by a real
-  toolchain does, and the translator lowers all eight.
+  `Unop_extend` sign-extension operator. Inference codegen emits the two
+  conversions for an `as` conversion between a 64-bit and a narrower
+  integer type, but never a sign-extension operator, and the same two
+  appear as the operator of a `T_cvtop` term when such a conversion is
+  written in a specification body; a statically-linked
+  external compiled by a real toolchain can contain all eight, and the
+  translator lowers each.
 - **SIMD/vector** (`T_v128`), **GC/reference-typing instructions**, and
   **atomics**.
 
@@ -270,7 +274,7 @@ longer keeps any name off this stub.
 "Cannot produce" is three mechanical facts per row, not a judgement
 call. `core/hassert/src/ir.rs` has no `HTerm`/`HAssert` variant for any
 of the six. `core/hassert/src/codec.rs` decodes a **closed** tag table
-— assertions `0x00`–`0x0B`, terms `0x00`–`0x05`, anything else is a
+— assertions `0x00`–`0x0B`, terms `0x00`–`0x06`, anything else is a
 `DecodeError::UnknownHassertTag`/`UnknownTermTag` — and no tag in it
 yields one. `core/wasm-to-v/src/hassert_print.rs` matches both IR enums
 exhaustively and has no arm that could write one of these names. The
@@ -297,8 +301,8 @@ reason this stub is still here.
 
 It was wrong on the **count**. Measured against the pinned
 `Assertions.v`, the declarations upstream has and this mirror does not
-number 32, not six: eleven `term`/`hassert` constructors — the six above
-plus `T_unop`, `T_cvtop`, `T_testop`, `HA_bytes` and `HA_data` — together
+number 31, not six: ten `term`/`hassert` constructors — the six above
+plus `T_unop`, `T_testop`, `HA_bytes` and `HA_data` — together
 with the `assertion` layer and the `strictify` family. A hand-maintained
 table of expected deltas would have been stale on the day it was written,
 which is exactly why the narrowing is pinned as a **digest** computed

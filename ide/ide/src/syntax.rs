@@ -234,6 +234,10 @@ fn expr_children(arena: &AstArena, id: ExprId) -> Vec<NodeId> {
             out.push(NodeId::Expr(*value));
             out.push(NodeId::Expr(*count));
         }
+        Expr::Cast { expr, ty } => {
+            out.push(NodeId::Expr(*expr));
+            out.push(NodeId::Type(*ty));
+        }
         Expr::Type(ty) => out.push(NodeId::Type(*ty)),
         Expr::NumberLiteral { .. }
         | Expr::BoolLiteral { .. }
@@ -582,7 +586,7 @@ mod tests {
 
     use inference_ast::arena::AstArena;
     use inference_ast::ids::{IdentId, NodeId, SourceFileId};
-    use inference_ast::nodes::{Ident, Location, SimpleTypeKind, TypeData, TypeNode};
+    use inference_ast::nodes::{Expr, Ident, Location, SimpleTypeKind, TypeData, TypeNode};
     use inference_ide_db::{FileAnalysis, RootDatabase};
 
     use super::{
@@ -762,6 +766,45 @@ return 1;\n\
                 "i32", // generic name in expr position (Expr::Type + generic)
             ],
         );
+    }
+
+    /// A conversion's children are its operand and then its target type, in
+    /// source order, whatever the target is.
+    #[test]
+    fn walk_descends_into_a_conversion_operand_then_target() {
+        let source = "fn cast_probes() -> i32 { let a: u64 = cast_operand as CastTarget; \
+                      let b: u64 = (inner_probe as u8) as qmod::QTarget; return 1; }";
+        let (arena, entry) = analyze(source);
+        let idents = walked_idents(&arena, entry);
+        assert_visits(
+            &idents,
+            &[
+                "cast_operand",
+                "CastTarget",
+                "inner_probe",
+                "qmod",
+                "QTarget",
+            ],
+        );
+        let position = |name: &str| idents.iter().position(|n| n == name).unwrap();
+        assert!(
+            position("cast_operand") < position("CastTarget"),
+            "{idents:?}"
+        );
+        assert!(position("inner_probe") < position("qmod"), "{idents:?}");
+
+        let casts: Vec<_> = arena
+            .exprs
+            .iter()
+            .filter_map(|(id, data)| matches!(data.kind, Expr::Cast { .. }).then_some(id))
+            .collect();
+        assert_eq!(casts.len(), 3);
+        for cast in casts {
+            assert!(matches!(
+                children_of(&arena, NodeId::Expr(cast)).as_slice(),
+                [NodeId::Expr(_), NodeId::Type(_)]
+            ));
+        }
     }
 
     #[test]

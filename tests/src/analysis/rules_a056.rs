@@ -499,4 +499,103 @@ mod analysis_rules_tests {
             1
         );
     }
+
+    /// A 64-bit index converted to `u32` under a guard on the 64-bit value:
+    /// the conversion keeps the guarded interval, so the access is proven.
+    #[test]
+    fn a056_converted_wide_index_under_a_guard_is_proven() {
+        for guard in ["i < 4", "i <= 3", "!(i >= 4)"] {
+            assert_proven(&format!(
+                "pub fn f(i: u64) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+                 if {guard} {{ r = a[i as u32]; }} return r; }}"
+            ));
+        }
+    }
+
+    /// Unguarded, a checked conversion still bounds its result to the target:
+    /// every run that continues past it holds a `u32`.
+    #[test]
+    fn a056_converted_wide_index_without_a_guard_is_unproven_at_the_target_range() {
+        assert_eq!(
+            a056_findings(
+                "pub fn f(i: u64) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; return a[i as u32]; }"
+            ),
+            vec![unproven(None, 0, U32_MAX)]
+        );
+        assert_eq!(
+            a056_findings(
+                "pub fn f(i: u64) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+                 if i < 5 { r = a[i as u32]; } return r; }"
+            ),
+            vec![unproven(None, 0, 4)]
+        );
+    }
+
+    /// A checked conversion from a signed source with only an upper-bound
+    /// guard is proven: the conversion traps on every negative value, so a run
+    /// that reaches the access holds a non-negative one. The same index used
+    /// directly, without the conversion, is not.
+    #[test]
+    fn a056_checked_conversion_from_signed_drops_the_negative_values() {
+        for width in ["i64", "i32", "i16", "i8"] {
+            assert_proven(&format!(
+                "pub fn f(i: {width}) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+                 if i < 4 {{ r = a[i as u32]; }} return r; }}"
+            ));
+        }
+        assert_eq!(
+            a056_findings(
+                "pub fn f(i: i32) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+                 if i < 4 { r = a[i]; } return r; }"
+            ),
+            vec![unproven(Some("i"), I32_MIN, 3)]
+        );
+    }
+
+    /// A wrapping conversion of an operand that does not fit can be any value
+    /// of the target, so the guard on the source proves nothing; one whose
+    /// operand fits keeps it.
+    #[test]
+    fn a056_wrapping_conversion_that_may_not_fit_is_unproven() {
+        assert_eq!(
+            a056_findings(
+                "pub fn f(i: i64) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+                 if i < 4 { r = a[wrapping(i as u32)]; } return r; }"
+            ),
+            vec![unproven(None, 0, U32_MAX)]
+        );
+        assert_proven(
+            "pub fn f(i: u64) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+             if i < 4 { r = a[wrapping(i as u32)]; } return r; }",
+        );
+    }
+
+    /// A lossless conversion keeps its operand's interval: an unguarded `u8`
+    /// widened to `u32` is reported over `0..=255`, not over the whole of the
+    /// target.
+    #[test]
+    fn a056_lossless_conversion_keeps_the_source_interval() {
+        assert_eq!(
+            a056_findings(
+                "pub fn f(i: u8) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; return a[i as u32]; }"
+            ),
+            vec![unproven(None, 0, 255)]
+        );
+        assert_eq!(
+            a056_findings(
+                "pub fn f(i: u16) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; return a[i as u32]; }"
+            ),
+            vec![unproven(None, 0, 65_535)]
+        );
+        assert_eq!(
+            a056_findings(
+                "pub fn f(i: i8) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; return a[i as i32]; }"
+            ),
+            vec![unproven(None, -128, 127)]
+        );
+        assert_proven(
+            "pub fn f(i: u8) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+             if i < 4 { r = a[i as u32]; } return r; }",
+        );
+    }
 }

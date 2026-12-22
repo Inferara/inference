@@ -1022,7 +1022,7 @@ fn add T'(a: T, b: T) -> T {
 **Implicit Type Conversions**:
 - Subtyping relationships for function types
 
-Widening between typed values (`i32` → `i64`) is not under consideration: all type conversions are explicit, and there is no cast operator. What function arguments and return values *do* supply is an expected type for an integer literal, which is not a conversion — see [Integer Literal Typing](#integer-literal-typing).
+Implicit widening between typed values (`i32` → `i64`) is not under consideration: all type conversions are explicit, written with `as` (see [`InvalidCast`, `RedundantCast`, `CastOfLiteral` and `CastOfUzumaki`](./errors.md#invalidcast) for the rules). What function arguments and return values *do* supply is an expected type for an integer literal, which is not a conversion — see [Integer Literal Typing](#integer-literal-typing).
 
 **Advanced Type Features**:
 - Union types: `i32 | i64` for sum types

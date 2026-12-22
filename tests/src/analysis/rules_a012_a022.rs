@@ -572,6 +572,67 @@ mod analysis_rules_tests {
         );
     }
 
+    /// The rule sees a chain under a conversion: converting the chained
+    /// call's result does not hide the chain.
+    #[test]
+    fn a018_method_chain_under_a_conversion_rejected() {
+        let source = "struct Point { x: i32; y: i32; \
+                      fn moved(self, dx: i32) -> Point { return Point { x: self.x + dx, y: self.y }; } \
+                      fn get_x(self) -> i32 { return self.x; } } \
+                      fn test() -> i64 { let p: Point = Point { x: 10, y: 20 }; \
+                      return p.moved(5).get_x() as i64; }";
+        let errors = expect_errors(source);
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                AnalysisDiagnostic::MethodCallChainOnCompoundReturn { .. }
+            )),
+            "expected MethodCallChainOnCompoundReturn under the conversion, got: {errors:?}"
+        );
+    }
+
+    /// A015 sees a struct-literal receiver under a conversion.
+    #[test]
+    fn a015_struct_literal_receiver_under_a_conversion_rejected() {
+        let source = "struct Point { x: i32; y: i32; \
+                      pub fn sum(self) -> i32 { return self.x + self.y; } } \
+                      fn test() -> i64 { return Point { x: 30, y: 12 }.sum() as i64; }";
+        let errors = expect_errors(source);
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, AnalysisDiagnostic::CompoundLiteralInUnsupportedPosition { .. })),
+            "expected CompoundLiteralInUnsupportedPosition under the conversion, got: {errors:?}"
+        );
+    }
+
+    /// A016 sees a compound-returning call passed as an argument to a call
+    /// whose result is converted.
+    #[test]
+    fn a016_compound_returning_call_under_a_conversion_rejected() {
+        let source = "struct Point { x: i32; y: i32; } \
+                      fn make() -> Point { return Point { x: 1, y: 2 }; } \
+                      fn takes_point(p: Point) -> i32 { return p.x; } \
+                      fn test() -> i64 { return takes_point(make()) as i64; }";
+        let errors = expect_errors(source);
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                AnalysisDiagnostic::CompoundReturnCallInExpressionPosition { .. }
+            )),
+            "expected CompoundReturnCallInExpressionPosition under the conversion, got: {errors:?}"
+        );
+    }
+
+    /// A019 reads the index's own type: a 64-bit value converted to `u32` is a
+    /// 32-bit index.
+    #[test]
+    fn a019_a_converted_wide_index_is_accepted() {
+        let source = "fn test(i: u64) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; \
+                      let mut r: i32 = 0; if i < 4 { r = a[i as u32]; } return r; }";
+        assert!(analyze(source).is_ok(), "{:?}", analyze(source).err());
+    }
+
     // A019: ArrayIndex64Bit ---
 
     #[test]

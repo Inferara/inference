@@ -399,17 +399,20 @@ pub enum Stmt {
 /// name the mode it means whichever way the language's own default is set.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArithMode {
-    /// `checked(e)`: an overflowing `+`, `-`, `*` or unary `-` traps.
+    /// `checked(e)`: an overflowing `+`, `-`, `*` or unary `-`, or an `as`
+    /// conversion whose value does not fit its target, traps.
     Checked,
-    /// `wrapping(e)`: an overflowing `+`, `-`, `*` or unary `-` wraps.
+    /// `wrapping(e)`: an overflowing `+`, `-`, `*` or unary `-`, or an `as`
+    /// conversion whose value does not fit its target, wraps.
     Wrapping,
 }
 
 impl ArithMode {
-    /// The mode every `+`, `-`, `*` and unary `-` written outside an annotation
-    /// has: [`ArithMode::Checked`], so a result that does not fit its type traps
-    /// rather than silently becoming a different number, and `wrapping(e)` is
-    /// how a program asks for the wrap.
+    /// The mode every `+`, `-`, `*`, unary `-` and `as` conversion that can
+    /// lose a value written outside an annotation has: [`ArithMode::Checked`],
+    /// so a result that does not fit its type traps rather than silently
+    /// becoming a different number, and `wrapping(e)` is how a program asks for
+    /// the wrap.
     ///
     /// One value for the whole toolchain. Code generation reads it to decide
     /// what to emit and the analysis rules read it to decide what an annotation
@@ -450,6 +453,13 @@ impl ArithMode {
 
 /// A source-level operator an arithmetic-mode annotation governs.
 ///
+/// A conversion `e as T` is governed only when it narrows, that is when some
+/// value of the operand's type is not a value of `T`; a widening conversion
+/// cannot fail and has nothing to govern. Which of the two a conversion is
+/// depends on the operand's type, so it is decided by the type checker and not
+/// by this syntactic vocabulary: [`GuardedOp::from_binary`] and
+/// [`GuardedOp::from_unary`] never yield [`GuardedOp::Cast`].
+///
 /// `/`, `%`, the shifts and the bitwise operators are absent because no
 /// annotation reaches them: division overflow already traps at every width, and
 /// the rest cannot leave their type. `!` and `~` map every value of a type to a
@@ -469,6 +479,8 @@ pub enum GuardedOp {
     Mul,
     /// Unary `-`, which only the signed types have.
     Neg,
+    /// A narrowing `as` conversion.
+    Cast,
 }
 
 impl GuardedOp {
@@ -519,6 +531,7 @@ impl GuardedOp {
             GuardedOp::Add => "+",
             GuardedOp::Sub | GuardedOp::Neg => "-",
             GuardedOp::Mul => "*",
+            GuardedOp::Cast => "as",
         }
     }
 }
@@ -557,6 +570,19 @@ pub enum Expr {
     StructLiteral {
         name: IdentId,
         fields: Vec<(IdentId, ExprId)>,
+    },
+    /// `expr as ty`: the value of `expr` converted to the integer type `ty`.
+    ///
+    /// Both types must be integer types and differ, and `expr` is not a bare
+    /// literal: a literal takes its type from where it is written, and `as` is
+    /// not such a place. A conversion whose target holds every value of the
+    /// operand's type is lossless; any other is narrowing, and a narrowing
+    /// conversion of a value the target cannot hold traps under the checked mode
+    /// and keeps the low bits under `wrapping(...)`. The type checker records
+    /// which of the two each conversion is.
+    Cast {
+        expr: ExprId,
+        ty: TypeId,
     },
     /// An arithmetic-mode annotation over a parenthesized expression:
     /// `checked(e)` or `wrapping(e)`.
@@ -805,5 +831,50 @@ mod tests {
                 .qualified_segments(&arena)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn guarded_operator_spellings() {
+        assert_eq!(GuardedOp::Add.spelling(), "+");
+        assert_eq!(GuardedOp::Sub.spelling(), "-");
+        assert_eq!(GuardedOp::Neg.spelling(), "-");
+        assert_eq!(GuardedOp::Mul.spelling(), "*");
+        assert_eq!(GuardedOp::Cast.spelling(), "as");
+    }
+
+    /// Whether a conversion is governed depends on its operand's type, so no
+    /// operator token ever maps to [`GuardedOp::Cast`].
+    #[test]
+    fn no_operator_token_maps_to_the_conversion() {
+        for op in [
+            OperatorKind::Pow,
+            OperatorKind::Add,
+            OperatorKind::Sub,
+            OperatorKind::Mul,
+            OperatorKind::Div,
+            OperatorKind::Mod,
+            OperatorKind::And,
+            OperatorKind::Or,
+            OperatorKind::Eq,
+            OperatorKind::Ne,
+            OperatorKind::Lt,
+            OperatorKind::Le,
+            OperatorKind::Gt,
+            OperatorKind::Ge,
+            OperatorKind::BitAnd,
+            OperatorKind::BitOr,
+            OperatorKind::BitXor,
+            OperatorKind::Shl,
+            OperatorKind::Shr,
+        ] {
+            assert_ne!(GuardedOp::from_binary(&op), Some(GuardedOp::Cast), "{op:?}");
+        }
+        for op in [
+            UnaryOperatorKind::Not,
+            UnaryOperatorKind::Neg,
+            UnaryOperatorKind::BitNot,
+        ] {
+            assert_ne!(GuardedOp::from_unary(&op), Some(GuardedOp::Cast), "{op:?}");
+        }
     }
 }

@@ -1194,7 +1194,8 @@ mod diagnostic_text {
     }
 
     /// The note has to exist because the obvious next thought — "then widen it"
-    /// or "then cast it" — is not available in this language.
+    /// — is not available in this language, and the conversion that is has to
+    /// be written: the narrower operand converted with `as`, which cannot fail.
     ///
     /// It also must not send the reader looking for a literal. Where both
     /// operands are integers this error is only reachable from two that already
@@ -1213,9 +1214,8 @@ mod diagnostic_text {
         );
         assert!(
             mismatch.contains(
-                "note: Inference has no implicit widening and no cast operator, so `i64` and \
-                 `i32` never combine; change one of the two declarations so both operands have \
-                 the same type"
+                "note: Inference has no implicit widening; convert the right operand with \
+                 `as i64` — every `i32` value fits `i64`, so this conversion cannot fail"
             ),
             "unexpected note: {mismatch}"
         );
@@ -1227,7 +1227,7 @@ mod diagnostic_text {
 
     /// A non-numeric peer refuses to type its literal-built neighbour, so this
     /// error *is* reachable with a literal operand — and the note is still
-    /// true of it: no cast makes a `bool` and an `i32` comparable.
+    /// true of it: no conversion makes a `bool` and an `i32` comparable.
     ///
     /// FIXME: the note's help ("change one of the two declarations") is
     /// unactionable here — the `1` has no declaration to change, and the fix is
@@ -1238,7 +1238,7 @@ mod diagnostic_text {
         let errors = diagnostics("pub fn f(b: bool) -> bool { return b == 1; }");
         let mismatch = operand_mismatch(&errors);
         assert!(
-            mismatch.contains("so `bool` and `i32` never combine"),
+            mismatch.contains("`bool` and `i32` never combine"),
             "unexpected note: {mismatch}"
         );
     }

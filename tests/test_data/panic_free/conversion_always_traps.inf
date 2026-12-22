@@ -1,0 +1,8 @@
+// A checked conversion whose operand is a constant the target cannot hold:
+// `300 as u8` traps on every run that reaches it, so A059 refuses it before
+// code generation emits a guard that can only fire. The constant is declared in
+// the body, which is where the fold reads constants from.
+pub fn f() -> u8 {
+    const A: u16 = 300;
+    return A as u8;
+}

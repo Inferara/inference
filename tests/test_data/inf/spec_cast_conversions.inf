@@ -1,0 +1,71 @@
+// The integer conversions between the two machine classes, in executable bodies
+// and in the obligations about them.
+//
+// Each spec function pairs a call to an executable function with the same
+// conversion written inline, so every conversion appears on both sides of the
+// contract: the module record's instruction and the obligation's term. Between
+// them the obligations reach every `T_cvtop` spelling the translator emits —
+// a wrap from 64 bits, a sign extension and a zero extension to 64 bits — a
+// sub-word narrowing, which is a mask or a sign-extending shift pair rather
+// than a conversion, and a same-width change of signedness, which is no term
+// at all.
+//
+// An obligation's conversion is the wrapping one, so the executable bodies that
+// can lose a value are spelled `wrapping(...)`: a checked body would trap on
+// the values the claims are about, and the claims would be false there.
+
+pub fn low_word(x: i64) -> i32 {
+    return wrapping(x as i32);
+}
+
+pub fn widen_signed(a: i32) -> i64 {
+    return a as i64;
+}
+
+pub fn widen_unsigned(b: u32) -> u64 {
+    return b as u64;
+}
+
+pub fn low_byte(x: i32) -> u8 {
+    return wrapping(x as u8);
+}
+
+pub fn low_signed_byte(x: i64) -> i8 {
+    return wrapping(x as i8);
+}
+
+pub fn reinterpret(x: i32) -> u32 {
+    return wrapping(x as u32);
+}
+
+spec CastConversions {
+    fn low_word_matches() forall {
+        let x: i64 = @;
+        assert(low_word(x) == x as i32);
+    }
+
+    fn widen_signed_matches() forall {
+        let a: i32 = @;
+        assert(widen_signed(a) == a as i64);
+    }
+
+    fn widen_unsigned_matches() forall {
+        let b: u32 = @;
+        assert(widen_unsigned(b) == b as u64);
+    }
+
+    fn low_byte_matches() forall {
+        let x: i32 = @;
+        assert(low_byte(x) == x as u8);
+    }
+
+    fn low_signed_byte_matches() forall {
+        let x: i64 = @;
+        assert(low_signed_byte(x) == x as i8);
+    }
+
+    fn reinterpret_matches() forall {
+        let x: i32 = @;
+        assert(reinterpret(x) == x as u32);
+    }
+}

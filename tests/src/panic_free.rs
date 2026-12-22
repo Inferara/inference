@@ -36,19 +36,19 @@
 //! missing; [`gate::every_panic_free_fixture_is_listed`] closes it in both
 //! directions so a file cannot escape the table by being added beside it.
 //!
-//! The three sources, 225 fixtures and 450 compilations between them:
+//! The three sources, 243 fixtures and 486 compilations between them:
 //!
 //! - `tests/test_data/inf/` — the language corpus, every `.inf` in the
-//!   directory: 51.
+//!   directory: 55.
 //! - `tests/test_data/codegen/wasm/` — the canonical paired golden fixtures,
 //!   selected by the rule that a fixture's file stem equals its parent directory
-//!   name: 149. That rule admits both paired layouts, the one with a module
+//!   name: 151. That rule admits both paired layouts, the one with a module
 //!   directory above the fixture directory and the flat one without, and the 22
 //!   files it excludes are exactly the multi-file project trees under `src/`,
 //!   whose `use` clauses need a project driver this in-process pipeline does not
 //!   have.
 //! - `tests/test_data/panic_free/` — one minimal program per construct whose
-//!   verdict this sweep is written to pin, 25 of them; three are stopped by
+//!   verdict this sweep is written to pin, 37 of them; eight are stopped by
 //!   the type checker. Each is a single offence, so that the stage it stops at
 //!   is attributable to the construct it is named for.
 //!
@@ -125,11 +125,12 @@ mod gate {
     /// Every `.inf` under `tests/test_data/panic_free/`.
     ///
     /// Most of these name a construct the compiler once had no lowering for and
-    /// has since gained either a lowering or a rule that refuses it. Eight run
-    /// to a module, seventeen are refused by analysis, and four are stopped by
+    /// has since gained either a lowering or a rule that refuses it. Eleven run
+    /// to a module, eighteen are refused by analysis, and eight are stopped by
     /// the type checker: one before its rule is reached, the two repeated array
-    /// literal shapes the type checker owns, and a module constant whose
-    /// initializer is not a constant expression. Each analysis row names the
+    /// literal shapes the type checker owns, a module constant whose
+    /// initializer is not a constant expression, and the four `as`
+    /// conversions the type checker refuses. Each analysis row names the
     /// rule that owns the construct. A construct in that group is refused by analysis
     /// rather than by code generation because analysis runs first — the code
     /// generation backstop behind each of them is pinned separately, by the
@@ -218,6 +219,64 @@ mod gate {
             why: "the value of `[value; N]` is evaluated once, so `[@; N]` would draw one value \
                   for every element; the type checker refuses it in favour of the whole-array \
                   `@`",
+        },
+        Shape {
+            stem: "invalid_cast",
+            declared: TypeCheck,
+            why: "`as` converts only between the integer types, and a `bool` has no numeric \
+                  value, so the type checker refuses the conversion before anything needs a \
+                  lowering for it",
+        },
+        Shape {
+            stem: "redundant_cast",
+            declared: TypeCheck,
+            why: "a conversion to the type its operand already has converts nothing, and the \
+                  type checker refuses it rather than leave a reader to ask why it is there",
+        },
+        Shape {
+            stem: "cast_of_literal",
+            declared: TypeCheck,
+            why: "a literal takes its type from where it is written and `as` is not such a \
+                  place, so the type checker refuses the conversion instead of typing the \
+                  literal at `i32` first",
+        },
+        Shape {
+            stem: "cast_of_uzumaki",
+            declared: TypeCheck,
+            why: "`@` takes its type from where it is written and `as` is not such a place, \
+                  so the type checker refuses a conversion whose operand is left with no type, \
+                  instead of leaving a draw with no type",
+        },
+        Shape {
+            stem: "conversions",
+            declared: Module,
+            why: "every class of conversion between the executable integer types has a \
+                  lowering — a width change, a guard, a re-narrowing — and a conversion in a \
+                  specification body is stripped from a compile build and translated to the \
+                  wrapping conversion in a proof build",
+        },
+        Shape {
+            stem: "conversion_always_traps",
+            declared: Analysis(&["A059"]),
+            why: "a checked conversion of a constant its target cannot hold traps on every run \
+                  that reaches it, so A059 refuses it rather than let code generation emit a \
+                  guard that can only fire",
+        },
+        Shape {
+            stem: "conversions_in_spec_bodies",
+            declared: Module,
+            why: "a conversion in a specification body is stripped from a compile build, and a \
+                  proof build translates every one written here — over drawn sub-word values, \
+                  chained through both machine classes, as a call argument and an index, and \
+                  lossless or `wrapping(...)` in a reachability body — with no diagnostic",
+        },
+        Shape {
+            stem: "conversion_annotations_in_spec_bodies",
+            declared: Module,
+            why: "the conversions a proof build refuses in a specification body — an annotation \
+                  over one in a `forall` body, a lossy one unmarked or `checked(...)` in a \
+                  reachability body — are stripped from a compile build, and the proof build \
+                  reports each instead of aborting",
         },
         Shape {
             stem: "string_array_element",

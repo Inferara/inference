@@ -297,11 +297,11 @@ This custom traversal is explicitly documented in a module-level comment in `cor
 
 ## Current Rules
 
-Fifty-five rules are registered in `all_rules()`. Forty-nine are
+Fifty-six rules are registered in `all_rules()`. Fifty are
 error-severity — they block compilation — and six are warnings; no
 info-severity rule has been defined yet. Three ids in the numbering range
 (A013, A021, A030) are currently unassigned, so the assigned ids run from
-A001 to A058. The tables below group the rules by the invariant family they
+A001 to A059. The tables below group the rules by the invariant family they
 protect; the descriptions are condensed from the rules' own doc comments.
 
 ### Control flow and termination
@@ -390,6 +390,7 @@ as a pure method namespace, stays legal.
 | A054 | an annotation naming the mode already in force is redundant *(warning)* |
 | A056 | a dynamic array index must be proven to lie within the array's bounds |
 | A057 | an `assert` must not fail on every run that reaches it |
+| A059 | a checked `as` conversion of a folded constant must be able to hold it |
 
 A022 exists because a value that could never round-trip through its declared
 type is a mistake wherever it is written, whatever the operators around it do —
@@ -424,9 +425,23 @@ examined like any other. The overflow the issue this rule came from opened with 
 a fixed-point multiply whose product leaves `i64` — is *not* one of its findings:
 those operands are parameters, and nothing folds.
 
+A059 is the same half for a conversion. An `as` that can lose a value traps,
+unless it is written inside `wrapping(...)`, on an operand its target cannot
+hold, so `A as u8` with `const A: u16 = 300;` is a trap on every run that reaches
+it, and the message offers `wrapping(A as u8)` — which computes `44` — as the
+spelling that keeps the low bits. It runs on A052's walk with A052's fold, which
+folds through conversions too, so one mistake is one finding: `(A + B) as u8`
+whose sum overflows is A052's alone, while `wrapping(A + B) as u8` converts the
+wrapped sum and, when that does not fit, is A059's. The operand folds exactly as
+far as A052's does — literals, function-body `const` bindings and arithmetic over
+them — so a module-scope constant operand is not folded, and a conversion of one
+the target cannot hold is left to its run-time guard.
+
 A053 and A054 are the two ways to write an arithmetic-mode annotation that does
 nothing, split by severity because they are different mistakes. A053 is a typo:
-there is no `+`, `-`, `*` or unary `-` inside the annotation for it to govern.
+there is no `+`, `-`, `*`, unary `-` or lossy `as` inside the annotation for it
+to govern — a conversion that cannot lose a value, such as `x as u64` on a
+`u32`, has nothing for an annotation to decide, so `wrapping(x as u64)` is one.
 Two shapes account for nearly every instance, and the message names both because
 neither is visible from the site the rule fires on — a **call**, since
 `wrapping(mix(s))` annotates the call and the annotation does not reach into

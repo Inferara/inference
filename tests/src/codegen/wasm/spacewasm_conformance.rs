@@ -203,6 +203,7 @@ mod spacewasm_conformance_tests {
     ("codegen/wasm/bulk_free/overlap_corners/overlap_corners.wasm", Maxima(4, 5, 5)),
     ("codegen/wasm/bulk_free/sret_big/sret_big.wasm", Maxima(4, 4, 6)),
     ("codegen/wasm/bulk_free/struct_copy_loop/struct_copy_loop.wasm", Maxima(4, 4, 6)),
+    ("codegen/wasm/cast/cast.wasm", Maxima(4, 4, 5)),
     ("codegen/wasm/checked_arith/checked_arith.wasm", Maxima(6, 4, 7)),
     ("codegen/wasm/export_narrow_params/export_narrow_params.wasm", Maxima(2, 2, 2)),
     ("codegen/wasm/expr_deep_nesting/expr_deep_nesting.wasm", Maxima(4, 5, 5)),

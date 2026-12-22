@@ -10,10 +10,11 @@
 // instruction in it is one some single-file fixture emits too. What this fixture
 // adds is bodies written by a different compiler: LLVM's branchless clamp, a
 // pointer-walking loop whose `BI_loop` carries a result type, and the width
-// conversions of a 32x32 high-product. None of the three has an emitter arm here
-// — this compiler never selects, its `while` lowering always writes
-// `BT_valtype None`, and it emits no conversion at all — so translating them is
-// the claim the linker envelope rests on.
+// conversions of a 32x32 high-product. No fixture beside this one puts any of
+// the three in front of `coqc` — this compiler never selects, its `while`
+// lowering always writes `BT_valtype None`, and it emits a width conversion only
+// for an `as`, which no source in this directory contains — so translating them
+// is the claim the linker envelope rests on.
 //
 // `mulhi` is why `BI_cvtop` reaches `coqc` from a real artifact rather than only
 // from a hand-assembled module. Its 64-bit intermediate is load-bearing, which is

@@ -402,6 +402,7 @@ fn walk_term(term: &HTerm, visit: &mut impl FnMut(&HTerm)) {
             walk_term(left, visit);
             walk_term(right, visit);
         }
+        HTerm::Cvt(_, operand) => walk_term(operand, visit),
         HTerm::Const(_) | HTerm::LVar(_) | HTerm::Local(_) => {}
     }
 }

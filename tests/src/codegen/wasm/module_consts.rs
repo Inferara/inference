@@ -18,8 +18,8 @@
 #[cfg(test)]
 mod module_consts_tests {
     use crate::utils::{
-        codegen_output_no_analysis, wasm_codegen, wasm_codegen_multi_file,
-        wasm_codegen_with_features, wasm_codegen_with_layout,
+        AnalysisMode, CodegenAttempt, codegen_attempt, codegen_output_no_analysis, wasm_codegen,
+        wasm_codegen_multi_file, wasm_codegen_with_features, wasm_codegen_with_layout,
     };
     use inf_wasmparser::{DataKind, Operator, Parser, Payload};
     use inference_wasm_codegen::{EmitFeatures, MemoryLayout, MemoryLayoutSource, MemoryRequest};
@@ -297,6 +297,51 @@ pub fn indexed(i: i32) -> i32 { if i >= 0 && i < N { return TABLE[i]; } return -
         assert_eq!(call::<(), i32>("picked", ()), 40 - 7);
         assert_eq!(call::<(), i32>("picked16", ()), -8);
         assert_eq!(call::<(), i64>("from_the_unplaced", ()), 1);
+    }
+
+    /// A conversion in a constant initializer is computed by the type checker,
+    /// so a module whose only conversions are there compiles, with analysis
+    /// running, and reads the converted values back; no conversion reaches code
+    /// generation.
+    #[test]
+    fn conversions_in_constant_initializers_compile_and_run() {
+        const CASTS: &str = "const A: u32 = 4000000000;\n\
+                             const B: u64 = A as u64 * 2;\n\
+                             const C: i8 = wrapping(A as i8);\n\
+                             const D: i64 = -(A as i64);\n\
+                             const E: [u16; 2] = [wrapping(A as u16), (B / 100000000) as u16];\n\
+                             pub fn b() -> u64 { return B; }\n\
+                             pub fn c() -> i8 { return C; }\n\
+                             pub fn d() -> i64 { return D; }\n\
+                             pub fn e(i: i32) -> u16 { if i >= 0 && i < 2 { return E[i]; } return 0; }";
+        let wasm = wasm_codegen(CASTS);
+        assert_eq!(run::<(), i64>(&wasm, "b", ()), 8_000_000_000);
+        assert_eq!(
+            run::<(), i32>(&wasm, "c", ()),
+            i32::from(4_000_000_000u32 as i8)
+        );
+        assert_eq!(run::<(), i64>(&wasm, "d", ()), -4_000_000_000);
+        assert_eq!(
+            run::<i32, i32>(&wasm, "e", 0),
+            i32::from(4_000_000_000u32 as u16)
+        );
+        assert_eq!(run::<i32, i32>(&wasm, "e", 1), 80);
+    }
+
+    /// The spelling the out-of-range refusal advises, `wrapping(... as u8)`, is
+    /// accepted with analysis running: A053 counts a conversion that can lose a
+    /// value as an operator the annotation governs, so the constant compiles to
+    /// the wrapped value.
+    #[test]
+    fn a_wrapping_conversion_alone_is_accepted_and_wraps() {
+        let source = "const A: u16 = 300;\n\
+                      const B: u8 = wrapping(A as u8);\n\
+                      pub fn b() -> u8 { return B; }";
+        match codegen_attempt(source, AnalysisMode::Run) {
+            CodegenAttempt::Ok(output) => assert_eq!(run::<(), i32>(output.wasm(), "b", ()), 44),
+            CodegenAttempt::Rejected(message) => panic!("must compile: {message}"),
+            CodegenAttempt::Panicked(payload) => panic!("must compile, not crash: {payload}"),
+        }
     }
 
     /// Every element of an array constant of every element width reads back

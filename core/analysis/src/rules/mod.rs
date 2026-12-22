@@ -15,6 +15,7 @@ pub mod compound_return_call_assignment;
 pub mod compound_return_call_position;
 pub mod const_in_spec;
 pub mod constant_arithmetic_overflow;
+pub mod conversion_always_traps;
 pub mod dead_code;
 pub mod duplicate_local_name;
 pub mod empty_enum_definition;
@@ -74,6 +75,7 @@ use compound_return_call_assignment::CompoundReturnCallAssignment;
 use compound_return_call_position::CompoundReturnCallPosition;
 use const_in_spec::ConstInSpecNotSupported;
 use constant_arithmetic_overflow::ConstantArithmeticOverflow;
+use conversion_always_traps::ConversionAlwaysTraps;
 use dead_code::DeadCode;
 use duplicate_local_name::DuplicateLocalName;
 use empty_enum_definition::EmptyEnumDefinition;
@@ -177,5 +179,6 @@ pub fn all_rules() -> &'static [&'static dyn crate::rule::Rule] {
         &ArrayIndexNotProven,
         &AssertAlwaysFails,
         &StaticDataExceedsMemory,
+        &ConversionAlwaysTraps,
     ]
 }

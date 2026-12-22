@@ -1,0 +1,24 @@
+// The conversions a proof build refuses in a specification body: an
+// annotation over a conversion in a `forall` body, and a conversion that can
+// lose a value written unmarked or under `checked(...)` in a reachability
+// body. A compile build strips them all; a proof build reports each one and
+// still reaches a verdict.
+pub fn main() -> i32 { return 0; }
+spec CastRefusals {
+    fn annotated(x: i32) forall {
+        assert(wrapping(x as u8) == checked((x as u16)) as u8);
+    }
+    fn reach() exists {
+        let n: i32 = @;
+        assume { assert(n == 3); }
+        let m: u64 = n as u64;
+        let k: u8 = checked(m as u8);
+        assert(k == 3);
+    }
+    fn single() unique {
+        let n: u64 = @;
+        assume { assert(n == 3); }
+        let m: i8 = n as i8;
+        assert(m == 3);
+    }
+}

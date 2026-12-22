@@ -318,3 +318,255 @@ fn a_failure_in_another_file_names_that_file() {
         .expect("the overflow is reported");
     assert_eq!(failed.file_label.as_deref(), Some("lib::t"));
 }
+
+/// The value of a conversion in a constant initializer: the operand's value
+/// whenever the target holds it, lossless or not.
+#[test]
+fn a_conversion_keeps_a_value_the_target_holds() {
+    for (source, expected) in [
+        (
+            "const A: u32 = 7;\nconst B: u64 = A as u64;",
+            int(7, NumberType::U64),
+        ),
+        (
+            "const A: i32 = 5;\nconst B: u8 = A as u8;",
+            int(5, NumberType::U8),
+        ),
+        (
+            "const A: u16 = 255;\nconst B: u8 = A as u8;",
+            int(255, NumberType::U8),
+        ),
+        (
+            "const A: i32 = -128;\nconst B: i8 = A as i8;",
+            int(-128, NumberType::I8),
+        ),
+        (
+            "const A: i8 = -1;\nconst B: i64 = A as i64;",
+            int(-1, NumberType::I64),
+        ),
+        (
+            "const A: u64 = 9223372036854775807;\nconst B: i64 = A as i64;",
+            int(i128::from(i64::MAX), NumberType::I64),
+        ),
+        (
+            "const A: i64 = 0;\nconst B: u64 = A as u64;",
+            int(0, NumberType::U64),
+        ),
+        (
+            "const A: u8 = 200;\nconst B: u16 = A as u16 + A as u16;",
+            int(400, NumberType::U16),
+        ),
+        (
+            "const A: u32 = 7;\nconst B: u64 = A as u64 * 2;",
+            int(14, NumberType::U64),
+        ),
+    ] {
+        assert_eq!(value_of(source, "B"), expected, "{source}");
+    }
+}
+
+/// A checked conversion of a value the target does not hold would trap, so the
+/// constant has no value; the refusal is at the conversion and names the value
+/// and the target.
+#[test]
+fn a_checked_conversion_of_a_value_the_target_lacks_is_refused() {
+    for (source, value, to) in [
+        (
+            "const A: u16 = 256;\nconst B: u8 = A as u8;",
+            256,
+            NumberType::U8,
+        ),
+        (
+            "const A: i32 = -1;\nconst B: u64 = A as u64;",
+            -1,
+            NumberType::U64,
+        ),
+        (
+            "const A: u32 = 2147483648;\nconst B: i32 = A as i32;",
+            2_147_483_648,
+            NumberType::I32,
+        ),
+        (
+            "const A: i32 = 128;\nconst B: i8 = A as i8;",
+            128,
+            NumberType::I8,
+        ),
+        (
+            "const A: i32 = -129;\nconst B: i8 = A as i8;",
+            -129,
+            NumberType::I8,
+        ),
+        (
+            "const A: i64 = -9223372036854775808;\nconst B: i32 = A as i32;",
+            i128::from(i64::MIN),
+            NumberType::I32,
+        ),
+        (
+            "const A: u64 = 18446744073709551615;\nconst B: i64 = A as i64;",
+            i128::from(u64::MAX),
+            NumberType::I64,
+        ),
+        (
+            "const A: u16 = 300;\nconst B: u64 = A as u8 as u64;",
+            300,
+            NumberType::U8,
+        ),
+        (
+            "const A: u16 = 300;\nconst B: u8 = checked(A as u8);",
+            300,
+            NumberType::U8,
+        ),
+    ] {
+        assert_eq!(
+            failure(source),
+            ConstEvalFailure::CastOutOfRange { value, to },
+            "{source}"
+        );
+    }
+    let errs = errors("const A: u16 = 256;\nconst B: u8 = A as u8;");
+    let [TypeCheckError::ConstEvaluationFailed { name, location, .. }] = errs.as_slice() else {
+        panic!("expected one evaluation failure, got {errs:?}");
+    };
+    assert_eq!(name, "B");
+    assert_eq!((location.start_line, location.start_column), (2, 15));
+    assert_eq!(
+        errs[0].to_string(),
+        "2:15: `const B` cannot be computed: `as u8` receives 256, which does not fit `u8` \
+         (0..=255); write `wrapping(... as u8)` to keep the low 8 bits (`0`) if that is the \
+         value you mean"
+    );
+}
+
+/// Under `wrapping` a conversion of a value the target does not hold keeps
+/// its low bits, read at the target's signedness: Rust's `as`.
+#[test]
+fn a_wrapping_conversion_keeps_the_low_bits() {
+    for (source, expected) in [
+        (
+            "const A: u16 = 300;\nconst B: u8 = wrapping(A as u8);",
+            int((300u16 as u8).into(), NumberType::U8),
+        ),
+        (
+            "const A: i32 = -1;\nconst B: u32 = wrapping(A as u32);",
+            int(((-1i32) as u32).into(), NumberType::U32),
+        ),
+        (
+            "const A: u64 = 18446744073709551615;\nconst B: i64 = wrapping(A as i64);",
+            int((u64::MAX as i64).into(), NumberType::I64),
+        ),
+        (
+            "const A: i32 = 128;\nconst B: i8 = wrapping(A as i8);",
+            int((128i32 as i8).into(), NumberType::I8),
+        ),
+        (
+            "const A: i32 = -129;\nconst B: i8 = wrapping(A as i8);",
+            int(((-129i32) as i8).into(), NumberType::I8),
+        ),
+        (
+            "const A: i64 = -9223372036854775808;\nconst B: u8 = wrapping(A as u8);",
+            int((i64::MIN as u8).into(), NumberType::U8),
+        ),
+        (
+            "const A: u32 = 65535;\nconst B: i16 = wrapping(A as i16);",
+            int((65535u32 as i16).into(), NumberType::I16),
+        ),
+        (
+            "const A: i8 = -1;\nconst B: u64 = wrapping(A as u64);",
+            int(((-1i8) as u64).into(), NumberType::U64),
+        ),
+        (
+            "const A: u64 = 4294967296;\nconst B: u32 = wrapping(A as u32);",
+            int((4_294_967_296u64 as u32).into(), NumberType::U32),
+        ),
+        (
+            "const A: i32 = -1;\nconst B: u64 = wrapping(A as u32 as u64);",
+            int(((-1i32) as u32 as u64).into(), NumberType::U64),
+        ),
+        (
+            "const A: u16 = 300;\nconst B: u8 = wrapping(A as u8 + 1);",
+            int((300u16 as u8 + 1).into(), NumberType::U8),
+        ),
+    ] {
+        assert_eq!(value_of(source, "B"), expected, "{source}");
+    }
+    assert_eq!(300u16 as u8, 44);
+    assert_eq!(128i32 as i8, -128);
+    assert_eq!(u64::MAX as i64, -1);
+}
+
+/// A conversion the type checker refused has no value to compute; the
+/// constant stops there, reporting only the type error.
+#[test]
+fn an_ill_typed_conversion_stops_evaluation_quietly() {
+    for source in [
+        "const A: bool = true;\nconst B: u64 = A as u64;",
+        "const A: u64 = 1;\nconst B: u64 = A as u64;",
+        "const B: u64 = 5 as u64;",
+        "const A: u64 = 1;\nconst B: u64 = A as u64 + 1;",
+    ] {
+        let errs = errors(source);
+        assert_eq!(errs.len(), 1, "{source}: {errs:?}");
+        assert!(
+            matches!(
+                errs[0],
+                TypeCheckError::InvalidCast { .. }
+                    | TypeCheckError::RedundantCast { .. }
+                    | TypeCheckError::CastOfLiteral { .. }
+            ),
+            "{source}: {errs:?}"
+        );
+    }
+    // A refused conversion still has its target as its type, so the outer
+    // conversion is from `bool` and is refused for that, and evaluation stops
+    // without a third diagnostic.
+    let source = "const A: u64 = 1;\nconst B: u64 = (A as bool) as u64;";
+    let errs = errors(source);
+    assert_eq!(errs.len(), 2, "{source}: {errs:?}");
+    assert!(
+        errs.iter()
+            .all(|e| matches!(e, TypeCheckError::InvalidCast { .. })),
+        "{source}: {errs:?}"
+    );
+}
+
+/// A constant converted from one declared after it is evaluated after it:
+/// the conversion's operand is a dependency like any other read.
+#[test]
+fn a_conversion_orders_its_operand_first() {
+    let source = "const B: u64 = A as u64;\nconst A: u32 = 7;";
+    assert_eq!(value_of(source, "B"), int(7, NumberType::U64));
+    let (ctx, _) = check(source);
+    let order: Vec<String> = ctx
+        .definition_order()
+        .iter()
+        .map(|&id| ctx.arena().def_name(id).to_string())
+        .collect();
+    let pos = |name: &str| order.iter().position(|n| n == name).unwrap();
+    assert!(pos("A") < pos("B"), "{order:?}");
+
+    let source =
+        "const C: i64 = wrapping(B as i64) * 2;\nconst B: u64 = A as u64;\nconst A: u8 = 3;";
+    assert_eq!(value_of(source, "C"), int(6, NumberType::I64));
+}
+
+/// Two constants converted from each other are a cycle, reported as one.
+#[test]
+fn a_value_cycle_through_conversions_is_reported() {
+    let errs = errors("const A: u32 = B as u32;\nconst B: u64 = A as u64;");
+    let cycles: Vec<String> = errs
+        .iter()
+        .filter(|e| matches!(e, TypeCheckError::CircularDefinition { .. }))
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(cycles.len(), 1, "{errs:?}");
+    assert!(
+        cycles[0].contains("circular definition detected"),
+        "{cycles:?}"
+    );
+    assert!(
+        !errs
+            .iter()
+            .any(|e| matches!(e, TypeCheckError::ConstEvaluationFailed { .. })),
+        "the cycle is reported once, as a cycle: {errs:?}"
+    );
+}
