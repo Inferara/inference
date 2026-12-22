@@ -1041,11 +1041,32 @@ mod proof_translation {
     /// carries, so it must fail here first.
     #[test]
     fn the_multiply_routines_print_the_bodies_their_specifications_read() {
-        let path = crate::utils::get_test_data_path().join("rocq").join("wide_mul_routines.v");
+        assert_routines_print_their_committed_bodies(
+            "wide_mul_routines.v",
+            ["f_inf_mul128_u", "f_inf_mul128_s"],
+        );
+    }
+
+    /// The divide routines are the same kind of contract: wasm-verifier
+    /// states its specifications of `__inf_divmod128_u` and
+    /// `__inf_divmod128_s` over the locals and instructions committed in
+    /// `tests/test_data/rocq/wide_div_routines.v`.
+    #[test]
+    fn the_divide_routines_print_the_bodies_their_specifications_read() {
+        assert_routines_print_their_committed_bodies(
+            "wide_div_routines.v",
+            ["f_inf_divmod128_u", "f_inf_divmod128_s"],
+        );
+    }
+
+    /// Asserts that proof mode prints, for each of `names`, the locals and
+    /// instructions the fixture `tests/test_data/rocq/<fixture>` commits.
+    fn assert_routines_print_their_committed_bodies(fixture: &str, names: [&str; 2]) {
+        let path = crate::utils::get_test_data_path().join("rocq").join(fixture);
         let committed = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let v = generate_v("spec_wide_routines.inf", "spec_wide_routines");
-        for name in ["f_inf_mul128_u", "f_inf_mul128_s"] {
+        for name in names {
             let printed = routine_definition(&v, name);
             assert!(printed.len() > 1000, "`{name}` has a body: {printed}");
             assert_eq!(

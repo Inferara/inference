@@ -2185,7 +2185,19 @@ are committed here as `tests/test_data/rocq/wide_mul_routines.v`, and
 anything else. A change to a multiply routine is therefore a change to this
 contract: the committed bodies and the wasm-verifier definitions move with it.
 
-The divide routines have no such specification yet.
+The two divide routines have the same arrangement: wasm-verifier's
+`theories/WideDiv.v`, stated over the bodies in `theories/WideDivRoutines.v`
+and likewise newer than the pinned revision. The specification: given 32
+accessible bytes at the `out` address, the routine does not trap for any
+operands, a zero divisor included, and leaves every byte outside those 32 and
+every global unchanged; when the divisor is not zero it stores the quotient at
+`out` and the remainder at `out + 16`, truncating toward zero for the signed
+routine, whose `MIN / -1` quotient is the wrapped `MIN` with remainder `0`.
+Nothing is stated about the stored words when the divisor is zero. The
+statements take the two remainder locals at zero, as a call leaves every
+declared local: both bodies read them before writing them. The bodies are
+committed as `tests/test_data/rocq/wide_div_routines.v` and checked by
+`the_divide_routines_print_the_bodies_their_specifications_read`.
 
 ## Custom WASM sections
 
