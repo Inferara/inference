@@ -423,7 +423,7 @@ Detailed design documents live in `docs/`:
 
 - [docs/local-variables-lowering.md](docs/local-variables-lowering.md) - The two-pass
   approach for lowering `let`/`const` locals, supported initializer kinds, and the
-  `lower_literal` type-dispatch logic for sub-i32 types.
+  `lower_number_literal` type-dispatch logic by integer width.
 - [docs/assignment-lowering.md](docs/assignment-lowering.md) - How assignment statements
   (`x = expr;`) are lowered to WASM local.set instructions, local index resolution, and
   current limitations on target forms.

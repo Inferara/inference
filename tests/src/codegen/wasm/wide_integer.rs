@@ -1391,7 +1391,7 @@ mod wide_boundaries {
                     let message = refusal(&source, CompilationMode::Proof);
                     assert!(message.contains("P004"), "{source}: {message}");
                     assert!(message.contains(&format!("type `{ty}`")), "{source}: {message}");
-                    assert!(message.contains("#559"), "{source}: {message}");
+                    assert!(message.contains("#567"), "{source}: {message}");
                     match codegen_attempt(&source, AnalysisMode::Run) {
                         CodegenAttempt::Ok(_) => {}
                         CodegenAttempt::Rejected(m) | CodegenAttempt::Panicked(m) => {
@@ -1416,7 +1416,7 @@ mod wide_boundaries {
                     format!("spec S {{ fn r() {kind} {{ {body} }} }}\npub fn main() -> i32 {{ return 0; }}");
                 let message = refusal(&source, CompilationMode::Proof);
                 assert!(message.contains("P004"), "{source}: {message}");
-                assert!(message.contains("#559"), "{source}: {message}");
+                assert!(message.contains("#567"), "{source}: {message}");
             }
             for source in [
                 format!(

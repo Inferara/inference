@@ -758,6 +758,26 @@ let v = ~u;           // v: u32 (bitwise complement)
 | `-` | Negation | Signed int (i8/i16/i32/i64/i128) | Same as operand |
 | `~` | Bitwise NOT | Integer (signed or unsigned) | Same as operand |
 
+### Conversions
+
+**Operator**: `expr as T`
+
+**Type Rule**: The operand and `T` must be two different integer types; the result is `T`. It is the only way to change the type of an integer value.
+
+```rust
+let x: i32 = 300;
+let a: i64 = x as i64;          // Lossless: every i32 is an i64
+let b: u8 = x as u8;            // Narrowing: compiles, and traps when run
+let c: u8 = wrapping(x as u8);  // Narrowing: keeps the low 8 bits (44)
+
+// Errors
+let d: i32 = x as i32;          // RedundantCast: already an i32
+let e: i64 = 5 as i64;          // CastOfLiteral: write `let e: i64 = 5;`
+let f: bool = x as bool;        // InvalidCast: `bool` is not an integer type
+```
+
+A conversion that cannot lose a value is *lossless*; any other is *narrowing*, which traps on a value the target cannot hold under the default checked mode and keeps the low bits under `wrapping(...)`. See [`InvalidCast` and the related errors](./errors.md#invalidcast).
+
 ## Method Resolution
 
 ### Instance Methods

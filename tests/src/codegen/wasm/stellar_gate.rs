@@ -110,7 +110,7 @@ mod stellar_gate_tests {
     /// A 128-bit parameter on the contract surface is refused by the gate for
     /// being 128 bits, not for being wider than the target's 32-bit scalars:
     /// the gate names the function, the parameter and the declared type from
-    /// the export descriptor, points at #559, and never tells the 64-bit story
+    /// the export descriptor, points at #566, and never tells the 64-bit story
     /// of issue #324. A module whose only export is such a function is not
     /// reported as exporting nothing. With analysis run, as a real build runs
     /// it, the outcome is the same.
@@ -146,7 +146,7 @@ mod stellar_gate_tests {
     /// to. Soroban has 128-bit values, so this is not a platform limit.
     const WIDE_INTEGER_REASON: &str = "Inference passes a 128-bit integer as its two raw 'i64' \
          words, and returns one through a hidden pointer; mapping it to Soroban's 'U128' and \
-         'I128' values is not implemented yet — tracked under issue #559.";
+         'I128' values is not implemented yet — tracked under issue #566.";
 
     /// An array of 128-bit integers crosses the boundary by address, as every
     /// array does, so as a parameter or a result it meets the compound rule
@@ -204,7 +204,7 @@ mod stellar_gate_tests {
 
     /// A 128-bit result is returned through a hidden pointer, as a compound one
     /// is, but the gate refuses it for its width: the refusal names the
-    /// declared type and points at #559, never at the compound rule of issue
+    /// declared type and points at #566, never at the compound rule of issue
     /// #324.
     #[test]
     fn a_128_bit_result_is_refused_by_the_gate_for_its_width() {
@@ -240,7 +240,7 @@ mod stellar_gate_tests {
                     is 'u32', 'i32' or 'bool', and an exported return is one of those or unit. \
                     Inference passes a 128-bit integer as its two raw 'i64' words, and returns \
                     one through a hidden pointer; mapping it to Soroban's 'U128' and 'I128' \
-                    values is not implemented yet — tracked under issue #559. If the function \
+                    values is not implemented yet — tracked under issue #566. If the function \
                     is not meant to be a contract method, remove 'pub': only an entry-file \
                     top-level 'pub fn' is exported.";
         for ty in ["u128", "i128"] {

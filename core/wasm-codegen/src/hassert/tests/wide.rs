@@ -1953,7 +1953,7 @@ fn p004_refuses_a_wide_value_in_a_one_word_position() {
             format!(
                 "1:{at}: error[P004]: type `{ty}` cannot appear in this position of a \
                  specification term yet: a 128-bit integer is two machine words, and this \
-                 position takes a single one — tracked under issue #559; convert the value to a \
+                 position takes a single one — tracked under issue #568; convert the value to a \
                  64-bit type with `as` first"
             )
         );
@@ -1967,7 +1967,7 @@ fn wide_unique_block_refusal(ty: &str) -> String {
          second time as the premise every rival must satisfy, where a 128-bit result's separate \
          definition could rule a rival out instead of leaving the premise undefined, and drawn \
          values are compared with their rivals one machine word at a time — tracked under issue \
-         #559; move the 128-bit computation outside the `unique` block, or draw 64-bit values \
+         #567; move the 128-bit computation outside the `unique` block, or draw 64-bit values \
          in it"
     )
 }
@@ -2010,7 +2010,7 @@ fn wide_antecedent_refusal(op: &str, ty: &str, division: bool) -> String {
     format!(
         "error[P002]: `{op}` on `{ty}` has no encoding inside an assumption yet: {what} names \
          its result by a separate definition, and where {trap} that definition would rule the \
-         input out instead of leaving the assumption undefined — tracked under issue #559; \
+         input out instead of leaving the assumption undefined — tracked under issue #568; \
          state the guard first and bind the result outside the assumption, as in `assume {{ \
          assert(d != 0); }} let q: {ty} = n / d; assume {{ assert(q > 3); }}`"
     )

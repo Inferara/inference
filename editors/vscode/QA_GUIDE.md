@@ -223,7 +223,7 @@ Many QA cases below are covered by automated tests (`npm test`). Cases marked wi
 | 5.3 | Control flow `if`, `else`, `loop`, `break`, `return`, `assert` | Highlighted as control keywords | |
 | 5.4 | Non-det constructs `forall`, `exists`, `assume`, `unique` | Highlighted distinctly | |
 | 5.5 | Uzumaki symbol `@` | Highlighted as a special symbol | |
-| 5.6 | Primitive types `i32`, `u64`, `bool`, etc. | Highlighted as type keywords | |
+| 5.6 | Primitive types `i32`, `u64`, `i128`, `u128`, `bool`, etc. | Highlighted as type keywords | |
 | 5.7 | String literals `"hello"` | Highlighted as strings | |
 | 5.8 | Numeric literals: `42`, `0xFF`, `0b1010`, `0o77` | All highlighted as numbers | |
 | 5.9 | Line comment `//` | Grayed out/highlighted as comment | |

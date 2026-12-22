@@ -1745,10 +1745,10 @@ where a specification claimed it.
 
 ### `BI_unreachable` is overloaded
 
-Code generation emits it from six sites carrying seven roles (the
+Code generation emits it from seven sites carrying eight roles (the
 `assert` lowering serves two, one executable and one specificational);
-five of the sites are in `core/wasm-codegen/src/compiler.rs` and the
-sixth in `core/wasm-codegen/src/overflow_guard.rs`:
+six of the sites are in `core/wasm-codegen/src/compiler.rs` and the
+seventh in `core/wasm-codegen/src/overflow_guard.rs`:
 
 | Emitter | Role | When it is reached |
 | --- | --- | --- |
@@ -1757,8 +1757,9 @@ sixth in `core/wasm-codegen/src/overflow_guard.rs`:
 | `lower_assert_statement` inside a retained `exists`/`unique` body | A reachability filter: the body's `assert`s and those of its `assume` blocks compile to trap-on-false, and the judgment counts only choice vectors that reduce normally | On exactly the choice vectors the specification filters out — the mechanism its obligation is built on |
 | `emit_bounds_check_guard` | `index >=u length`, before a dynamic array element's offset multiply. Emitted in **both** modes; a build under the `omit-proven` bounds-check policy omits it, in both, at an access analysis proved in bounds | Only on an out-of-range index |
 | `emit_narrow_div_overflow_guard` | Signed `i8`/`i16` division at the one quotient the narrow width cannot hold. Emitted in **both** modes, and never was mode-gated | Only at `MIN / -1` |
+| `lower_wide_divmod`, through `emit_wide_site_trap` | A `u128`/`i128` `/` or `%`, which no WebAssembly instruction traps for: a zero divisor, and for a signed `/` the one quotient the type cannot hold. Checked before the call to the divide routine, which itself never traps. Emitted in **both** modes and governed by neither arithmetic mode | Only at a zero divisor or at `i128::MIN / -1` |
 | `emit_entry_enum_tag_guard` | An exported entry's `enum` parameter carrying a tag outside the declared variant range — a host may pass any `i32` | Only on an out-of-range host argument; on *every* call for a variantless enum, which is uninhabited |
-| `overflow_guard::emit` | A source-level `+`, `-`, `*` or unary `-` at a result the operand type cannot hold — every one of them the source did not write inside a `wrapping(...)`. Emitted in **both** modes | Only on an operand pair whose true result leaves the type |
+| `overflow_guard::emit` | A source-level `+`, `-`, `*` or unary `-` at a result the operand type cannot hold, or an `as` conversion at a value the target type cannot hold — every one of them the source did not write inside a `wrapping(...)`. Emitted in **both** modes | Only on operands whose true result leaves the type |
 
 A blanket "no reachable `BI_unreachable`" component on a module-level
 judgment would therefore be **false by construction** for programs the
@@ -1767,7 +1768,7 @@ way of stating a runtime precondition — unusable in proof mode, and it
 would falsify every reachability obligation at once, since a retained
 body traps on precisely the vectors its filters reject.
 
-The last four rows are the opposite case: a *conditional* trap whose
+The last five rows are the opposite case: a *conditional* trap whose
 condition is a property worth proving. Those are what an obligation can
 usefully range over — but only an obligation that reduces the body, and
 only at the arguments some specification actually named.

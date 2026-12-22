@@ -363,6 +363,10 @@ fail-closed:
    symbols against the final (post-link) module layout, and prints one
    `Definition <mod>__<Spec>_hspec{k} : hassert := …` per obligation plus
    a `Theorem valid_<mod>__<Spec> : ValidSpec <mod> <mod>__<Spec>_specs`.
+   An obligation that states a fact about a `u128` or `i128` value uses
+   the verifier's 128-bit vocabulary (the `W_*` forms), and the file then
+   imports `WasmVerifier.Wide`; see
+   [The 128-bit vocabulary](./ROCQ_CONTRACT.md#the-128-bit-vocabulary).
 2. **An `exists`/`unique`-quantified `spec` function is retained in the
    module record** with a vanilla body — codegen appends one hidden
    trailing *choice parameter* per scalar `@` and compiles

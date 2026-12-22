@@ -309,7 +309,7 @@ impl SyntaxKind {
     /// Maps an identifier spelling to its keyword kind, or `None` for a plain
     /// identifier.
     ///
-    /// This covers the language keywords, the nine type keywords, the reserved
+    /// This covers the language keywords, the integer type keywords and `bool`, the reserved
     /// word `unit`, and the `true`/`false`/`self` literals. The reserved
     /// identifiers `constructor`, `proof` and `uzumaki` are intentionally absent:
     /// the grammar treats them as ordinary identifiers, so they fall through to

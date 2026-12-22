@@ -786,7 +786,7 @@ mod proof_mode {
             for (source, message) in [(&statement, statement_message), (&term, term_message)] {
                 assert!(message.contains("P005"), "{source}: {message}");
                 assert!(message.contains(&reason), "{source}: {message}");
-                assert!(message.contains("#559"), "{source}: {message}");
+                assert!(message.contains("#568"), "{source}: {message}");
                 match attempt(source, CompilationMode::Compile) {
                     CodegenAttempt::Ok(_) => {}
                     CodegenAttempt::Rejected(m) | CodegenAttempt::Panicked(m) => {

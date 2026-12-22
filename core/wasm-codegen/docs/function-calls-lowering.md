@@ -123,6 +123,11 @@ function with signature `(i32, i64) -> i32` has:
 - Local 1: `i64` parameter
 - Locals 2, 3, ...: additional locals declared in the body
 
+A `u128` or `i128` parameter is two consecutive `i64` parameters, the low word first, and so
+takes two locals (`x.lo` and `x.hi` in the name section). A call site passes it the same way:
+lowering the argument leaves `[lo, hi]` on the operand stack. A function declared
+`(x: u128, y: i32)` therefore has the WebAssembly parameters `(i64, i64, i32)`.
+
 The compiler implements this by processing parameters first, before `pre_scan_locals`:
 
 ```text

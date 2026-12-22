@@ -149,6 +149,12 @@ function and the offending element. The refusals differ because the reasons do:
   spends part of it on a tag, so no 64-bit value fits in one, and it travels as a
   host object built through host functions this target refuses to import, their
   call convention not being bound here yet — issue #324."*
+- **A 128-bit integer** (`u128`, `i128`): *"…Inference passes a 128-bit integer
+  as its two raw 'i64' words, and returns one through a hidden pointer; mapping
+  it to Soroban's 'U128' and 'I128' values is not implemented yet — tracked
+  under issue #566."* This applies to the contract boundary only: a contract
+  method may compute with 128-bit values internally and take and return the
+  admitted scalars.
 - **A narrow integer** (`u8`, `i8`, `u16`, `i16`): *"…the host has no narrower
   word, so what an exported `u8` does with a caller-supplied 300 is a language
   question rather than a layout one, and it is not settled. Widen the declaration

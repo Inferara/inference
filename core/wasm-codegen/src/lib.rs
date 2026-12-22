@@ -934,7 +934,7 @@ const STELLAR_NARROW_NEXT_STEP: &str = "An integer narrower than 32 bits is held
 /// compiler gives it.
 const STELLAR_128_NEXT_STEP: &str = "Inference passes a 128-bit integer as its two raw 'i64' \
      words, and returns one through a hidden pointer; mapping it to Soroban's 'U128' and \
-     'I128' values is not implemented yet — tracked under issue #559.";
+     'I128' values is not implemented yet — tracked under issue #566.";
 
 /// The other way out of a type or parameter-name refusal, since not every
 /// `pub fn` is meant to be a contract method.

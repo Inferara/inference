@@ -89,6 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- The book's Arithmetic Overflow chapter gains *Specifications over 128-bit Integers and Conversions*: arithmetic and `as` wrap in a `forall` obligation, so an exact-integer claim takes `assume` bounds plus an explicit fit assertion; a worked voting-power example; the three-step rewrite for a division used as a premise; and a table of what a specification still refuses. The same chapter gains the conversion rows of the guard table. The Compilation Targets, External Functions, Static Analysis and `unreachable` chapters and the crate documents of the AST, parser, type checker, code generator and Rocq translator are brought up to date with `as`, `u128` and `i128`; `ROCQ_CONTRACT.md`'s table of trap sites gains the 128-bit division checks and the conversion guard ([#559])
+- The refusals that remain around 128-bit integers now name the issue that tracks each one instead of [#559]: a `u128` or `i128` at a Stellar contract boundary ([#566]), in an `exists`- or `unique`-quantified specification or a `unique` block ([#567]), and a 128-bit shift, a 128-bit call result, a 128-bit value in a single-word position, or a 128-bit `/` or `%` inside an `assume` in a specification ([#568])
 - The book's Static Analysis chapter gains *Static memory footprint*, describing A036 and A058 together as the proof that a program never needs more memory than it declares, with an example of each finding; its Memory Allocation chapter gains *Module Constants and the Static Data Region* and shows the data segment in its layout diagram and section table; the language-server, compilation-targets and linker chapters, `apps/infs/docs/inference-toml.md`, `core/analysis/README.md`, `core/wasm-codegen/README.md`, `core/wasm-codegen/docs/arrays-and-memory.md`, `core/wasm-linker/README.md` and the Stellar `MEASURED_ABI.md` describe module constants and the data region ([#211]).
 
 - The book's Memory Allocation chapter gains *Repeated Array Literals*; `core/wasm-codegen/docs/arrays-and-memory.md` describes the doubling lowering, its positions and its zero elision; `core/type-checker/docs/type-system.md` and `errors.md` give the typing rules and the two new errors; `core/ast/docs/nodes.md` lists the node ([#218])
@@ -1027,3 +1029,6 @@ Initial tagged release.
 [#554]: https://github.com/Inferara/inference/issues/554
 [#553]: https://github.com/Inferara/inference/issues/553
 [#559]: https://github.com/Inferara/inference/issues/559
+[#566]: https://github.com/Inferara/inference/issues/566
+[#567]: https://github.com/Inferara/inference/issues/567
+[#568]: https://github.com/Inferara/inference/issues/568

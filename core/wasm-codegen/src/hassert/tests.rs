@@ -8765,7 +8765,7 @@ fn wide_in_reach_refusal(ty: &str, article: &str, kind: &str) -> String {
         "error[P004]: type `{ty}` cannot appear in {article} `{kind}`-quantified spec function \
          yet: its obligation is checked against the frame a real run reaches, and a 128-bit \
          value there is two machine words that reachability translation does not represent — \
-         tracked under issue #559; state the property in a `forall`-bodied spec function, where \
+         tracked under issue #567; state the property in a `forall`-bodied spec function, where \
          a 128-bit value is two quantified 64-bit leaves, or use 64-bit values in this body"
     )
 }
@@ -8775,7 +8775,7 @@ fn wide_result_call_refusal(name: &str, ty: &str) -> String {
     format!(
         "error[P005]: call to `{name}` cannot be used in a specification (it returns `{ty}` \
          through a hidden result pointer, so no application can name its result — tracked under \
-         issue #559); write the callee's expression inline, or split the callee into two \
+         issue #568); write the callee's expression inline, or split the callee into two \
          functions that return the low and high 64-bit halves and call those"
     )
 }
@@ -8785,7 +8785,7 @@ fn wide_shift_refusal(op: &str, ty: &str) -> String {
     format!(
         "error[P002]: `{op}` on `{ty}` has no encoding in a specification term yet: a 128-bit \
          shift moves bits across two machine words under a count masked to 0..=127, and the \
-         proof vocabulary has no shift for that pair — tracked under issue #559; for a constant \
+         proof vocabulary has no shift for that pair — tracked under issue #568; for a constant \
          count `k`, multiply by the literal 2^k instead of `<< k`, divide an unsigned value by \
          2^k instead of `>> k`, or keep the low bits with `&` and a mask; for a variable count, \
          move the shift into an executable function that returns a 64-bit result and call it"

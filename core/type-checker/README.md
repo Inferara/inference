@@ -178,6 +178,10 @@ fn operators() {
     let neg = -a;         // Negation (signed integers only)
     let bitnot = ~b;      // Bitwise NOT
 
+    // Conversion (between integer types only; there is no implicit widening)
+    let big: u128 = 5;
+    let small: i32 = big as i32;   // Narrowing: traps at run time if the value does not fit
+
     // Logical operators (require bool)
     let x: bool = true;
     let y: bool = false;
@@ -368,6 +372,7 @@ Test organization:
 - Logical operators: `&&`, `||`, `!`
 - Bitwise operators: `&`, `|`, `^`, `<<`, `>>`, `~`
 - Unary operators: `-` (signed integers), `!` (boolean), `~` (all integers)
+- Conversion: `expr as T` between two different integer types
 
 **Visibility and Access Control**:
 - Comprehensive visibility support for functions, structs, enums, and constants

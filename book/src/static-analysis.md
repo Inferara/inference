@@ -484,6 +484,11 @@ plain local is narrowed by a condition; an index read from a field or an
 element is proven by its type alone, so the fix is to bind it to a local and
 guard that.
 
+The analysis does not track `u128` or `i128` values, so a condition on one
+proves nothing about an index. Convert to a 32-bit local first and guard that
+local; a checked `x as u32` traps on a value the target cannot hold, but leaves
+the local anywhere in `u32`, so the guard is still needed.
+
 An `assert` proves nothing for A056: it establishes its condition only by
 halting when the condition is false, which is the outcome the rule exists to
 rule out. A057 closes the matching path on the other side of a guard — an
@@ -691,6 +696,11 @@ note: the constant data is 4000 bytes for `TABLE`, 96 bytes for `lib::LUT` and 4
 help: raise the memory to 2 pages: `pages = 2` under `[memory]`, or `--memory-pages 2`
 help: or lower the stack to at most 61424 bytes, which still holds the deepest call chain's 1024: `stack-size = 61424` under `[memory]`, or `--stack-size 61424`
 ```
+
+A function that calls a function returning a `u128` or `i128`, or applies a
+128-bit `*`, `/` or `%`, has a result staging region in its frame — 16 bytes,
+32 when it divides — and A036 counts it, so such a function has a frame even
+when it declares no array or struct.
 
 The suggested layout is computed by `MemoryLayout` itself, so it is never one
 the build would refuse, and following it clears the finding. A036's frame

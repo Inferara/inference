@@ -289,7 +289,8 @@
 //! A 128-bit call argument is its two terms, so an application's arity is the
 //! compiled callee's.
 //!
-//! Refused, each tracked under issue #559: a 128-bit shift ([`PCode::P002`]:
+//! Refused, each tracked under a follow-up issue (#567 for `exists` and
+//! `unique`, #568 for the rest): a 128-bit shift ([`PCode::P002`]:
 //! the vocabulary has no shift for a pair); a 128-bit `/` or `%` inside a
 //! universal `assume`, or a 128-bit operator there over an operand that can
 //! trap ([`PCode::P002`]: the pinned definition would sit in a negative
@@ -3126,7 +3127,7 @@ impl<'a> SpecFnTranslator<'a> {
             format!(
                 "call to `{name}` cannot be used in a specification (it returns `{ty}` through a \
                  hidden result pointer, so no application can name its result — tracked under \
-                 issue #559); write the callee's expression inline, or split the callee into two \
+                 issue #568); write the callee's expression inline, or split the callee into two \
                  functions that return the low and high 64-bit halves and call those"
             ),
         );
@@ -6173,7 +6174,7 @@ fn wide_in_word_position_message(number: NumberType) -> String {
     format!(
         "type `{}` cannot appear in this position of a specification term yet: a 128-bit \
          integer is two machine words, and this position takes a single one — tracked under \
-         issue #559; convert the value to a 64-bit type with `as` first",
+         issue #568; convert the value to a 64-bit type with `as` first",
         number.as_str()
     )
 }
@@ -6183,7 +6184,7 @@ fn wide_shift_message(op: &str, number: NumberType) -> String {
     format!(
         "`{op}` on `{}` has no encoding in a specification term yet: a 128-bit shift moves bits \
          across two machine words under a count masked to 0..=127, and the proof vocabulary has \
-         no shift for that pair — tracked under issue #559; for a constant count `k`, multiply \
+         no shift for that pair — tracked under issue #568; for a constant count `k`, multiply \
          by the literal 2^k instead of `<< k`, divide an unsigned value by 2^k instead of \
          `>> k`, or keep the low bits with `&` and a mask; for a variable count, move the shift \
          into an executable function that returns a 64-bit result and call it",
@@ -6199,7 +6200,7 @@ fn wide_in_reach_message(number: NumberType, kind: &str) -> String {
         "type `{}` cannot appear in {article} `{kind}`-quantified spec function yet: its \
          obligation is checked against the frame a real run reaches, and a 128-bit value there \
          is two machine words that reachability translation does not represent — tracked under \
-         issue #559; state the property in a `forall`-bodied spec function, where a 128-bit \
+         issue #567; state the property in a `forall`-bodied spec function, where a 128-bit \
          value is two quantified 64-bit leaves, or use 64-bit values in this body",
         number.as_str()
     )
@@ -6212,7 +6213,7 @@ fn wide_in_unique_block_message(number: NumberType) -> String {
         "type `{}` cannot appear in a `unique` block yet: the block is read a second time as the \
          premise every rival must satisfy, where a 128-bit result's separate definition could \
          rule a rival out instead of leaving the premise undefined, and drawn values are \
-         compared with their rivals one machine word at a time — tracked under issue #559; move \
+         compared with their rivals one machine word at a time — tracked under issue #567; move \
          the 128-bit computation outside the `unique` block, or draw 64-bit values in it",
         number.as_str()
     )
@@ -6238,7 +6239,7 @@ fn wide_in_antecedent_message(op: &str, number: NumberType, partiality: WidePart
     format!(
         "`{op}` on `{ty}` has no encoding inside an assumption yet: {what} names its result by a \
          separate definition, and where {trap} that definition would rule the input out instead \
-         of leaving the assumption undefined — tracked under issue #559; state the guard first \
+         of leaving the assumption undefined — tracked under issue #568; state the guard first \
          and bind the result outside the assumption, as in `assume {{ assert(d != 0); }} let q: \
          {ty} = n / d; assume {{ assert(q > 3); }}`"
     )
