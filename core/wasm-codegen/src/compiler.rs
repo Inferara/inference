@@ -7959,13 +7959,26 @@ impl Compiler {
             return;
         }
 
-        let left_type_info = ctx
-            .get_node_typeinfo(NodeId::Expr(left))
-            .expect("Binary expression left operand must have type info");
-        let right_kind = ctx
-            .get_node_typeinfo(NodeId::Expr(right))
-            .expect("Binary expression right operand must have type info")
-            .kind;
+        let (Some(left_type_info), Some(right_type_info)) = (
+            ctx.get_node_typeinfo(NodeId::Expr(left)),
+            ctx.get_node_typeinfo(NodeId::Expr(right)),
+        ) else {
+            // An operand the type checker assigned no type is one it accepted
+            // without understanding, such as a call whose callee is a literal.
+            // Lowering the operands lets the one at fault record its own
+            // refusal, which is the more specific of the two; the refusal
+            // below stands when neither does.
+            cov_mark::hit!(wasm_codegen_untyped_binary_operand_rejected);
+            self.lower_expression(arena, left, ctx, None);
+            self.lower_expression(arena, right, ctx, None);
+            self.poison(CodegenError::UnsupportedConstruct {
+                construct: "a binary operator over an operand that has no type".to_string(),
+                rule: "the type checker",
+                location: Some(arena[expr_id].location),
+            });
+            return;
+        };
+        let right_kind = right_type_info.kind;
         // The left operand's width picks the instruction; a 128-bit operand on
         // either side takes the two-word path, so no word of one is ever read
         // by a single-word instruction.

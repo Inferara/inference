@@ -399,7 +399,25 @@ mod type_checker_backstops {
         );
     }
 
-    /// Exponentiation has no WebAssembly instruction and no expansion, so the
+    /// A call whose callee is a literal is given no type and no diagnostic, so
+    /// the operator over it reaches code generation with an operand it cannot
+    /// size. Found by fuzzing; the refusal is the callee's own, on either side.
+    #[test]
+    fn a_binary_operator_over_an_untyped_operand_is_refused() {
+        cov_mark::check_count!(wasm_codegen_untyped_binary_operand_rejected, 4);
+        for body in [
+            "let mut i: i32 = 8; i = i + 0(); return i;",
+            "let mut i: i32 = 8; i = 0() + i; return i;",
+            "let i: i64 = 0() * 0(); return 1;",
+            "let i: u128 = 1 - 0(); return 1;",
+        ] {
+            super::assert_codegen_rejects_with_analysis(
+                &format!("pub fn main() -> i32 {{ {body} }}"),
+                "a call whose callee resolves to no lowerable form",
+            );
+        }
+    }
+
     /// operator never had a lowering at all.
     #[test]
     fn the_power_operator_is_refused() {

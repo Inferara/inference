@@ -488,6 +488,16 @@ mod gate {
                   refusal does not wait for the module to need the routine",
         },
         Shape {
+            stem: "call_of_a_literal",
+            declared: CodegenRefused {
+                refusal: "a call whose callee resolves to no lowerable form",
+                at: "7:13",
+            },
+            why: "the type checker gives a call of a literal no type and no diagnostic, so a \
+                  binary operator over it reaches code generation unable to size its operand; \
+                  the call's refusal is the cause and is the one reported",
+        },
+        Shape {
             stem: "wide_integer_negation",
             declared: Module,
             why: "an `i128` negation subtracts from zero across both words, and its checked \
