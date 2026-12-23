@@ -151,9 +151,9 @@ mod tests {
     use super::Pin;
     use std::path::Path;
 
-    const VERIFIER_B: &str = "e090e8240485308db62d808d66161de9a9925c5d";
+    const VERIFIER_B: &str = "b94b7916eebe35d688fad8173c3eac6a4e8195d8";
     const PROTECTED_CHECKOUT: &str = "actions/checkout@1d96c772d19495a3b5c517cd2bc0cb401ea0529f";
-    const SUCCESS_LINE: &str = "rocq-discharge: result=pass cases=9 proved=21 refuted=1";
+    const SUCCESS_LINE: &str = "rocq-discharge: result=pass cases=10 proved=23 refuted=1";
 
     /// The marker this module asserts the workflow contains is the one the
     /// harness prints.

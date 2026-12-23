@@ -9,7 +9,7 @@ that consumes the generated `.v` files.
 
 The consumer is wasm-verifier (a private Inferara repository; this
 document is the authoritative, in-repo statement of the contract —
-verified against wasm-verifier commit `e090e82`, and the vendored
+verified against wasm-verifier commit `b94b791`, and the vendored
 signature stub in `rocq-stub/` type-checks the emittable subset of it
 locally), built on **vanilla WasmCert-Coq v2.2.0** at commit `0fd83fa`
 — not the `WasmCert-Coq-Essence` fork this crate previously targeted.
@@ -71,7 +71,7 @@ collapsed:
    every normal generated theorem skeleton contains `Admitted.`, so even a
    false statement can elaborate.
 3. **Exact-artifact discharge** is the stronger, narrowly scoped claim for the
-   nine artifacts below. It requires fresh producer output to equal its
+   ten artifacts below. It requires fresh producer output to equal its
    committed golden byte-for-byte, compiles those unchanged bytes as
    `DischargeCase.Raw`, proves or refutes the exact generated theorem types in
    verifier-owned companions, rebinds those types to closed `Qed` endpoints,
@@ -80,22 +80,20 @@ collapsed:
    other raw byte may be spliced into or rewritten in the proof companion.
 
 Inference pins the independent companions, manifest, discharger, and Docker
-adapters at wasm-verifier `e090e8240485308db62d808d66161de9a9925c5d`. That
-revision adds [the 128-bit vocabulary](#the-128-bit-vocabulary), its
-discharge lemmas and the specifications of the four synthesized 128-bit
-routines on top of verifier B, an earlier pin, which certified all nine cases:
-twenty-one proved endpoints and the false fixture's refuted one. Between the
-two revisions the discharge companions and adapters change only in the
-Inference revision they name and in the count of compiled library objects
-the runner expects; no case was re-proved for the bump. `unique-blocks` and
-`unique-reach` reached B's state through a fourth A -> B -> C round, the same one `linked-extern` and `overflow` took
-before them: this repository published the artifacts first (A), B proved them
-against those exact bytes and admitted them to its manifest, and the pin bump
-to B is the C that lets the configured lane require the nine-case marker and
-pass it. The same round re-proved `prime-bounded`, whose bytes moved when
-every existential draw gained its type guard. Nothing certified twenty-one
-endpoints before that bump. Absence of the configured executable is reported as
-`Selected-artifact dischargeability: SKIPPED`, never as proof success.
+adapters at wasm-verifier `b94b7916eebe35d688fad8173c3eac6a4e8195d8`. That
+revision certifies all ten cases: twenty-three proved endpoints and the false
+fixture's refuted one. It holds [the 128-bit vocabulary](#the-128-bit-vocabulary),
+its discharge lemmas and the specifications of the four synthesized 128-bit
+routines, and `wide-fast-path` is the first selected case whose obligations
+are over 128-bit integers. That case reached the pinned revision through the
+same A -> B -> C round `linked-extern`, `overflow`, `unique-blocks` and
+`unique-reach` took before it: this repository published the artifact first
+(A), the verifier proved it against those exact bytes and admitted it to its
+manifest (B), and the pin move to that revision is the C that lets the
+configured lane require the ten-case marker and pass it. Nothing certified
+twenty-three endpoints before that move. Absence of the configured executable
+is reported as `Selected-artifact dischargeability: SKIPPED`, never as proof
+success.
 
 The initial ordered floor is exact:
 
@@ -110,9 +108,10 @@ The initial ordered floor is exact:
 | `overflow` | `spec_overflow_realization.v` | `valid_spec_overflow_realization` -> `checked_valid_module`; `valid_spec_overflow_realization__OverflowRealization` -> `checked_valid_spec` | 2 proved, 0 refuted |
 | `unique-blocks` | `spec_unique_blocks.v` | `valid_spec_unique_blocks` -> `checked_valid_module`; `valid_spec_unique_blocks__UniqueBlocks` -> `checked_valid_spec` | 2 proved, 0 refuted |
 | `unique-reach` | `spec_unique_reach_discharge.v` | `valid_spec_unique_reach_discharge` -> `checked_valid_module`; `valid_spec_unique_reach_discharge__UniqueReachDischarge` -> `checked_valid_spec`; `valid_exists_spec_unique_reach_discharge__UniqueReachDischarge` -> `checked_valid_exists_spec`; `valid_unique_spec_unique_reach_discharge__UniqueReachDischarge` -> `checked_valid_unique_spec` | 4 proved, 0 refuted |
+| `wide-fast-path` | `spec_wide_fast_path.v` | `valid_spec_wide_fast_path` -> `checked_valid_module`; `valid_spec_wide_fast_path__Repricing` -> `checked_valid_spec` | 2 proved, 0 refuted |
 
-The aggregate is exactly nine cases, twenty-one proved endpoints, one refuted
-endpoint, and twenty-two audited rebound endpoints. The false companion's
+The aggregate is exactly ten cases, twenty-three proved endpoints, one refuted
+endpoint, and twenty-four audited rebound endpoints. The false companion's
 endpoint name is exactly `checked_valid_spec_is_false`; the manifest names it
 directly, and `Rebind.v` uses that name directly. There is no compatibility
 alias, and the refuted endpoint has no positive twin. The historical `rocq_prime_example.inf`
@@ -147,9 +146,15 @@ endpoints, because its one specification states both reachability kinds. The
 broader `spec_unique_reach.v` (eight functions, one with a call mid-run) is
 elaborated but not discharged.
 
+`wide-fast-path` is appended last. It is the only case whose obligations are
+over 128-bit integers, two `forall` functions of one specification: a
+repricing step whose result splits into a whole part and a remainder over
+2^32 that reassemble it exactly, and the round trip of that split for every
+value.
+
 Phase A's export accepts a new empty absolute exchange directory, freshly
-generates the nine artifacts in the order above, requires byte identity with
-the nine committed goldens, and publishes exactly `request.json` plus `raw/`.
+generates the ten artifacts in the order above, requires byte identity with
+the ten committed goldens, and publishes exactly `request.json` plus `raw/`.
 The protocol-1 request is strict JSON: duplicate and unknown keys fail. It
 contains the pinned wasm-verifier revision, `coq_wasm_tag`, canonical
 `coq_wasm_revision`, `coq_series`, the assumption-allowlist ceiling, exact
@@ -173,7 +178,7 @@ shell wrapper owns the directory/file identity evidence and requires each
 receipt to remain a regular nonsymlink, single-link `0600` file. Rust
 independently requires the exact nonsymlink regular-file set, strictly parses
 each receipt, rejects duplicate and unknown JSON keys, checks every
-raw/pin/count/audit/result field, and requires the aggregate nine/twenty-one/one
+raw/pin/count/audit/result field, and requires the aggregate ten/twenty-three/one
 floor. Receipt `coq_version` accepts only the whole-string grammar
 `major.minor`, `major.minor.<numeric-patch>`, or
 `major.minor+<nonempty-safe-suffix>`, and its parsed major/minor must be `8.20`;
@@ -207,7 +212,7 @@ test offline and locked with networking disabled. The ignored checkout-root
 `Cargo.lock` is neither read nor accepted as evidence. Opaque copying uses
 `busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0`.
 The wrapper exposes `batch`, `single`, and `both` adapter modes, with `both` as
-the verification default. Fresh export, seven-golden equality, the selected
+the verification default. Fresh export, ten-golden equality, the selected
 adapter path, and receipt verification always run; `--full` only adds focused
 tests and the complete `inference-tests` crate suite, not the full workspace.
 The explicitly authorized host-Rust evidence lane used during implementation

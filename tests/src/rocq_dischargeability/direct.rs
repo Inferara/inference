@@ -743,7 +743,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    const EXPECTED_TEST_VERIFIER_REVISION: &str = "e090e8240485308db62d808d66161de9a9925c5d";
+    const EXPECTED_TEST_VERIFIER_REVISION: &str = "b94b7916eebe35d688fad8173c3eac6a4e8195d8";
 
     struct HelperBinary {
         _directory: tempfile::TempDir,
