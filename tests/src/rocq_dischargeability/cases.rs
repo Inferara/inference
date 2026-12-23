@@ -344,6 +344,15 @@ pub(super) const CASES: &[CaseSpec] = &[
         4,
         0,
     ),
+    CaseSpec::new(
+        "wide-fast-path",
+        "spec_wide_fast_path.inf",
+        "spec_wide_fast_path",
+        Linkage::SingleFile,
+        "tests/test_data/rocq/spec_wide_fast_path.v",
+        2,
+        0,
+    ),
 ];
 
 #[cfg(test)]
@@ -456,13 +465,22 @@ mod tests {
                     4,
                     0,
                 ),
+                (
+                    "wide-fast-path",
+                    "spec_wide_fast_path.inf",
+                    "spec_wide_fast_path",
+                    vec![],
+                    "spec_wide_fast_path.v",
+                    2,
+                    0,
+                ),
             ]
         );
     }
 
     #[test]
     fn selected_case_ids_and_basenames_are_unique_and_safe() {
-        assert_eq!(CASES.len(), 9, "the uniqueness checks must cover nine cases");
+        assert_eq!(CASES.len(), 10, "the uniqueness checks must cover ten cases");
         let mut ids = BTreeSet::new();
         let mut basenames = BTreeSet::new();
 
@@ -491,14 +509,14 @@ mod tests {
     }
 
     #[test]
-    fn selected_case_floor_is_nine_cases_twenty_one_proved_one_refuted() {
-        assert_eq!(CASES.len(), 9);
+    fn selected_case_floor_is_ten_cases_twenty_three_proved_one_refuted() {
+        assert_eq!(CASES.len(), 10);
         assert_eq!(
             CASES
                 .iter()
                 .map(|case| case.expected_proved())
                 .sum::<usize>(),
-            21
+            23
         );
         assert_eq!(
             CASES
@@ -595,7 +613,7 @@ mod tests {
 
     #[test]
     fn selected_case_counts_agree_with_committed_golden_theorems() {
-        assert_eq!(CASES.len(), 9, "the golden checks must cover nine cases");
+        assert_eq!(CASES.len(), 10, "the golden checks must cover ten cases");
         let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("tests crate has a repository parent");

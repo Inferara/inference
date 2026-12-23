@@ -739,7 +739,8 @@ fingerprint_exchange() {
                 raw/spec_linked_extern.v \
                 raw/spec_overflow_realization.v \
                 raw/spec_unique_blocks.v \
-                raw/spec_unique_reach_discharge.v
+                raw/spec_unique_reach_discharge.v \
+                raw/spec_wide_fast_path.v
             do
                 file=/exchange/$path
                 [ -f "$file" ] && [ ! -L "$file" ] || exit 42
@@ -925,7 +926,8 @@ copy_raw_to_staging() {
         spec_narrow_discharge.v rocq_false_certificate.v spec_linked_extern.v \
         spec_overflow_realization.v \
         spec_unique_blocks.v \
-        spec_unique_reach_discharge.v
+        spec_unique_reach_discharge.v \
+        spec_wide_fast_path.v
     do
         raw_path=$staging/raw/$raw_name
         old_umask=$(umask); umask 077
@@ -944,6 +946,7 @@ copy_raw_to_staging() {
             spec_overflow_realization.v) raw_overflow_object_identity=$(file_object_identity "$raw_path") ;;
             spec_unique_blocks.v) raw_unique_blocks_object_identity=$(file_object_identity "$raw_path") ;;
             spec_unique_reach_discharge.v) raw_unique_reach_object_identity=$(file_object_identity "$raw_path") ;;
+            spec_wide_fast_path.v) raw_wide_fast_path_object_identity=$(file_object_identity "$raw_path") ;;
         esac
     done
     validate_raw_staging 700 600
@@ -965,6 +968,7 @@ copy_raw_to_staging() {
             cat /exchange/raw/spec_overflow_realization.v > /staging/raw/spec_overflow_realization.v
             cat /exchange/raw/spec_unique_blocks.v > /staging/raw/spec_unique_blocks.v
             cat /exchange/raw/spec_unique_reach_discharge.v > /staging/raw/spec_unique_reach_discharge.v
+            cat /exchange/raw/spec_wide_fast_path.v > /staging/raw/spec_wide_fast_path.v
             cmp -s /exchange/raw/rocq_prime_bounded_example.v /staging/raw/rocq_prime_bounded_example.v
             cmp -s /exchange/raw/rocq_exists_spec.v /staging/raw/rocq_exists_spec.v
             cmp -s /exchange/raw/rocq_unique_spec.v /staging/raw/rocq_unique_spec.v
@@ -974,6 +978,7 @@ copy_raw_to_staging() {
             cmp -s /exchange/raw/spec_overflow_realization.v /staging/raw/spec_overflow_realization.v
             cmp -s /exchange/raw/spec_unique_blocks.v /staging/raw/spec_unique_blocks.v
             cmp -s /exchange/raw/spec_unique_reach_discharge.v /staging/raw/spec_unique_reach_discharge.v
+            cmp -s /exchange/raw/spec_wide_fast_path.v /staging/raw/spec_wide_fast_path.v
         '; then
         copy_status=0
     else
@@ -995,14 +1000,15 @@ validate_raw_staging() {
     [ -d "$staging/raw" ] && [ ! -L "$staging/raw" ] || { staging_suspect=1; fail staging-identity 'raw staging directory changed'; }
     [ "$(path_object_identity "$staging/raw")" = "$raw_directory_object_identity" ] || { staging_suspect=1; fail staging-identity 'raw staging directory object changed'; }
     [ "$(path_mode "$staging/raw")" = "$expected_directory_mode" ] || { staging_suspect=1; fail staging-identity 'raw staging directory mode changed'; }
-    [ "$(find "$staging/raw" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d ' ')" -eq 9 ] || { staging_suspect=1; fail staging-identity 'raw staging regular-file set changed'; }
-    [ "$(find "$staging/raw" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d ' ')" -eq 9 ] || { staging_suspect=1; fail staging-identity 'raw staging entry set changed'; }
+    [ "$(find "$staging/raw" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d ' ')" -eq 10 ] || { staging_suspect=1; fail staging-identity 'raw staging regular-file set changed'; }
+    [ "$(find "$staging/raw" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d ' ')" -eq 10 ] || { staging_suspect=1; fail staging-identity 'raw staging entry set changed'; }
     for raw_name in \
         rocq_prime_bounded_example.v rocq_exists_spec.v rocq_unique_spec.v \
         spec_narrow_discharge.v rocq_false_certificate.v spec_linked_extern.v \
         spec_overflow_realization.v \
         spec_unique_blocks.v \
-        spec_unique_reach_discharge.v
+        spec_unique_reach_discharge.v \
+        spec_wide_fast_path.v
     do
         raw_path=$staging/raw/$raw_name
         case "$raw_name" in
@@ -1015,6 +1021,7 @@ validate_raw_staging() {
             spec_overflow_realization.v) expected_object=$raw_overflow_object_identity ;;
             spec_unique_blocks.v) expected_object=$raw_unique_blocks_object_identity ;;
             spec_unique_reach_discharge.v) expected_object=$raw_unique_reach_object_identity ;;
+            spec_wide_fast_path.v) expected_object=$raw_wide_fast_path_object_identity ;;
         esac
         [ -f "$raw_path" ] && [ ! -L "$raw_path" ] || { staging_suspect=1; fail staging-identity 'staged raw file changed type'; }
         [ "$(file_object_identity "$raw_path")" = "$expected_object" ] || { staging_suspect=1; fail staging-identity 'staged raw file object changed'; }
@@ -1029,7 +1036,7 @@ validate_staged_raw() {
 staged_raw_matches() {
     basename=$1
     case "$basename" in
-        rocq_prime_bounded_example.v|rocq_exists_spec.v|rocq_unique_spec.v|spec_narrow_discharge.v|rocq_false_certificate.v|spec_linked_extern.v|spec_overflow_realization.v|spec_unique_blocks.v|spec_unique_reach_discharge.v) : ;;
+        rocq_prime_bounded_example.v|rocq_exists_spec.v|rocq_unique_spec.v|spec_narrow_discharge.v|rocq_false_certificate.v|spec_linked_extern.v|spec_overflow_realization.v|spec_unique_blocks.v|spec_unique_reach_discharge.v|spec_wide_fast_path.v) : ;;
         *) return 1 ;;
     esac
     validate_raw_staging 700 600
@@ -1045,7 +1052,7 @@ staged_raw_matches() {
             # task4-check-staged-raw
             set -eu
             case "$1" in
-                rocq_prime_bounded_example.v|rocq_exists_spec.v|rocq_unique_spec.v|spec_narrow_discharge.v|rocq_false_certificate.v|spec_linked_extern.v|spec_overflow_realization.v|spec_unique_blocks.v|spec_unique_reach_discharge.v) : ;;
+                rocq_prime_bounded_example.v|rocq_exists_spec.v|rocq_unique_spec.v|spec_narrow_discharge.v|rocq_false_certificate.v|spec_linked_extern.v|spec_overflow_realization.v|spec_unique_blocks.v|spec_unique_reach_discharge.v|spec_wide_fast_path.v) : ;;
                 *) exit 42 ;;
             esac
             [ -f "/exchange/raw/$1" ] && [ ! -L "/exchange/raw/$1" ]
@@ -1072,11 +1079,11 @@ remove_batch_receipts() {
             set -eu
             directory=/exchange/receipts
             [ -d "$directory" ] && [ ! -L "$directory" ]
-            for case_id in prime-bounded exists unique narrow-domain false-spec linked-extern overflow unique-blocks unique-reach; do
+            for case_id in prime-bounded exists unique narrow-domain false-spec linked-extern overflow unique-blocks unique-reach wide-fast-path; do
                 [ -f "$directory/$case_id.json" ] && [ ! -L "$directory/$case_id.json" ]
             done
-            [ "$(find "$directory" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d " ")" -eq 9 ]
-            [ "$(find "$directory" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d " ")" -eq 9 ]
+            [ "$(find "$directory" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d " ")" -eq 10 ]
+            [ "$(find "$directory" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d " ")" -eq 10 ]
             rm -f \
                 "$directory/prime-bounded.json" \
                 "$directory/exists.json" \
@@ -1086,7 +1093,8 @@ remove_batch_receipts() {
                 "$directory/linked-extern.json" \
                 "$directory/overflow.json" \
                 "$directory/unique-blocks.json" \
-                "$directory/unique-reach.json"
+                "$directory/unique-reach.json" \
+                "$directory/wide-fast-path.json"
             rmdir "$directory"
         '
     assert_identity
@@ -1123,7 +1131,8 @@ copy_single_receipts() {
         "$staging/receipts/linked-extern/linked-extern.json" \
         "$staging/receipts/overflow/overflow.json" \
         "$staging/receipts/unique-blocks/unique-blocks.json" \
-        "$staging/receipts/unique-reach/unique-reach.json"
+        "$staging/receipts/unique-reach/unique-reach.json" \
+        "$staging/receipts/wide-fast-path/wide-fast-path.json"
     validate_receipt_staging 755 644
     if busybox_run \
         --mount "type=volume,src=$exchange_volume,dst=/exchange" \
@@ -1142,6 +1151,7 @@ copy_single_receipts() {
             cp /staging/receipts/overflow/overflow.json /exchange/receipts/overflow.json
             cp /staging/receipts/unique-blocks/unique-blocks.json /exchange/receipts/unique-blocks.json
             cp /staging/receipts/unique-reach/unique-reach.json /exchange/receipts/unique-reach.json
+            cp /staging/receipts/wide-fast-path/wide-fast-path.json /exchange/receipts/wide-fast-path.json
         '; then
         receipt_copy_status=0
     else
@@ -1157,7 +1167,8 @@ copy_single_receipts() {
         "$staging/receipts/linked-extern/linked-extern.json" \
         "$staging/receipts/overflow/overflow.json" \
         "$staging/receipts/unique-blocks/unique-blocks.json" \
-        "$staging/receipts/unique-reach/unique-reach.json"
+        "$staging/receipts/unique-reach/unique-reach.json" \
+        "$staging/receipts/wide-fast-path/wide-fast-path.json"
     validate_receipt_staging 700 600
     [ "$receipt_copy_status" -eq 0 ] || fail single "receipt copy helper failed (status $receipt_copy_status)"
     assert_identity
@@ -1171,9 +1182,9 @@ validate_receipt_staging() {
     [ -d "$staging/receipts" ] && [ ! -L "$staging/receipts" ] || { staging_suspect=1; fail staging-identity 'receipt staging root changed'; }
     [ "$(path_object_identity "$staging/receipts")" = "$receipts_directory_object_identity" ] || { staging_suspect=1; fail staging-identity 'receipt staging root object changed'; }
     [ "$(path_mode "$staging/receipts")" = "$expected_directory_mode" ] || { staging_suspect=1; fail staging-identity 'receipt staging root mode changed'; }
-    [ "$(find "$staging/receipts" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" -eq 9 ] || { staging_suspect=1; fail staging-identity 'receipt staging directory set changed'; }
-    [ "$(find "$staging/receipts" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d ' ')" -eq 9 ] || { staging_suspect=1; fail staging-identity 'receipt staging root has extra entries'; }
-    for case_id in prime-bounded exists unique narrow-domain false-spec linked-extern overflow unique-blocks unique-reach; do
+    [ "$(find "$staging/receipts" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" -eq 10 ] || { staging_suspect=1; fail staging-identity 'receipt staging directory set changed'; }
+    [ "$(find "$staging/receipts" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d ' ')" -eq 10 ] || { staging_suspect=1; fail staging-identity 'receipt staging root has extra entries'; }
+    for case_id in prime-bounded exists unique narrow-domain false-spec linked-extern overflow unique-blocks unique-reach wide-fast-path; do
         receipt_directory=$staging/receipts/$case_id
         receipt_file=$receipt_directory/$case_id.json
         case "$case_id" in
@@ -1186,6 +1197,7 @@ validate_receipt_staging() {
             overflow) expected_directory_object=$overflow_receipt_dir_object; expected_file_object=$overflow_receipt_file_object ;;
             unique-blocks) expected_directory_object=$unique_blocks_receipt_dir_object; expected_file_object=$unique_blocks_receipt_file_object ;;
             unique-reach) expected_directory_object=$unique_reach_receipt_dir_object; expected_file_object=$unique_reach_receipt_file_object ;;
+            wide-fast-path) expected_directory_object=$wide_fast_path_receipt_dir_object; expected_file_object=$wide_fast_path_receipt_file_object ;;
         esac
         [ -d "$receipt_directory" ] && [ ! -L "$receipt_directory" ] || { staging_suspect=1; fail staging-identity 'single receipt directory changed type'; }
         [ "$(path_object_identity "$receipt_directory")" = "$expected_directory_object" ] || { staging_suspect=1; fail staging-identity 'single receipt directory object changed'; }
@@ -1214,9 +1226,11 @@ run_single() {
     overflow_receipt_dir_identity= overflow_receipt_file_identity=
     unique_blocks_receipt_dir_identity= unique_blocks_receipt_file_identity=
     unique_reach_receipt_dir_identity= unique_reach_receipt_file_identity=
+    wide_fast_path_receipt_dir_identity= wide_fast_path_receipt_file_identity=
     overflow_receipt_dir_object= overflow_receipt_file_object=
     unique_blocks_receipt_dir_object= unique_blocks_receipt_file_object=
     unique_reach_receipt_dir_object= unique_reach_receipt_file_object=
+    wide_fast_path_receipt_dir_object= wide_fast_path_receipt_file_object=
     for record in \
         'prime-bounded:rocq_prime_bounded_example.v' \
         'exists:rocq_exists_spec.v' \
@@ -1226,7 +1240,8 @@ run_single() {
         'linked-extern:spec_linked_extern.v' \
         'overflow:spec_overflow_realization.v' \
         'unique-blocks:spec_unique_blocks.v' \
-        'unique-reach:spec_unique_reach_discharge.v'
+        'unique-reach:spec_unique_reach_discharge.v' \
+        'wide-fast-path:spec_wide_fast_path.v'
     do
         case_id=${record%%:*}
         basename=${record#*:}
@@ -1256,6 +1271,7 @@ run_single() {
             overflow) overflow_receipt_dir_identity=$receipt_identity; overflow_receipt_file_identity=$receipt_file_identity; overflow_receipt_dir_object=$receipt_dir_object; overflow_receipt_file_object=$receipt_file_object ;;
             unique-blocks) unique_blocks_receipt_dir_identity=$receipt_identity; unique_blocks_receipt_file_identity=$receipt_file_identity; unique_blocks_receipt_dir_object=$receipt_dir_object; unique_blocks_receipt_file_object=$receipt_file_object ;;
             unique-reach) unique_reach_receipt_dir_identity=$receipt_identity; unique_reach_receipt_file_identity=$receipt_file_identity; unique_reach_receipt_dir_object=$receipt_dir_object; unique_reach_receipt_file_object=$receipt_file_object ;;
+            wide-fast-path) wide_fast_path_receipt_dir_identity=$receipt_identity; wide_fast_path_receipt_file_identity=$receipt_file_identity; wide_fast_path_receipt_dir_object=$receipt_dir_object; wide_fast_path_receipt_file_object=$receipt_file_object ;;
         esac
         assert_identity
     done
@@ -1268,6 +1284,7 @@ run_single() {
     validate_single_receipt overflow "$staging/receipts/overflow" "$overflow_receipt_dir_identity" "$overflow_receipt_file_identity"
     validate_single_receipt unique-blocks "$staging/receipts/unique-blocks" "$unique_blocks_receipt_dir_identity" "$unique_blocks_receipt_file_identity"
     validate_single_receipt unique-reach "$staging/receipts/unique-reach" "$unique_reach_receipt_dir_identity" "$unique_reach_receipt_file_identity"
+    validate_single_receipt wide-fast-path "$staging/receipts/wide-fast-path" "$wide_fast_path_receipt_dir_identity" "$wide_fast_path_receipt_file_identity"
     copy_single_receipts
     verify_exchange
 }

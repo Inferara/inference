@@ -161,8 +161,11 @@ pub const MAX_NAME_LEN: usize = 1024;
 /// an `abort()` that bypasses every `?`. Capping the recursion turns that into
 /// a recoverable [`DecodeError::TreeTooDeep`]. The bound also guards
 /// [`encode`] and the derived `Drop`: no value that round-trips through this
-/// codec is deeper than the cap, and the cap is far below the depth at which a
-/// small (2 MiB) thread stack would be exhausted. The value matches
+/// codec is deeper than the cap. Assertions and terms are budgeted apart, so the
+/// deepest accepted value is an assertion spine at the cap over a term spine at
+/// the cap; validating, encoding and decoding it fits a small (2 MiB) thread
+/// stack even unoptimized, which
+/// `a_tree_at_the_depth_cap_fits_a_two_mebibyte_stack` holds. The value matches
 /// `wasm-to-v`'s `MAX_EXPRESSION_DEPTH`.
 pub const MAX_TREE_DEPTH: usize = 256;
 
@@ -361,6 +364,16 @@ fn validate_assert(
             validate_assert(spec, function, l, depth + 1)?;
             validate_assert(spec, function, r, depth + 1)
         }
+        leaf => validate_assert_leaf(spec, function, leaf),
+    }
+}
+
+/// Validates an assertion that has no assertion beneath it: the ones over
+/// terms. Apart from [`validate_assert`] so that the iterators these arms hold
+/// stay out of the frame the assertion recursion repeats at every level.
+#[inline(never)]
+fn validate_assert_leaf(spec: &str, function: &str, a: &HAssert) -> Result<(), PayloadError> {
+    match a {
         HAssert::TermEq(l, r) => {
             validate_term(spec, function, l, 1)?;
             validate_term(spec, function, r, 1)
@@ -385,6 +398,14 @@ fn validate_assert(
             }
             Ok(())
         }
+        HAssert::True
+        | HAssert::False
+        | HAssert::Not(_)
+        | HAssert::Ex(_)
+        | HAssert::All(_)
+        | HAssert::And(..)
+        | HAssert::Imp(..)
+        | HAssert::Or(..) => Ok(()),
     }
 }
 
@@ -413,13 +434,24 @@ fn validate_term(spec: &str, function: &str, t: &HTerm, depth: usize) -> Result<
             validate_term(spec, function, r, depth + 1)
         }
         HTerm::Cvt(_, operand) => validate_term(spec, function, operand, depth + 1),
-        HTerm::WideRel(_, a, b) => {
-            for t in a.terms().chain(b.terms()) {
-                validate_term(spec, function, t, depth + 1)?;
-            }
-            Ok(())
-        }
+        HTerm::WideRel(_, a, b) => validate_wide_rel(spec, function, a, b, depth),
     }
+}
+
+/// Validates the operands of a 128-bit comparison at `depth`. Apart from
+/// [`validate_term`] for the reason [`validate_assert_leaf`] is apart.
+#[inline(never)]
+fn validate_wide_rel(
+    spec: &str,
+    function: &str,
+    a: &HWideOperand,
+    b: &HWideOperand,
+    depth: usize,
+) -> Result<(), PayloadError> {
+    for t in a.terms().chain(b.terms()) {
+        validate_term(spec, function, t, depth + 1)?;
+    }
+    Ok(())
 }
 
 /// Enforces the name contract on a function symbol referenced within `spec`.
@@ -569,6 +601,12 @@ fn decode_reach_meta(r: &mut Reader) -> Result<ReachMeta, DecodeError> {
     })
 }
 
+// The recursive decoders keep their own frames small. An unoptimized build
+// gives every `match` arm its own stack slots, so a node value held by value in
+// each arm costs the recursion kilobytes a level. Each child is therefore
+// decoded straight into its `Box` by a helper that is never inlined, and the
+// leaves that hold terms by value are decoded in a function of their own.
+// `a_tree_at_the_depth_cap_fits_a_two_mebibyte_stack` holds the result.
 fn decode_assert(r: &mut Reader, symbols: &[String], depth: usize) -> Result<HAssert, DecodeError> {
     if depth > MAX_TREE_DEPTH {
         return Err(DecodeError::TreeTooDeep);
@@ -577,23 +615,42 @@ fn decode_assert(r: &mut Reader, symbols: &[String], depth: usize) -> Result<HAs
     Ok(match tag {
         0x00 => HAssert::True,
         0x01 => HAssert::False,
-        0x02 => HAssert::Not(Box::new(decode_assert(r, symbols, depth + 1)?)),
+        0x02 => HAssert::Not(decode_assert_child(r, symbols, depth)?),
         0x03 => {
-            let lhs = decode_assert(r, symbols, depth + 1)?;
-            let rhs = decode_assert(r, symbols, depth + 1)?;
-            HAssert::And(Box::new(lhs), Box::new(rhs))
+            let lhs = decode_assert_child(r, symbols, depth)?;
+            let rhs = decode_assert_child(r, symbols, depth)?;
+            HAssert::And(lhs, rhs)
         }
         0x04 => {
-            let lhs = decode_assert(r, symbols, depth + 1)?;
-            let rhs = decode_assert(r, symbols, depth + 1)?;
-            HAssert::Imp(Box::new(lhs), Box::new(rhs))
+            let lhs = decode_assert_child(r, symbols, depth)?;
+            let rhs = decode_assert_child(r, symbols, depth)?;
+            HAssert::Imp(lhs, rhs)
         }
         0x05 => {
-            let lhs = decode_assert(r, symbols, depth + 1)?;
-            let rhs = decode_assert(r, symbols, depth + 1)?;
-            HAssert::Or(Box::new(lhs), Box::new(rhs))
+            let lhs = decode_assert_child(r, symbols, depth)?;
+            let rhs = decode_assert_child(r, symbols, depth)?;
+            HAssert::Or(lhs, rhs)
         }
-        0x06 => HAssert::Ex(Box::new(decode_assert(r, symbols, depth + 1)?)),
+        0x06 => HAssert::Ex(decode_assert_child(r, symbols, depth)?),
+        0x0B => HAssert::All(decode_assert_child(r, symbols, depth)?),
+        other => return decode_assert_leaf(other, r, symbols),
+    })
+}
+
+/// Decodes the child of an assertion node at `depth` into its box.
+#[inline(never)]
+fn decode_assert_child(
+    r: &mut Reader,
+    symbols: &[String],
+    depth: usize,
+) -> Result<Box<HAssert>, DecodeError> {
+    decode_assert(r, symbols, depth + 1).map(Box::new)
+}
+
+/// Decodes an assertion that has no assertion beneath it: the ones over terms.
+#[inline(never)]
+fn decode_assert_leaf(tag: u8, r: &mut Reader, symbols: &[String]) -> Result<HAssert, DecodeError> {
+    Ok(match tag {
         0x07 => {
             let lhs = decode_term(r, symbols, 1)?;
             let rhs = decode_term(r, symbols, 1)?;
@@ -608,7 +665,6 @@ fn decode_assert(r: &mut Reader, symbols: &[String], depth: usize) -> Result<HAs
             let f = resolve_symbol(symbols, r.read_u32()?)?;
             HAssert::AppOk(f, decode_args(r, symbols, 1)?)
         }
-        0x0B => HAssert::All(Box::new(decode_assert(r, symbols, depth + 1)?)),
         0x0C => HAssert::WideDef(decode_wide_def(r, symbols)?),
         0x0D => HAssert::WideDiv(decode_wide_div(r, symbols)?),
         other => return Err(DecodeError::UnknownHassertTag(other)),
@@ -631,30 +687,47 @@ fn decode_term(r: &mut Reader, symbols: &[String], depth: usize) -> Result<HTerm
         0x04 => {
             let ty = decode_numtype(r)?;
             let op = decode_binop(r)?;
-            let lhs = decode_term(r, symbols, depth + 1)?;
-            let rhs = decode_term(r, symbols, depth + 1)?;
-            HTerm::Binop(ty, op, Box::new(lhs), Box::new(rhs))
+            let lhs = decode_term_child(r, symbols, depth)?;
+            let rhs = decode_term_child(r, symbols, depth)?;
+            HTerm::Binop(ty, op, lhs, rhs)
         }
         0x05 => {
             let ty = decode_numtype(r)?;
             let op = decode_relop(r)?;
-            let lhs = decode_term(r, symbols, depth + 1)?;
-            let rhs = decode_term(r, symbols, depth + 1)?;
-            HTerm::Relop(ty, op, Box::new(lhs), Box::new(rhs))
+            let lhs = decode_term_child(r, symbols, depth)?;
+            let rhs = decode_term_child(r, symbols, depth)?;
+            HTerm::Relop(ty, op, lhs, rhs)
         }
         0x06 => {
             let op = decode_cvt(r)?;
-            let operand = decode_term(r, symbols, depth + 1)?;
-            HTerm::Cvt(op, Box::new(operand))
+            HTerm::Cvt(op, decode_term_child(r, symbols, depth)?)
         }
-        0x07 => {
-            let op = decode_wide_rel(r)?;
-            let a = decode_wide_operand(r, symbols, depth)?;
-            let b = decode_wide_operand(r, symbols, depth)?;
-            HTerm::WideRel(op, a, b)
-        }
+        0x07 => return decode_wide_rel_term(r, symbols, depth),
         other => return Err(DecodeError::UnknownTermTag(other)),
     })
+}
+
+/// Decodes the child of a term node at `depth` into its box.
+#[inline(never)]
+fn decode_term_child(
+    r: &mut Reader,
+    symbols: &[String],
+    depth: usize,
+) -> Result<Box<HTerm>, DecodeError> {
+    decode_term(r, symbols, depth + 1).map(Box::new)
+}
+
+/// Decodes a 128-bit comparison at `depth`, after its tag.
+#[inline(never)]
+fn decode_wide_rel_term(
+    r: &mut Reader,
+    symbols: &[String],
+    depth: usize,
+) -> Result<HTerm, DecodeError> {
+    let op = decode_wide_rel(r)?;
+    let a = decode_wide_operand(r, symbols, depth)?;
+    let b = decode_wide_operand(r, symbols, depth)?;
+    Ok(HTerm::WideRel(op, a, b))
 }
 
 /// Decodes a 128-bit operand held by a node at `depth`; its terms sit one
@@ -1765,6 +1838,53 @@ mod tests {
     fn accepts_a_tree_at_the_depth_cap() {
         let map = map_of(vec![("s", vec![forall("f", nest(MAX_TREE_DEPTH))])]);
         assert_eq!(decode(&encode(&map)).unwrap(), map);
+    }
+
+    /// The deepest value the codec accepts fits a 2 MiB thread stack, in the
+    /// unoptimized build these tests run in, on every recursive path: an
+    /// assertion spine at the cap whose leaf holds a term spine at the cap, the
+    /// term budget being a fresh one. Each tree is validated, encoded, decoded
+    /// and compared on a thread of exactly that size, so a recursive function
+    /// whose frame grows shows up here as an abort and not as a failure on
+    /// whichever platform has the largest frames.
+    #[test]
+    fn a_tree_at_the_depth_cap_fits_a_two_mebibyte_stack() {
+        const STACK: usize = 2 * 1024 * 1024;
+        type GrowTerm = fn(HTerm) -> HTerm;
+        type GrowAssert = fn(HAssert) -> HAssert;
+        let leaf = || HTerm::LVar(0);
+        let term_spines: [(&str, GrowTerm); 4] = [
+            ("binop", |t| {
+                HTerm::Binop(HNumType::I64, HBinop::Add, Box::new(HTerm::LVar(0)), Box::new(t))
+            }),
+            ("relop", |t| {
+                HTerm::Relop(HNumType::I64, HRelop::Eq, Box::new(t), Box::new(HTerm::LVar(0)))
+            }),
+            ("cvt", |t| HTerm::Cvt(HCvt::WrapI64, Box::new(t))),
+            ("app", |t| HTerm::App(href("g"), vec![t])),
+        ];
+        let assert_spines: [(&str, GrowAssert); 3] = [
+            ("not", |a| HAssert::Not(Box::new(a))),
+            ("and", |a| HAssert::And(Box::new(HAssert::True), Box::new(a))),
+            ("all", |a| HAssert::All(Box::new(a))),
+        ];
+        for (term_name, grow_term) in term_spines {
+            for (assert_name, grow_assert) in assert_spines {
+                let term = (1..MAX_TREE_DEPTH).fold(leaf(), |t, _| grow_term(t));
+                let tree = (1..MAX_TREE_DEPTH)
+                    .fold(HAssert::Defined(term), |a, _| grow_assert(a));
+                let map = map_of(vec![("s", vec![forall("f", tree)])]);
+                let round_trips = std::thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn(move || {
+                        validate(&map).is_ok() && decode(&encode(&map)).as_ref() == Ok(&map)
+                    })
+                    .expect("the thread starts")
+                    .join()
+                    .expect("the thread finishes");
+                assert!(round_trips, "a `{assert_name}` spine over a `{term_name}` spine");
+            }
+        }
     }
 
     #[test]
