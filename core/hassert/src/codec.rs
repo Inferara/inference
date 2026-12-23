@@ -1850,9 +1850,9 @@ mod tests {
     #[test]
     fn a_tree_at_the_depth_cap_fits_a_two_mebibyte_stack() {
         const STACK: usize = 2 * 1024 * 1024;
-        let leaf = || HTerm::LVar(0);
         type GrowTerm = fn(HTerm) -> HTerm;
         type GrowAssert = fn(HAssert) -> HAssert;
+        let leaf = || HTerm::LVar(0);
         let term_spines: [(&str, GrowTerm); 4] = [
             ("binop", |t| {
                 HTerm::Binop(HNumType::I64, HBinop::Add, Box::new(HTerm::LVar(0)), Box::new(t))
