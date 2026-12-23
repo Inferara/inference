@@ -2,9 +2,10 @@
 ///
 /// - A055: `ParamWordsExceeded` — at the `spacewasm` target, the signature code
 ///   generation emits for a function may declare at most 255 four-byte
-///   parameter words: two for `i64` and `u64`, one for every other parameter
-///   type, one for a `self` receiver, and one for the hidden pointer a struct or
-///   array result is written through.
+///   parameter words: two for `i64` and `u64`, four for `i128` and `u128`, one
+///   for every other parameter type, one for a `self` receiver, and one for the
+///   hidden pointer a struct, array or 128-bit integer result is written
+///   through.
 ///
 /// Three groups. The verdicts: every lowering shape at, just under and just over
 /// the limit, and where the finding is reported. The gating: which targets and
@@ -141,6 +142,52 @@ mod analysis_rules_tests {
         }
     }
 
+    /// A 128-bit scalar is counted as the two `i64` values it is passed as,
+    /// four words (#559): 63 of them and three words more is exactly the
+    /// limit, 64 of them is one over, and a 128-bit array is still one word.
+    #[test]
+    fn a055_128_bit_scalars_are_four_words() {
+        for ty in ["i128", "u128"] {
+            let under = format!("pub fn f({}) {{ }}", params("p", ty, 63));
+            assert!(spacewasm_findings(&under).is_empty(), "63 `{ty}` are 252 words");
+            let at = format!("pub fn f({}, a: i64, b: u32) {{ }}", params("p", ty, 63));
+            assert!(
+                spacewasm_findings(&at).is_empty(),
+                "63 `{ty}`, an `i64` and a `u32` are 255"
+            );
+            let one_over = format!("pub fn f({}, a: i64, b: i64) {{ }}", params("p", ty, 63));
+            let (_, words_found) = only_finding(&one_over);
+            assert_eq!(words_found, words(vec![group(ty, 63, 4), group("i64", 2, 2)]));
+            assert_eq!(words_found.total(), 256);
+            let over = format!("pub fn f({}) {{ }}", params("p", ty, 64));
+            let (_, words_found) = only_finding(&over);
+            assert_eq!(words_found, words(vec![group(ty, 64, 4)]));
+            assert_eq!(words_found.total(), 256);
+            let array = format!("pub fn f({}) {{ }}", params("p", &format!("[{ty}; 2]"), 255));
+            assert!(spacewasm_findings(&array).is_empty(), "255 `[{ty}; 2]` are 255 words");
+        }
+        let mixed = format!(
+            "pub fn f({}, {}) {{ }}",
+            params("a", "u128", 32),
+            params("b", "i128", 32)
+        );
+        let (_, words_found) = only_finding(&mixed);
+        assert_eq!(
+            words_found,
+            words(vec![group("u128", 32, 4), group("i128", 32, 4)])
+        );
+        assert_eq!(words_found.total(), 256);
+    }
+
+    /// The limit is the `spacewasm` target's alone: the same 64 `u128`
+    /// parameters are no finding at the default target.
+    #[test]
+    fn a055_128_bit_parameters_are_measured_only_at_spacewasm() {
+        let source = format!("pub fn f({}) {{ }}", params("p", "u128", 64));
+        assert!(a055_at(&type_check(&source), TargetName::Wasm32).is_empty());
+        assert_eq!(spacewasm_findings(&source).len(), 1);
+    }
+
     /// A struct, an array at any nesting and of any element width, and an enum
     /// are each one word: the first two travel as an address, the third as its
     /// tag. A `[i64; 4]` parameter is one word, not two and not eight.
@@ -193,11 +240,12 @@ mod analysis_rules_tests {
         assert_eq!(words_found.total(), 256);
     }
 
-    /// An array result takes the hidden pointer too. An enum result is its tag,
-    /// returned as a value, and a 64-bit or unit result is a result: none of
-    /// the three costs a parameter word.
+    /// An array result takes the hidden pointer too, and so does a 128-bit
+    /// one, which is two words and returned through it. An enum result is its
+    /// tag, returned as a value, and a 64-bit or unit result is a result: none
+    /// of the three costs a parameter word.
     #[test]
-    fn a055_only_a_struct_or_array_result_takes_a_pointer() {
+    fn a055_only_a_struct_array_or_128_bit_result_takes_a_pointer() {
         let list = params("p", "u32", 255);
         let array = format!(
             "pub fn f({list}) -> [i32; 2] {{\n    let a: [i32; 2] = [1, 2];\n    return a;\n}}"
@@ -205,6 +253,13 @@ mod analysis_rules_tests {
         let (_, words_found) = only_finding(&array);
         assert_eq!(words_found.result_pointer.as_deref(), Some("[i32; 2]"));
         assert_eq!(words_found.total(), 256);
+
+        for ty in ["u128", "i128"] {
+            let wide = format!("pub fn f({list}) -> {ty} {{ return 1; }}");
+            let (_, words_found) = only_finding(&wide);
+            assert_eq!(words_found.result_pointer.as_deref(), Some(ty));
+            assert_eq!(words_found.total(), 256);
+        }
 
         for (result, body) in [
             ("Color", "return Color::Red;"),
@@ -836,16 +891,46 @@ mod param_words_differential_tests {
         names
     }
 
+    /// The prefix of the name every routine code generation synthesizes for a
+    /// 128-bit `*`, `/` or `%` carries, and which no function of a program may.
+    const ROUTINE_PREFIX: &str = "__inf_";
+
+    /// The parameter words of every such routine: the two `i64` words of each
+    /// 128-bit operand, and the `i32` address of the caller's staging region.
+    const ROUTINE_PARAM_WORDS: u32 = 9;
+
     /// Compares one conformant program's two readings and returns how many
-    /// functions were compared.
-    fn assert_agrees(label: &str, ctx: &TypedContext, wasm: &[u8]) -> usize {
+    /// source functions were compared and how many routines the module
+    /// carried beside them.
+    ///
+    /// A routine is not a function of the program, so A055 does not count
+    /// one; it is the module's, so the conformance check does. It is set
+    /// apart by its reserved prefix, and its own words are asserted: the
+    /// module must still fit the target with it.
+    fn assert_agrees(label: &str, ctx: &TypedContext, wasm: &[u8]) -> (usize, usize) {
         let counted = counted(ctx);
-        let emitted = emitted(label, wasm);
+        let mut emitted = emitted(label, wasm);
+        let routines: Vec<(String, u32)> = emitted
+            .iter()
+            .filter(|(name, _)| name.starts_with(ROUTINE_PREFIX))
+            .map(|(name, words)| (name.clone(), *words))
+            .collect();
+        emitted.retain(|name, _| !name.starts_with(ROUTINE_PREFIX));
+        for (name, words) in &routines {
+            assert_eq!(
+                *words, ROUTINE_PARAM_WORDS,
+                "{label}: `{name}` takes two 128-bit operands and a result address"
+            );
+        }
+        assert!(
+            counted.keys().all(|name| !name.starts_with(ROUTINE_PREFIX)),
+            "{label}: no function of the program carries the reserved prefix: {counted:?}"
+        );
         assert_eq!(
             counted, emitted,
             "{label}: A055's parameter words must be the words the module declares"
         );
-        emitted.len()
+        (emitted.len(), routines.len())
     }
 
     /// Whether a bare or `::`-qualified type written in `module_path` names a
@@ -886,6 +971,7 @@ mod param_words_differential_tests {
         let imported = if module_path.is_empty() { "" } else { " in an imported file" };
         match &arena[ty].kind {
             TypeNode::Simple(SimpleTypeKind::I64 | SimpleTypeKind::U64) => "64-bit".to_string(),
+            TypeNode::Simple(SimpleTypeKind::I128 | SimpleTypeKind::U128) => "128-bit".to_string(),
             TypeNode::Simple(SimpleTypeKind::Unit) => "unit".to_string(),
             TypeNode::Simple(_) => "32-bit or narrower".to_string(),
             TypeNode::Array { .. } => {
@@ -1062,6 +1148,54 @@ pub fn nothing() {
 pub fn wide_result(a: u64) -> u64 {
     return a;
 }
+
+pub struct Vault {
+    tag: u8;
+    total: u128;
+    parts: [i128; 2];
+
+    pub fn holds(self, a: u128, b: i32) -> bool {
+        return self.total == a;
+    }
+
+    pub fn total_of(self, extra: i128) -> u128 {
+        return self.total;
+    }
+
+    pub fn mint(a: i32) -> i128 {
+        return 1;
+    }
+}
+
+pub fn wide_returned(a: u128, b: i32) -> u128 {
+    return a;
+}
+
+pub fn wide_signed() -> i128 {
+    return -1;
+}
+
+pub fn calls_wide(a: u128) -> bool {
+    return wide_returned(a, 1) == a;
+}
+
+pub fn doubled(a: u128, b: i32, c: i128) -> bool {
+    return a == a;
+}
+
+pub fn wide_compound(v: Vault, xs: [u128; 2], _: i128, grid: [[i128; 2]; 2]) -> i32 {
+    return 0;
+}
+
+pub fn make_vault(a: u128) -> Vault {
+    let v: Vault = Vault { tag: 1, total: a, parts: [0, 0] };
+    return v;
+}
+
+pub fn make_wide_array(a: i128) -> [i128; 2] {
+    let r: [i128; 2] = [a, a];
+    return r;
+}
 ";
         let entry = r"
 use lib::geom;
@@ -1163,6 +1297,9 @@ pub fn there(t: Thing, n: i64) -> Thing {
     fn a055_counts_the_words_code_generation_emits() {
         let mut programs = 0;
         let mut functions = 0;
+        let mut wide_programs = 0;
+        let mut routine_programs = 0;
+        let mut routine_names = BTreeSet::new();
         let mut census = BTreeSet::new();
         for (label, ctx) in corpus_programs() {
             // The rule runs on every program that type-checks — in the editor,
@@ -1171,13 +1308,43 @@ pub fn there(t: Thing, n: i64) -> Thing {
             let Some(wasm) = spacewasm_module(&ctx) else {
                 continue;
             };
-            functions += assert_agrees(&label, &ctx, &wasm);
+            let (compared, routines) = assert_agrees(&label, &ctx, &wasm);
+            functions += compared;
+            routine_programs += usize::from(routines > 0);
+            routine_names.extend(
+                emitted(&label, &wasm)
+                    .into_keys()
+                    .filter(|name| name.starts_with(ROUTINE_PREFIX)),
+            );
             programs += 1;
-            census.extend(shapes(&ctx));
+            let program_shapes = shapes(&ctx);
+            if program_shapes.iter().any(|shape| shape.contains("128-bit")) {
+                wide_programs += 1;
+            }
+            census.extend(program_shapes);
         }
+        // A program code generation refuses is skipped above, as 128-bit ones
+        // all were before their lowering: the two plumbing families and the
+        // `panic_free` parameter shape must now be among those compared.
+        assert!(
+            wide_programs >= 3,
+            "only {wide_programs} corpus programs with a 128-bit signature were compared"
+        );
         assert!(
             programs >= CORPUS_PROGRAM_FLOOR,
             "only {programs} corpus programs built for the target"
+        );
+        // A 128-bit `*`, `/` or `%` makes the module carry a routine the
+        // source does not declare; the corpus must reach all four, so the
+        // exclusion above is exercised rather than assumed.
+        assert!(
+            routine_programs >= 2,
+            "only {routine_programs} corpus programs carried a 128-bit routine"
+        );
+        assert_eq!(
+            routine_names.into_iter().collect::<Vec<_>>(),
+            ["__inf_divmod128_s", "__inf_divmod128_u", "__inf_mul128_s", "__inf_mul128_u"],
+            "the corpus reaches every routine"
         );
         assert!(
             functions >= CORPUS_FUNCTION_FLOOR,
@@ -1220,8 +1387,75 @@ pub fn there(t: Thing, n: i64) -> Thing {
             "qualified enum result",
             "array of 32-bit or narrower result",
             "array of 64-bit result",
+            "128-bit parameter",
+            "array of 128-bit parameter",
+            "array of 128-bit result",
+            "128-bit result",
         ] {
             assert!(census.contains(shape), "no compared signature has a {shape}: {census:?}");
+        }
+    }
+
+    /// A 128-bit parameter is the four words of its two `i64` values in the
+    /// module code generation emits, not only in A055's count: the matrix's
+    /// functions and a signature exactly at the limit, compared by number.
+    #[test]
+    fn a055_counts_a_128_bit_parameter_as_the_four_words_emitted() {
+        let (_, single) = matrix().into_iter().next().expect("the single-file matrix");
+        let wasm = spacewasm_module(&single).expect("the matrix builds for the SpaceWasm target");
+        let emitted = emitted("the single-file matrix", &wasm);
+        for (function, words) in [
+            ("doubled", 4 + 1 + 4),
+            ("wide_compound", 1 + 1 + 4 + 1),
+            ("Vault.holds", 1 + 4 + 1),
+            ("make_vault", 1 + 4),
+            ("make_wide_array", 1 + 4),
+        ] {
+            assert_eq!(emitted.get(function), Some(&words), "{function}: {emitted:?}");
+        }
+        assert_agrees("the single-file matrix", &single, &wasm);
+
+        let at_limit = format!("pub fn f({}, a: u32, b: u32, c: u32) {{ }}", params("p", "u128", 63));
+        let ctx = type_check(try_build_ast(at_limit).expect("parses")).expect("type-checks");
+        let wasm = spacewasm_module(&ctx).expect("63 `u128` and 3 `u32` build");
+        assert_agrees("63 `u128` and 3 `u32`", &ctx, &wasm);
+        assert_eq!(counted(&ctx).get("f"), Some(&255), "exactly the limit");
+    }
+
+    /// A 128-bit result is the one word of its hidden result pointer in the
+    /// module code generation emits, ahead of every declared parameter, for a
+    /// free function, a method and an associated function; the caller that
+    /// receives one through its staging region pays nothing for it. At the
+    /// limit, 254 words and the pointer build and conform.
+    #[test]
+    fn a055_counts_a_128_bit_result_pointer_as_the_word_emitted() {
+        let (_, single) = matrix().into_iter().next().expect("the single-file matrix");
+        let wasm = spacewasm_module(&single).expect("the matrix builds for the SpaceWasm target");
+        let matrix_words = emitted("the single-file matrix", &wasm);
+        for (function, words) in [
+            ("wide_returned", 1 + 4 + 1),
+            ("wide_signed", 1),
+            ("calls_wide", 4),
+            ("Vault.total_of", 1 + 1 + 4),
+            ("Vault.mint", 1 + 1),
+        ] {
+            assert_eq!(matrix_words.get(function), Some(&words), "{function}: {matrix_words:?}");
+        }
+        assert_agrees("the single-file matrix", &single, &wasm);
+
+        for source in [
+            format!("pub fn f({}) -> u128 {{ return 1; }}", params("p", "u32", 254)),
+            format!(
+                "pub fn f({}, a: u32, b: u32) -> i128 {{ return 1; }}",
+                params("p", "u128", 63)
+            ),
+        ] {
+            let ctx = type_check(try_build_ast(source.clone()).expect("parses"))
+                .expect("type-checks");
+            let wasm = spacewasm_module(&ctx).expect("a signature at the limit builds");
+            assert_agrees(&source, &ctx, &wasm);
+            assert_eq!(counted(&ctx).get("f"), Some(&255), "exactly the limit: {source}");
+            assert_eq!(emitted(&source, &wasm).get("f"), Some(&255), "{source}");
         }
     }
 
@@ -1250,6 +1484,18 @@ pub fn there(t: Thing, n: i64) -> Thing {
                  return a;\n}}"
             ),
             format!("pub enum E {{ A, B }}\npub fn f({}) {{ }}", params("p", "E", 300)),
+            format!("pub fn f({}) {{ }}", params("p", "u128", 64)),
+            format!("pub fn f({}, last: i128) {{ }}", params("p", "u32", 252)),
+            format!("pub fn f({}) -> u128 {{ return 1; }}", params("p", "u32", 255)),
+            format!(
+                "pub fn f({}, a: u32, b: u32, c: u32) -> i128 {{ return 1; }}",
+                params("p", "u128", 63)
+            ),
+            format!(
+                "pub struct S {{\n    x: i32;\n    pub fn f(self, {}, w: u128, z: u32) -> i32 {{ \
+                 return self.x; }}\n}}",
+                params("p", "i64", 125)
+            ),
         ];
         for source in &sources {
             let arena = try_build_ast(source.clone()).expect("the shape parses");

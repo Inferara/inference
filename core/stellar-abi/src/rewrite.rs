@@ -31,7 +31,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use inference_target_conformance::check_wasm1;
-use inference_wasm_codegen::{AbiParam, AbiReturn, ExportSignature, stellar_flag_collision};
+use inference_wasm_codegen::{
+    AbiParam, AbiReturn, AbiType, ExportSignature, stellar_flag_collision,
+};
 use wasm_encoder::{Encode, ExportKind, ExportSection, Instruction, Module, RawSection};
 use wasmparser::{
     CompositeInnerType, ExternalKind, ImportSectionReader, Parser, Payload, SubType, TypeRef,
@@ -517,7 +519,11 @@ fn plan_wrappers(
             scalars.push(scalar);
         }
 
-        if let AbiReturn::Sret(ty) = &signature.ret {
+        // A 128-bit result takes the hidden pointer too, but it is a scalar
+        // outside the set, which is what its refusal says.
+        if let AbiReturn::Sret(ty) = &signature.ret
+            && !matches!(ty, AbiType::I128 | AbiType::U128)
+        {
             return Err(StellarAbiError::CompoundReturn {
                 export: entry.name.to_string(),
                 ty: render_type(ty),
@@ -2861,6 +2867,60 @@ mod tests {
                 rewrite(
                     &fixture.build(),
                     &[signature("wide", Vec::new(), AbiReturn::Scalar(ty))],
+                    STELLAR_ENV_PROTOCOL,
+                ),
+                Err(StellarAbiError::UnsupportedReturn {
+                    export: "wide".to_string(),
+                    ty: rendered.to_string(),
+                })
+            );
+        }
+    }
+
+    /// A 128-bit parameter is two `i64` WebAssembly parameters and no `Val`
+    /// scalar, so it is refused by position and type like a 64-bit one.
+    #[test]
+    fn a_128_bit_parameter_is_refused() {
+        for (ty, rendered) in [(AbiType::I128, "i128"), (AbiType::U128, "u128")] {
+            let fixture = Fixture {
+                types: vec![(vec![ValType::I32, ValType::I64, ValType::I64], vec![ValType::I32])],
+                functions: vec![0],
+                bodies: vec![vec![Instruction::I32Const(0), Instruction::End]],
+                exports: vec![("wide", ExportKind::Func, 0)],
+                ..Fixture::default()
+            };
+            assert_eq!(
+                rewrite(
+                    &fixture.build(),
+                    &[signature("wide", vec![AbiType::U32, ty], AbiReturn::Scalar(AbiType::U32))],
+                    STELLAR_ENV_PROTOCOL,
+                ),
+                Err(StellarAbiError::UnsupportedParameter {
+                    export: "wide".to_string(),
+                    position: 2,
+                    ty: rendered.to_string(),
+                })
+            );
+        }
+    }
+
+    /// A 128-bit result travels through the hidden pointer a compound one
+    /// does, but it is a scalar outside the set rather than a compound, and
+    /// is refused as an unsupported return, never as a compound one.
+    #[test]
+    fn a_128_bit_return_is_refused_as_unsupported_not_compound() {
+        for (ty, rendered) in [(AbiType::I128, "i128"), (AbiType::U128, "u128")] {
+            let fixture = Fixture {
+                types: vec![(vec![ValType::I32], Vec::new())],
+                functions: vec![0],
+                bodies: vec![vec![Instruction::End]],
+                exports: vec![("wide", ExportKind::Func, 0)],
+                ..Fixture::default()
+            };
+            assert_eq!(
+                rewrite(
+                    &fixture.build(),
+                    &[signature("wide", Vec::new(), AbiReturn::Sret(ty))],
                     STELLAR_ENV_PROTOCOL,
                 ),
                 Err(StellarAbiError::UnsupportedReturn {

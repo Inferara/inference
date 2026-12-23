@@ -72,7 +72,7 @@
 //! | `TypeQualifiedName`           | `type_qualified_name`            |
 //! | `TypeUnit`                    | `unit_type`                      |
 //! | `TypeBool`                    | `primitive_type` (`bool`)        |
-//! | `TypeI8` … `TypeU64`          | `primitive_type` (`i8` … `u64`)  |
+//! | `TypeI8` … `TypeU128`         | `primitive_type` (`i8` … `u128`) |
 //! | `TypeArray`                   | `array_type`                     |
 //! | `TypeFn`                      | `function_type`                  |
 //! | `UnaryNot`/`UnaryMinus`/`UnaryBitnot` | `prefix_unary_expression` operator variants |
@@ -139,10 +139,12 @@ pub enum SyntaxKind {
     I16Kw,
     I32Kw,
     I64Kw,
+    I128Kw,
     U8Kw,
     U16Kw,
     U32Kw,
     U64Kw,
+    U128Kw,
     BoolKw,
 
     // -- Reserved word (token) --
@@ -263,10 +265,12 @@ pub enum SyntaxKind {
     TypeI16,
     TypeI32,
     TypeI64,
+    TypeI128,
     TypeU8,
     TypeU16,
     TypeU32,
     TypeU64,
+    TypeU128,
     TypeArray,
     TypeFn,
     UnaryNot,
@@ -305,7 +309,7 @@ impl SyntaxKind {
     /// Maps an identifier spelling to its keyword kind, or `None` for a plain
     /// identifier.
     ///
-    /// This covers the language keywords, the nine type keywords, the reserved
+    /// This covers the language keywords, the integer type keywords and `bool`, the reserved
     /// word `unit`, and the `true`/`false`/`self` literals. The reserved
     /// identifiers `constructor`, `proof` and `uzumaki` are intentionally absent:
     /// the grammar treats them as ordinary identifiers, so they fall through to
@@ -343,10 +347,12 @@ impl SyntaxKind {
             "i16" => SyntaxKind::I16Kw,
             "i32" => SyntaxKind::I32Kw,
             "i64" => SyntaxKind::I64Kw,
+            "i128" => SyntaxKind::I128Kw,
             "u8" => SyntaxKind::U8Kw,
             "u16" => SyntaxKind::U16Kw,
             "u32" => SyntaxKind::U32Kw,
             "u64" => SyntaxKind::U64Kw,
+            "u128" => SyntaxKind::U128Kw,
             "bool" => SyntaxKind::BoolKw,
             "unit" => SyntaxKind::UnitKw,
             "true" => SyntaxKind::TrueKw,

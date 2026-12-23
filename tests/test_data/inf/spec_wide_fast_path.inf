@@ -1,0 +1,43 @@
+// The repricing step that motivated 128-bit integers (#559), stated directly
+// over 128-bit values: a position's principal `n0` is charged `9 * a0` per
+// second over `target - from` seconds, and the head of the result — the whole
+// part over `HORIZON` and the remainder below it — must reassemble the charged
+// principal exactly.
+//
+// Every claim holds under the wrapping arithmetic an obligation denotes: the
+// rate is below 2^32 and the span is at most a week, so the charge stays far
+// below 2^128; the charge is at most the principal, so the subtraction does
+// not wrap; and the principal cap 2^96 keeps the whole part inside `u64`.
+const HORIZON: u128 = 4294967296;
+const PRINCIPAL_CAP: u128 = 79228162514264337593543950336;
+const WEEK: u64 = 604800;
+
+spec Repricing {
+  fn fast_path_equals_reprice() forall {
+    let n0: u128 = @;
+    let a0: u64 = @;
+    let from: u64 = @;
+    let target: u64 = @;
+    assume {
+      assert(from <= target);
+      assert(target - from <= WEEK);
+      assert(a0 < 4294967296);
+      assert(n0 < PRINCIPAL_CAP);
+      assert(9 * (a0 as u128) * ((target - from) as u128) <= n0);
+    }
+    let n1: u128 = n0 - 9 * (a0 as u128) * ((target - from) as u128);
+    let whole: u64 = (n1 / HORIZON) as u64;
+    let rem: u32 = (n1 % HORIZON) as u32;
+    assert((whole as u128) * HORIZON + (rem as u128) == n1);
+    assert(n1 <= n0);
+  }
+
+  // The head encoding round-trips every value, with no assumption at all.
+  fn head_round_trip(n: u128) forall {
+    assert(HORIZON * (n / HORIZON) + n % HORIZON == n && n % HORIZON < HORIZON);
+  }
+}
+
+pub fn main() -> i32 {
+  return 0;
+}

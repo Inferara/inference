@@ -202,11 +202,12 @@ fn module_name_reserved_message(name: &str, owner: &ReservedNameOwner, fix_hint:
              file; rename it to `{fix_hint}`"
         ),
         ReservedNameOwner::Contract { library } => {
-            let imported = if owner.is_imported_conditionally() {
-                "the generated Rocq file imports whenever the module carries a reachability \
-                 obligation (the name is reserved either way)"
-            } else {
-                "every generated Rocq file imports"
+            let imported = match owner.import_condition() {
+                Some(condition) => format!(
+                    "the generated Rocq file imports whenever {condition} (the name is reserved \
+                     either way)"
+                ),
+                None => "every generated Rocq file imports".to_string(),
             };
             format!(
                 "the output module name `{name}` is declared by `{library}`, a proof-contract \

@@ -206,7 +206,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.inference",
-          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|bool)\\b"
+          "match": "\\b(i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|bool)\\b"
         },
         {
           "name": "storage.type.unit.inference",

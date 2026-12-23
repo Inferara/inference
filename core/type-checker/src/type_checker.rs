@@ -55,6 +55,7 @@ use inference_ast::nodes::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
+    const_int::ConstInt,
     definition_graph::{self, DefNode, GraphOutcome},
     errors::{
         DedupKind, MIXED_PROVIDER_NOTE, RegistrationKind, TypeCheckError, TypeMismatchContext,
@@ -1590,7 +1591,7 @@ impl TypeChecker {
     ///
     /// Primitive builtin types represented by `TypeNode::Simple(SimpleTypeKind)` are
     /// always valid and require no symbol table lookup. This includes unit, bool,
-    /// and numeric types (i8, i16, i32, i64, u8, u16, u32, u64).
+    /// and numeric types (i8, i16, i32, i64, i128, u8, u16, u32, u64, u128).
     fn validate_type(&mut self, arena: &AstArena, ty_id: TypeId, type_param_names: &[String]) {
         let type_data = &arena[ty_id];
         let location = type_data.location;
@@ -2961,7 +2962,7 @@ impl TypeChecker {
                         }
                         self.push_error(TypeCheckError::InvalidUnaryOperand {
                             operator: UnaryOperatorKind::Neg,
-                            expected_type: "signed integers (i8, i16, i32, i64)",
+                            expected_type: "signed integers (i8, i16, i32, i64, i128)",
                             found_type: expression_type,
                             location,
                         });
@@ -2979,7 +2980,8 @@ impl TypeChecker {
                         }
                         self.push_error(TypeCheckError::InvalidUnaryOperand {
                             operator: UnaryOperatorKind::BitNot,
-                            expected_type: "integers (i8, i16, i32, i64, u8, u16, u32, u64)",
+                            expected_type:
+                                "integers (i8, i16, i32, i64, i128, u8, u16, u32, u64, u128)",
                             found_type: expression_type,
                             location,
                         });
@@ -3043,7 +3045,7 @@ impl TypeChecker {
                 if matches!(op, OperatorKind::Div | OperatorKind::Mod) {
                     let right_expr = &ctx.arena()[right].kind;
                     if let Expr::NumberLiteral { value } = right_expr
-                        && value.parse::<i128>().ok() == Some(0)
+                        && ConstInt::parse(value).is_some_and(ConstInt::is_zero)
                     {
                         self.push_error(TypeCheckError::DivisionByZero {
                             location: ctx.arena()[right].location,

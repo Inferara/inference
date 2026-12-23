@@ -10,8 +10,11 @@
 #     half runs in CI.
 #
 #   wasm-verifier -- PRIVATE. `rocq-stub/wasm_verifier/` mirrors its
-#     `theories/{Assertions,Verifier,Exists}.v`. This half runs only where a
-#     checkout exists, which in practice means a developer machine.
+#     `theories/{Assertions,Verifier,Exists}.v`, and its `Wide.v` mirrors the
+#     four files `Require Import Wide` brings into scope,
+#     `theories/{Wide,WideDivision,WideTerms,WideWords}.v`, read as one. This
+#     half runs only where a checkout exists, which in practice means a
+#     developer machine.
 #
 # `tests/src/rocq_stub_drift.rs` reads the sources AT THE REVISIONS BELOW with
 # `git show`, so a checkout parked on another commit cannot change the verdict.
@@ -26,7 +29,7 @@
 # no longer matches, and the differing names are printed at failure time from
 # the developer's own checkout -- never written here.
 
-revision 2b7d50ded99e3b74bba7fc288bd6e05ab0c367aa
+revision e090e8240485308db62d808d66161de9a9925c5d
 coq-wasm-tag v2.2.0
 coq-wasm-commit 0fd83fa708922721132b6d6737179568d1f1d553
 coq 8.20
@@ -70,3 +73,4 @@ absent-digest Wasm.host c49680a92c5127fde445587f4cb3c5b9d19459dd6083aabf45b8a62d
 absent-digest WasmVerifier.Assertions f8027f6ee86848e970070d5f147818bc5e2d70ee61be1080f48c1d378d212108 31
 absent-digest WasmVerifier.Verifier b44de348cf4f64cead82664559fd97615b79220feacf84a618f00965ed38a6b4 46
 absent-digest WasmVerifier.Exists 0c6505d8290a034cf583ed3e4bb9e92148e82f83f145008fd4b7cb93fb712495 34
+absent-digest WasmVerifier.Wide 6758ebc750425cf161ce065c20bb46748cb69afde9f2a9e445166685f3232d70 488

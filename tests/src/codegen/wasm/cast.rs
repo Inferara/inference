@@ -24,8 +24,9 @@
 #[cfg(test)]
 mod cast_tests {
     use crate::utils::{
-        assert_wasms_modules_equivalence, assert_wat_equivalence, codegen_with_full_config,
-        get_test_file_path, get_test_wasm_path, wasm_codegen,
+        assert_wasms_modules_equivalence, assert_wat_equivalence, checked_indices,
+        codegen_with_full_config, export_index, get_test_file_path, get_test_wasm_path,
+        wasm_codegen,
     };
     use inference_wasm_codegen::{CompilationMode, OptLevel, Target};
     use rustc_hash::FxHashSet;
@@ -159,50 +160,6 @@ mod cast_tests {
             Trap::UnreachableCodeReached,
             "{what} must trap through the guard's `unreachable`, not through the machine"
         );
-    }
-
-    /// The function indices the module's `inference.checked` section lists, or
-    /// `None` when the module carries no such section.
-    pub(super) fn checked_indices(wasm: &[u8]) -> Option<Vec<u32>> {
-        for payload in inf_wasmparser::Parser::new(0).parse_all(wasm) {
-            let inf_wasmparser::Payload::CustomSection(reader) =
-                payload.expect("a generated module parses")
-            else {
-                continue;
-            };
-            if reader.name() != inference_wasm_codegen::CHECKED_SECTION_NAME {
-                continue;
-            }
-            let mut data = inf_wasmparser::BinaryReader::new(reader.data(), 0);
-            let version = data.read_var_u32().expect("a section version");
-            assert_eq!(version, inference_wasm_codegen::CHECKED_SECTION_VERSION);
-            let count = data.read_var_u32().expect("an index count");
-            let indices = (0..count)
-                .map(|_| data.read_var_u32().expect("a function index"))
-                .collect();
-            assert_eq!(data.bytes_remaining(), 0, "trailing bytes in the section");
-            return Some(indices);
-        }
-        None
-    }
-
-    /// The function index each exported function name refers to.
-    pub(super) fn export_index(wasm: &[u8], name: &str) -> u32 {
-        for payload in inf_wasmparser::Parser::new(0).parse_all(wasm) {
-            if let inf_wasmparser::Payload::ExportSection(reader) =
-                payload.expect("a generated module parses")
-            {
-                for export in reader {
-                    let export = export.expect("an export entry");
-                    if export.name == name
-                        && export.kind == inf_wasmparser::ExternalKind::Func
-                    {
-                        return export.index;
-                    }
-                }
-            }
-        }
-        panic!("the module exports no function `{name}`")
     }
 
     /// Validates `wasm` with an unmodified upstream validator at the
@@ -698,10 +655,8 @@ mod cast_tests {
 /// Rust's own integers.
 #[cfg(test)]
 mod cast_matrix {
-    use super::cast_tests::{
-        checked_indices, export_index, guard_trap_shapes, validate_as_wasm_1_0,
-    };
-    use crate::utils::wasm_codegen;
+    use super::cast_tests::{guard_trap_shapes, validate_as_wasm_1_0};
+    use crate::utils::{checked_indices, export_index, wasm_codegen};
     use inference_type_checker::type_info::{CastKind, NumberType};
     use wasmtime::{Engine, Instance, Module, Store, Trap, Val};
 

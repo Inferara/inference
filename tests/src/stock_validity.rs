@@ -42,8 +42,8 @@
 //!   asserts about it. The *merged* artifact is gated by the linked corpus in
 //!   `rocq_typecheck.rs`.
 //!
-//! So the table's split is 44 valid and 9 rejected, where `infc --mode proof`
-//! run over the same directory reaches 37 modules and refuses 16: the seven
+//! So the table's split is 49 valid and 9 rejected, where `infc --mode proof`
+//! run over the same directory reaches 42 modules and refuses 16: the seven
 //! linked fixtures are the difference, in the direction of this gate covering
 //! more rather than less.
 
@@ -410,6 +410,25 @@ mod gate {
             stem: "spec_short_circuit",
             expected: StockValid(ScalarChoice),
             why: "short-circuit operands in assertion position, over drawn scalars",
+        },
+        Fixture {
+            stem: "spec_wide_fast_path",
+            expected: StockValid(ScalarChoice),
+            why: "the 128-bit repricing step and its head round trip: a 128-bit `@` is a \
+                  two-parameter choice run beside scalar draws",
+        },
+        Fixture {
+            stem: "spec_wide_integers",
+            expected: StockValid(AggregateLeaves),
+            why: "128-bit values in every `forall` position — parameters, struct fields, array \
+                  elements, a drawn `[i128; 2]` expanded to four `i64` choices, call arguments \
+                  and nested blocks",
+        },
+        Fixture {
+            stem: "spec_wide_routines",
+            expected: StockValid(ScalarChoice),
+            why: "128-bit products and divisions beside a one-`@` universal body; the \
+                  routines they call follow the specification function",
         },
         Fixture {
             stem: "test_parse_source_file_1",

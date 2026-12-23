@@ -78,6 +78,50 @@ const MAX_LOOP_ITERATIONS: u32 = 64;
 /// budget each remaining loop is analyzed in a single pass instead.
 const STATEMENT_BUDGET: u32 = 100_000;
 
+/// An integer type whose every value an [`Interval`] can hold, which is the
+/// only kind of type the analysis tracks.
+///
+/// [`Interval`]'s bounds are `i128`, so a type whose range does not fit is
+/// never tracked: a local of it is any value of its type, which is sound. The
+/// one way to obtain a `TrackedNumber` is [`TrackedNumber::new`], so a type the
+/// interval cannot represent cannot reach [`Interval::of_type`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct TrackedNumber {
+    number: NumberType,
+    full: Interval,
+}
+
+impl TrackedNumber {
+    /// `number`, when an [`Interval`] holds its whole range.
+    ///
+    /// The 128-bit types are refused by name: `i128`'s range fits an
+    /// `Interval` exactly, but no bound arithmetic on it does, so neither
+    /// 128-bit type is tracked.
+    pub(crate) fn new(number: NumberType) -> Option<Self> {
+        match number {
+            NumberType::I128 | NumberType::U128 => return None,
+            NumberType::I8
+            | NumberType::I16
+            | NumberType::I32
+            | NumberType::I64
+            | NumberType::U8
+            | NumberType::U16
+            | NumberType::U32
+            | NumberType::U64 => {}
+        }
+        let range = number.range();
+        let full = Interval {
+            lo: range.start().to_i128()?,
+            hi: range.end().to_i128()?,
+        };
+        Some(Self { number, full })
+    }
+
+    pub(crate) fn number(self) -> NumberType {
+        self.number
+    }
+}
+
 /// A closed interval of integers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Interval {
@@ -94,12 +138,8 @@ impl Interval {
     }
 
     /// Every value `number` can hold.
-    pub(crate) fn of_type(number: NumberType) -> Self {
-        let range = number.range();
-        Self {
-            lo: *range.start(),
-            hi: *range.end(),
-        }
+    pub(crate) fn of_type(number: TrackedNumber) -> Self {
+        number.full
     }
 
     fn hull(self, other: Self) -> Self {
@@ -191,7 +231,7 @@ pub(crate) fn analyze_body(ctx: &TypedContext, body: BlockId) -> BodyRanges {
 /// An integer local's type and the interval its value lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Tracked {
-    number: NumberType,
+    number: TrackedNumber,
     range: Interval,
 }
 
@@ -409,6 +449,7 @@ fn bit_width(number: NumberType) -> i128 {
         NumberType::I16 | NumberType::U16 => 16,
         NumberType::I32 | NumberType::U32 => 32,
         NumberType::I64 | NumberType::U64 => 64,
+        NumberType::I128 | NumberType::U128 => 128,
     }
 }
 
@@ -692,10 +733,11 @@ impl Interpreter<'_> {
             // the conversion keeps every value the target holds. A checked one
             // traps on the rest, so a run that continues has a value inside the
             // target; a wrapping one can reinterpret them as any value of it.
-            Expr::Cast { expr, .. } => {
-                let operand = self.value_of(*expr, env, mode)?;
-                arithmetic_result(operand, full, mode)
-            }
+            // An operand of an untracked type has no interval, and the
+            // conversion is then any value of the target.
+            Expr::Cast { expr, .. } => self
+                .value_of(*expr, env, mode)
+                .and_then(|operand| arithmetic_result(operand, full, mode)),
             _ => None,
         };
         Some(value.and_then(|value| value.meet(full)).unwrap_or(full))
@@ -809,20 +851,22 @@ impl Interpreter<'_> {
         }
     }
 
-    /// The integer type the type checker recorded at `node`, if it is one.
     /// The exact interval of the integer module constant `expr` names, or
     /// `None` when it names a compound constant or one with no value.
     fn module_const_interval(&self, expr: ExprId) -> Option<Interval> {
         let def_id = self.ctx.module_const_ref(expr)?;
         match self.ctx.module_const_value(def_id)? {
-            ConstValue::Int { value, .. } => Some(Interval::exact(*value)),
+            ConstValue::Int { value, .. } => value.to_i128().map(Interval::exact),
             _ => None,
         }
     }
 
-    fn integer_type_of(&self, node: NodeId) -> Option<NumberType> {
+    /// The integer type the type checker recorded at `node`, when it is one
+    /// the analysis tracks. A type whose range no [`Interval`] holds is left
+    /// untracked, which reads as its whole range everywhere.
+    fn integer_type_of(&self, node: NodeId) -> Option<TrackedNumber> {
         match self.ctx.get_node_typeinfo(node)?.kind {
-            TypeInfoKind::Number(number) => Some(number),
+            TypeInfoKind::Number(number) => TrackedNumber::new(number),
             _ => None,
         }
     }
@@ -835,7 +879,7 @@ fn binary_value(
     op: &OperatorKind,
     left: Interval,
     right: Interval,
-    number: NumberType,
+    number: TrackedNumber,
     mode: ArithMode,
 ) -> Option<Interval> {
     let full = Interval::of_type(number);
@@ -895,7 +939,7 @@ fn binary_value(
         OperatorKind::Shr if left.lo >= 0 => {
             let count = right
                 .singleton()
-                .filter(|count| (0..bit_width(number)).contains(count))?;
+                .filter(|count| (0..bit_width(number.number())).contains(count))?;
             let count = u32::try_from(count).ok()?;
             Some(Interval {
                 lo: left.lo >> count,
@@ -914,9 +958,56 @@ mod tests {
         Interval { lo, hi }
     }
 
+    fn tracked_number(number: NumberType) -> TrackedNumber {
+        TrackedNumber::new(number).unwrap()
+    }
+
+    /// Every integer type up to 64 bits fits an [`Interval`], and the interval
+    /// a tracked type starts from is exactly the type's range. The two 128-bit
+    /// types are not tracked, `i128` included although its range would fit,
+    /// because no bound arithmetic on it does.
+    #[test]
+    fn every_number_type_is_tracked_at_its_whole_range() {
+        assert_eq!(NumberType::ALL.len(), 10);
+        let mut tracked_count = 0;
+        for &number in NumberType::ALL {
+            if number.bits() == 128 {
+                assert!(
+                    TrackedNumber::new(number).is_none(),
+                    "{} must not be tracked",
+                    number.as_str()
+                );
+                continue;
+            }
+            tracked_count += 1;
+            let tracked = TrackedNumber::new(number)
+                .unwrap_or_else(|| panic!("{} must be tracked", number.as_str()));
+            assert_eq!(tracked.number(), number);
+            let range = number.range();
+            let full = Interval::of_type(tracked);
+            assert_eq!(
+                (Some(full.lo), Some(full.hi)),
+                (range.start().to_i128(), range.end().to_i128()),
+                "{}",
+                number.as_str()
+            );
+        }
+        assert_eq!(tracked_count, 8);
+        assert_eq!(TrackedNumber::new(NumberType::I128), None);
+        assert_eq!(TrackedNumber::new(NumberType::U128), None);
+        assert_eq!(
+            Interval::of_type(tracked_number(NumberType::U64)),
+            iv(0, i128::from(u64::MAX))
+        );
+        assert_eq!(
+            Interval::of_type(tracked_number(NumberType::I64)),
+            iv(i128::from(i64::MIN), i128::from(i64::MAX))
+        );
+    }
+
     #[test]
     fn checked_arithmetic_keeps_the_runs_that_do_not_trap() {
-        let full = Interval::of_type(NumberType::I8);
+        let full = Interval::of_type(tracked_number(NumberType::I8));
         assert_eq!(
             arithmetic_result(iv(100, 200), full, ArithMode::Checked),
             Some(iv(100, 127))
@@ -929,7 +1020,7 @@ mod tests {
 
     #[test]
     fn wrapping_arithmetic_that_can_leave_the_type_is_any_value() {
-        let full = Interval::of_type(NumberType::I8);
+        let full = Interval::of_type(tracked_number(NumberType::I8));
         assert_eq!(
             arithmetic_result(iv(100, 128), full, ArithMode::Wrapping),
             Some(full)
@@ -946,7 +1037,7 @@ mod tests {
             &OperatorKind::Div,
             iv(-7, 9),
             iv(2, 3),
-            NumberType::I32,
+            tracked_number(NumberType::I32),
             ArithMode::Checked,
         );
         assert_eq!(v, Some(iv(-3, 4)));
@@ -954,7 +1045,7 @@ mod tests {
             &OperatorKind::Div,
             iv(1, 9),
             iv(0, 3),
-            NumberType::I32,
+            tracked_number(NumberType::I32),
             ArithMode::Checked,
         );
         assert_eq!(unknown, None);
@@ -967,7 +1058,7 @@ mod tests {
                 &OperatorKind::Mod,
                 left,
                 iv(8, 8),
-                NumberType::I32,
+                tracked_number(NumberType::I32),
                 ArithMode::Checked,
             )
         };
@@ -982,7 +1073,7 @@ mod tests {
             &OperatorKind::BitAnd,
             iv(-50, 50),
             iv(7, 7),
-            NumberType::I32,
+            tracked_number(NumberType::I32),
             ArithMode::Checked,
         );
         assert_eq!(v, Some(iv(0, 7)));
@@ -990,7 +1081,7 @@ mod tests {
             &OperatorKind::BitAnd,
             iv(-50, 50),
             iv(-8, 7),
-            NumberType::I32,
+            tracked_number(NumberType::I32),
             ArithMode::Checked,
         );
         assert_eq!(unknown, None);
@@ -1002,7 +1093,7 @@ mod tests {
             &OperatorKind::Shr,
             iv(0, 255),
             iv(4, 4),
-            NumberType::U8,
+            tracked_number(NumberType::U8),
             ArithMode::Checked,
         );
         assert_eq!(v, Some(iv(0, 15)));
@@ -1010,7 +1101,7 @@ mod tests {
             &OperatorKind::Shr,
             iv(0, 255),
             iv(8, 8),
-            NumberType::U8,
+            tracked_number(NumberType::U8),
             ArithMode::Checked,
         );
         assert_eq!(out_of_width, None);
@@ -1052,7 +1143,7 @@ mod tests {
     #[test]
     fn widening_sends_a_moving_bound_to_its_type_limit() {
         let tracked = |lo, hi| Tracked {
-            number: NumberType::I32,
+            number: tracked_number(NumberType::I32),
             range: iv(lo, hi),
         };
         let old: Env = [("i".to_string(), tracked(0, 0))].into_iter().collect();
@@ -1064,7 +1155,7 @@ mod tests {
     #[test]
     fn a_name_one_side_does_not_know_is_dropped_by_join() {
         let tracked = Tracked {
-            number: NumberType::I32,
+            number: tracked_number(NumberType::I32),
             range: iv(0, 3),
         };
         let a: Env = [("i".to_string(), tracked), ("j".to_string(), tracked)]

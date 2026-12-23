@@ -847,10 +847,12 @@ pub(crate) fn parse_simple_type(type_name: &str) -> Option<SimpleTypeKind> {
         "i16" => Some(SimpleTypeKind::I16),
         "i32" => Some(SimpleTypeKind::I32),
         "i64" => Some(SimpleTypeKind::I64),
+        "i128" => Some(SimpleTypeKind::I128),
         "u8" => Some(SimpleTypeKind::U8),
         "u16" => Some(SimpleTypeKind::U16),
         "u32" => Some(SimpleTypeKind::U32),
         "u64" => Some(SimpleTypeKind::U64),
+        "u128" => Some(SimpleTypeKind::U128),
         _ => None,
     }
 }
@@ -1488,4 +1490,46 @@ pub(crate) fn try_codegen_no_analysis(
     source_code: &str,
 ) -> Result<inference_wasm_codegen::CodegenOutput, String> {
     try_codegen_impl(source_code, AnalysisMode::Skip)
+}
+
+/// The function indices the module's `inference.checked` section lists, or
+/// `None` when the module carries no such section.
+pub(crate) fn checked_indices(wasm: &[u8]) -> Option<Vec<u32>> {
+    for payload in inf_wasmparser::Parser::new(0).parse_all(wasm) {
+        let inf_wasmparser::Payload::CustomSection(reader) =
+            payload.expect("a generated module parses")
+        else {
+            continue;
+        };
+        if reader.name() != inference_wasm_codegen::CHECKED_SECTION_NAME {
+            continue;
+        }
+        let mut data = inf_wasmparser::BinaryReader::new(reader.data(), 0);
+        let version = data.read_var_u32().expect("a section version");
+        assert_eq!(version, inference_wasm_codegen::CHECKED_SECTION_VERSION);
+        let count = data.read_var_u32().expect("an index count");
+        let indices = (0..count)
+            .map(|_| data.read_var_u32().expect("a function index"))
+            .collect();
+        assert_eq!(data.bytes_remaining(), 0, "trailing bytes in the section");
+        return Some(indices);
+    }
+    None
+}
+
+/// The function index the exported function `name` refers to.
+pub(crate) fn export_index(wasm: &[u8], name: &str) -> u32 {
+    for payload in inf_wasmparser::Parser::new(0).parse_all(wasm) {
+        if let inf_wasmparser::Payload::ExportSection(reader) =
+            payload.expect("a generated module parses")
+        {
+            for export in reader {
+                let export = export.expect("an export entry");
+                if export.name == name && export.kind == inf_wasmparser::ExternalKind::Func {
+                    return export.index;
+                }
+            }
+        }
+    }
+    panic!("the module exports no function `{name}`")
 }

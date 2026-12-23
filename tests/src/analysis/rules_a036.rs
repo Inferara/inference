@@ -779,6 +779,49 @@ mod analysis_rules_tests {
                     return c.bump();
                 }
             "#,
+            // A call returning a 128-bit integer stages its result in the
+            // caller's frame, alone and after slots of awkward alignment.
+            r#"
+                fn g(x: u128) -> u128 { return ~x; }
+                fn h(x: i128) -> i128 { return x; }
+                struct Odd { a: u8; b: u16; c: u8; }
+                fn only(x: u128) -> bool { return g(x) == g(g(x)); }
+                fn after(x: i128) -> bool {
+                    let o: Odd = Odd { a: 1, b: 2, c: 3 };
+                    let t: [u8; 5] = [1, 2, 3, 4, 5];
+                    if t[0] == o.a { return h(x) == x; }
+                    return false;
+                }
+            "#,
+            // A 128-bit `*` stages its 16-byte product, and a `/` or `%` its
+            // 32 bytes of quotient and remainder, in the caller's frame: alone,
+            // mixed with each other and with a 128-bit-returning call, inside a
+            // loop and a method, and after slots of awkward alignment.
+            r#"
+                fn g(x: u128) -> u128 { return x * x; }
+                struct Odd { a: u8; b: u16; c: u8; }
+                struct Acc { w: i128;
+                    fn split(self, d: i128) -> i128 { return self.w % d; }
+                }
+                fn mul_only(a: u128, b: u128) -> bool { return a * b == a; }
+                fn div_only(a: i128, b: i128) -> bool { return a / b == a; }
+                fn rem_only(a: u128, b: u128) -> bool { return a % b == a; }
+                fn both(a: u128, b: u128) -> bool { return a * b == a / b; }
+                fn with_call(a: u128, b: u128) -> bool { return g(a) % b == a * g(b); }
+                fn looped(a: i128, n: i32) -> i128 {
+                    let mut r: i128 = 1;
+                    let mut k: i32 = 0;
+                    loop k < n { r = r * a; k = k + 1; }
+                    return r / a;
+                }
+                fn after(a: i128, b: i128) -> bool {
+                    let o: Odd = Odd { a: 1, b: 2, c: 3 };
+                    let t: [u8; 5] = [1, 2, 3, 4, 5];
+                    if t[0] == o.a { return a % b == a * b; }
+                    return false;
+                }
+                fn method(a: i128, b: i128) -> i128 { let x: Acc = Acc { w: a }; return x.split(b); }
+            "#,
             // if/else branches (codegen and estimate both max the arms).
             r#"
                 fn branchy(n: i32) -> i32 {
@@ -858,6 +901,10 @@ mod analysis_rules_tests {
                 if real_bytes > 0 {
                     saw_nonzero_real_frame = true;
                 }
+                assert!(
+                    !key.to_string().starts_with("__inf_"),
+                    "a synthesized 128-bit routine has no frame and no entry, found `{key}` in:\n{src}"
+                );
                 assert!(
                     estimate.contains_key(key),
                     "analysis estimate is missing a frame entry for fn `{key}` that codegen emitted in source:\n{src}"
@@ -1516,6 +1563,251 @@ mod analysis_rules_tests {
             "the heavy spec chain must be detected despite the same-folded sibling, got: {msg}"
         );
         assert_eq!(diag.rule_id(), "A036");
+    }
+
+    /// The analysis's frame estimate for the free function `f` in `source`.
+    fn estimated_frame_of_f(source: &str) -> u32 {
+        let ctx = type_check(source);
+        inference_analysis::estimate_frame_sizes(&ctx)
+            .iter()
+            .find(|(key, _)| key.to_string() == "f")
+            .map(|(_, &bytes)| bytes)
+            .expect("the estimate has a frame for `f`")
+    }
+
+    /// The frame code generation emits for the free function `f` in `source`.
+    fn real_frame_of_f(source: &str) -> u32 {
+        codegen_output_no_analysis(source)
+            .frame_sizes()
+            .iter()
+            .find(|(key, _)| key.to_string() == "f")
+            .map(|(_, &bytes)| bytes)
+            .expect("code generation emits a frame for `f`")
+    }
+
+    /// A 128-bit element is 16 bytes in the frame estimate and in the frame
+    /// code generation emits, twice an `i64`, and a struct field of one aligns
+    /// like an `i64` does, at 8 (#559). The estimate is an upper bound on the
+    /// emitted frame, and a 128-bit array's frame is exactly its bytes.
+    #[test]
+    fn a036_a_128_bit_slot_is_sixteen_bytes_aligned_at_eight() {
+        let array = |ty: &str| {
+            format!("fn f() {{ forall {{ let arr: [{ty}; 1000] = @; }} }}")
+        };
+        for (wide, narrow) in [("u128", "u64"), ("i128", "i64")] {
+            let (estimate, real) = (estimated_frame_of_f(&array(wide)), real_frame_of_f(&array(wide)));
+            assert!(estimate >= real, "`{wide}`: estimate {estimate} under the emitted {real}");
+            assert_eq!(real, 16_000, "1000 `{wide}` elements are 16000 emitted bytes");
+            assert_eq!(
+                real - real_frame_of_f(&array(narrow)),
+                8000,
+                "1000 `{wide}` elements take 8000 bytes more than 1000 `{narrow}`"
+            );
+        }
+        let wide = "struct S { a: u8; b: u128; }\n\
+                    pub fn f(x: u128) -> bool { let s: S = S { a: 1, b: x }; return s.b == x; }";
+        let split = "struct S { a: u8; b: u64; c: u64; }\n\
+                     pub fn f(x: u64) -> bool { let s: S = S { a: 1, b: x, c: 3 }; return s.b == x; }";
+        assert_eq!(
+            real_frame_of_f(wide),
+            real_frame_of_f(split),
+            "a `u128` after a `u8` lays out as two `u64`s do: aligned at 8, not 16"
+        );
+        assert!(estimated_frame_of_f(wide) >= real_frame_of_f(wide));
+    }
+
+    /// The programs whose `f` calls a function returning a 128-bit integer, as
+    /// `(with the call, the same body without it)`: one call, many calls,
+    /// calls nested in `if`, `loop` and `assert` conditions and in literals,
+    /// and slots of awkward alignment ahead of the staging region. Without
+    /// the call, each `g(..)` is its argument.
+    fn wide_result_programs() -> Vec<(String, String)> {
+        let mut programs = Vec::new();
+        for ty in ["u128", "i128"] {
+            let prelude = format!(
+                "fn g(x: {ty}) -> {ty} {{ return ~x; }}\n\
+                 struct Odd {{ a: u8; b: u16; c: u8; }}\n\
+                 struct Wide {{ t: u8; w: {ty}; }}\n"
+            );
+            for body in [
+                "fn f(x: T) -> bool { return g(x) == x; }",
+                "fn f(x: T) -> bool { return (g(x) & g(~x)) == g(g(x)); }",
+                "fn f(x: T, n: i32) -> i32 { let mut k: i32 = 0; loop k < n { if g(x) == x { k = k + 2; } k = k + 1; } return k; }",
+                "fn f(x: T) -> i32 { assert(g(x) != x); return 1; }",
+                "fn f(x: T) -> bool { let a: [T; 2] = [g(x), x]; let s: Wide = Wide { t: 1, w: g(x) }; return a[0] == s.w; }",
+                "fn f(x: T) -> bool { let o: Odd = Odd { a: 1, b: 2, c: 3 }; let t: [u8; 5] = [1, 2, 3, 4, 5]; return g(x) == x; }",
+                "fn f(x: T) -> bool { let t: [u8; 3] = [1, 2, 3]; if t[0] == 1 { let o: Odd = Odd { a: 1, b: 2, c: 3 }; return g(x) == x; } return false; }",
+                "fn f(x: T) -> bool { let v: [T; 3] = [x, x, x]; let o: Odd = Odd { a: 1, b: 2, c: 3 }; return g(v[1]) == x; }",
+            ] {
+                let with = format!("{prelude}{}", body.replace('T', ty));
+                let without = with
+                    .replace("g(g(x))", "x")
+                    .replace("g(~x)", "~x")
+                    .replace("g(x)", "x")
+                    .replace("g(v[1])", "v[1]");
+                assert_eq!(
+                    without.matches("g(").count(),
+                    1,
+                    "only the definition is left: {without}"
+                );
+                programs.push((with, without));
+            }
+        }
+        programs
+    }
+
+    /// A call to a function returning a 128-bit integer gives its caller a
+    /// 16-byte staging region, which the estimate charges: wherever the call
+    /// sits and however many calls there are, the estimate is at least the
+    /// emitted frame, the emitted frame is at least 16 bytes larger than the
+    /// same body's without the call, and the estimate grew with it. A
+    /// function whose only frame demand is the call has a frame on both sides,
+    /// so an estimate that ignored the call would read 0 against 16.
+    #[test]
+    fn a036_charges_the_128_bit_result_staging_region() {
+        for (with, without) in wide_result_programs() {
+            let (estimate, real) = (estimated_frame_of_f(&with), real_frame_of_f(&with));
+            let (estimate_before, real_before) =
+                (estimated_frame_of_f(&without), real_frame_of_f(&without));
+            assert!(estimate >= real, "estimate {estimate} under the emitted {real}:\n{with}");
+            assert!(
+                real >= real_before + 16,
+                "the region is 16 bytes: {real_before} without the call, {real} with it:\n{with}"
+            );
+            assert!(
+                estimate >= estimate_before + 16,
+                "the estimate charges the region: {estimate_before} without the call, \
+                 {estimate} with it:\n{with}"
+            );
+            if real_before == 0 {
+                assert_eq!(real, 16, "the region alone is the frame:\n{with}");
+                assert_eq!(estimate_before, 0, "no frame without the call:\n{without}");
+                assert!(estimate >= 16, "the region alone is charged:\n{with}");
+            }
+        }
+        let only = "fn g(x: u128) -> u128 { return x; }\nfn f(x: u128) -> bool { return g(x) == x; }";
+        assert_eq!(real_frame_of_f(only), 16);
+        assert_eq!(estimated_frame_of_f(only), 32, "16 bytes and 7 of padding, rounded to 16");
+    }
+
+    /// A 128-bit `*` gives its function the same 16-byte staging region a
+    /// 128-bit-returning call does, and a `/` or `%` a 32-byte one, which holds
+    /// the quotient and the remainder the division routine stores together.
+    /// The region is one per function, sized to its largest user, not one per
+    /// operator: a body with both kinds has 32 bytes, as does a body with many
+    /// divisions. The estimate charges each region with its padding, so it is
+    /// an upper bound wherever the region sits, and grows with the region.
+    #[test]
+    fn a036_charges_the_128_bit_operator_staging_region() {
+        for ty in ["u128", "i128"] {
+            let prelude = format!(
+                "fn g(x: {ty}) -> {ty} {{ return ~x; }}\n\
+                 struct Odd {{ a: u8; b: u16; c: u8; }}\n"
+            );
+            for (body, region) in [
+                ("fn f(a: T, b: T) -> bool { return a * b == a; }", 16),
+                ("fn f(a: T, b: T) -> bool { return a / b == a; }", 32),
+                ("fn f(a: T, b: T) -> bool { return a % b == a; }", 32),
+                ("fn f(a: T, b: T) -> bool { return (a * b) * (a * b) == a; }", 16),
+                ("fn f(a: T, b: T) -> bool { return (a / b) % (b / a) == a; }", 32),
+                ("fn f(a: T, b: T) -> bool { return a * b == a % b; }", 32),
+                ("fn f(a: T, b: T) -> bool { return g(a) == a * b; }", 16),
+                ("fn f(a: T, b: T) -> bool { return g(a) == a / b; }", 32),
+                ("fn f(a: T, n: i32) -> T { let mut r: T = a; let mut k: i32 = 0; loop k < n { r = r % a; k = k + 1; } return r; }", 32),
+                ("fn f(a: T, b: T) -> bool { let o: Odd = Odd { a: 1, b: 2, c: 3 }; let t: [u8; 5] = [1, 2, 3, 4, 5]; return a * b == a; }", 16),
+                ("fn f(a: T, b: T) -> bool { let o: Odd = Odd { a: 1, b: 2, c: 3 }; let t: [u8; 5] = [1, 2, 3, 4, 5]; return a / b == a; }", 32),
+            ] {
+                let with = format!("{prelude}{}", body.replace('T', ty));
+                let without = with
+                    .replace("(a * b) * (a * b)", "((a ^ b) ^ (a ^ b))")
+                    .replace("(a / b) % (b / a)", "((a ^ b) ^ (b ^ a))")
+                    .replace("a * b", "(a ^ b)")
+                    .replace("a / b", "(a ^ b)")
+                    .replace("a % b", "(a ^ b)")
+                    .replace("g(a)", "a")
+                    .replace("r % a", "(r ^ a)");
+                assert!(
+                    !without.contains(" * ") && !without.contains(" / ") && !without.contains(" % "),
+                    "the control applies no 128-bit `*`, `/` or `%`: {without}"
+                );
+                let (estimate, real) = (estimated_frame_of_f(&with), real_frame_of_f(&with));
+                let (estimate_before, real_before) =
+                    (estimated_frame_of_f(&without), real_frame_of_f(&without));
+                assert!(estimate >= real, "estimate {estimate} under the emitted {real}:\n{with}");
+                assert!(
+                    real >= real_before + region,
+                    "the region is {region} bytes: {real_before} without it, {real} with it:\n{with}"
+                );
+                assert!(
+                    estimate >= estimate_before + region,
+                    "the estimate charges the region: {estimate_before} without it, {estimate} \
+                     with it:\n{with}"
+                );
+                if real_before == 0 {
+                    assert_eq!(real, region, "the region alone is the frame:\n{with}");
+                }
+            }
+        }
+        for (source, real, estimate) in [
+            ("fn f(a: u128, b: u128) -> bool { return a * b == a; }", 16, 32),
+            ("fn f(a: u128, b: u128) -> bool { return a / b == a; }", 32, 48),
+            ("fn f(a: i128, b: i128) -> bool { return a % b == a * b; }", 32, 48),
+        ] {
+            assert_eq!(real_frame_of_f(source), real, "{source}");
+            assert_eq!(
+                estimated_frame_of_f(source),
+                estimate,
+                "the region and 7 bytes of padding, rounded to 16: {source}"
+            );
+        }
+    }
+
+    /// A function that returns a 128-bit integer stores it through its
+    /// caller's pointer and has no frame of its own for it, and a function
+    /// that only holds 128-bit locals has none either: both sides say 0.
+    #[test]
+    fn a036_charges_nothing_for_a_128_bit_result_or_local_alone() {
+        for source in [
+            "fn f(x: u128) -> u128 { return ~x; }",
+            "fn f(x: i128) -> bool { let y: i128 = ~x; return y == x; }",
+            "fn g(x: u128) -> u128 { return x; }\nfn f(x: u128) -> u128 { return x; }",
+        ] {
+            assert_eq!(real_frame_of_f(source), 0, "{source}");
+            assert_eq!(estimated_frame_of_f(source), 0, "{source}");
+        }
+    }
+
+    /// The staging region counts against the budget along a chain: each
+    /// function holding an array just under half the stack and calling a
+    /// 128-bit-returning function on the way is over the budget, the same
+    /// chain without the calls is not.
+    #[test]
+    fn a036_the_staging_region_counts_against_the_budget() {
+        let chain = |call: &str| {
+            format!(
+                "fn g(x: u128) -> u128 {{ return x; }}\n\
+                 fn a(x: u128) -> bool {{ forall {{ let p: [u8; 32744] = @; }} return {call} == x; }}\n\
+                 fn b(x: u128) -> bool {{ forall {{ let q: [u8; 32744] = @; }} if a(x) {{ return {call} == x; }} return false; }}"
+            )
+        };
+        assert!(!has_stack_depth_exceeded(&chain("x")), "two frames of 32744 bytes fit");
+        assert!(has_stack_depth_exceeded(&chain("g(x)")), "two staging regions more do not");
+    }
+
+    /// A chain whose frames hold 128-bit arrays is measured at 16 bytes an
+    /// element: 2 * 2100 `u128` (67,200 bytes) is over the default 64 KB
+    /// budget where the same count of `u64` (33,600 bytes) is not.
+    #[test]
+    fn a036_a_128_bit_array_counts_its_full_width_against_the_budget() {
+        let chain = |ty: &str| {
+            format!(
+                "fn a() -> i32 {{ forall {{ let x: [{ty}; 2100] = @; }} return b(); }}\n\
+                 fn b() -> i32 {{ forall {{ let y: [{ty}; 2100] = @; }} return 0; }}"
+            )
+        };
+        assert!(has_stack_depth_exceeded(&chain("u128")), "u128");
+        assert!(has_stack_depth_exceeded(&chain("i128")), "i128");
+        assert!(!has_stack_depth_exceeded(&chain("u64")), "u64");
     }
 }
 

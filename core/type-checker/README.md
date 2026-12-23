@@ -84,8 +84,8 @@ Primitive types are represented in the AST using `Type::Simple(SimpleTypeKind)`,
 
 ```rust
 // Numeric types
-i8, i16, i32, i64     // Signed integers
-u8, u16, u32, u64     // Unsigned integers
+i8, i16, i32, i64, i128     // Signed integers
+u8, u16, u32, u64, u128     // Unsigned integers
 
 // Other primitives
 bool                   // Boolean
@@ -177,6 +177,10 @@ fn operators() {
     // Unary operators
     let neg = -a;         // Negation (signed integers only)
     let bitnot = ~b;      // Bitwise NOT
+
+    // Conversion (between integer types only; there is no implicit widening)
+    let big: u128 = 5;
+    let small: i32 = big as i32;   // Narrowing: traps at run time if the value does not fit
 
     // Logical operators (require bool)
     let x: bool = true;
@@ -356,7 +360,7 @@ Test organization:
 
 **Type System Features**:
 - Full support for primitive types using efficient `SimpleTypeKind` enum representation
-- Primitive types (bool, the unit type `()`, i8-i64, u8-u64) without heap allocation
+- Primitive types (bool, the unit type `()`, i8-i128, u8-u128) without heap allocation
 - Array types with fixed sizes and element type checking
 - Struct types with field visibility and member access validation
 - Enum types with variant access validation
@@ -368,6 +372,7 @@ Test organization:
 - Logical operators: `&&`, `||`, `!`
 - Bitwise operators: `&`, `|`, `^`, `<<`, `>>`, `~`
 - Unary operators: `-` (signed integers), `!` (boolean), `~` (all integers)
+- Conversion: `expr as T` between two different integer types
 
 **Visibility and Access Control**:
 - Comprehensive visibility support for functions, structs, enums, and constants

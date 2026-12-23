@@ -429,4 +429,28 @@ mod analysis_rules_tests {
     // struct-like and refuses the missing slot) and mirroring A038's predicate;
     // its enum-exemption branch is covered by
     // `a039_enum_uzumaki_argument_accepted`.
+
+    /// The rule ids of every error the analysis reports for `source`.
+    fn wide_rule_ids(source: &str) -> Vec<&'static str> {
+        match analyze(source) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors.errors().iter().map(AnalysisDiagnostic::rule_id).collect(),
+        }
+    }
+
+    /// A 128-bit `@` argument is a scalar argument, not a struct one, so it is
+    /// not A039 (#559); a struct holding a 128-bit field is the control.
+    #[test]
+    fn a039_a_128_bit_draw_argument_is_a_scalar_argument() {
+        for ty in ["u128", "i128"] {
+            let scalar = format!(
+                "fn take(a: i32, x: {ty}) -> bool {{ return x == x; }} fn main() -> i32 {{ forall {{ let b: bool = take(1, @); }} return 0; }}"
+            );
+            assert!(!has_a039(&scalar), "`{ty}`: {:?}", wide_rule_ids(&scalar));
+            let compound = format!(
+                "struct S {{ w: {ty}; }} fn take(s: S) -> bool {{ return true; }} fn main() -> i32 {{ forall {{ let b: bool = take(@); }} return 0; }}"
+            );
+            assert!(has_a039(&compound), "control `{ty}`: {:?}", wide_rule_ids(&compound));
+        }
+    }
 }

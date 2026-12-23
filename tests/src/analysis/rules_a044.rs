@@ -300,6 +300,65 @@ mod analysis_rules_tests {
         );
     }
 
+    /// Whether `source` reports a literal out of range (A022).
+    fn has_a022(source: &str) -> bool {
+        match analyze(source) {
+            Ok(_) => false,
+            Err(errors) => errors
+                .errors()
+                .iter()
+                .any(|e| matches!(e, AnalysisDiagnostic::LiteralOutOfRange { .. })),
+        }
+    }
+
+    /// A count of `2^127` is past every `i32`, so A022 reports the literal, and
+    /// it is also a value the analysis reads exactly, so A044 reports the shift
+    /// as well. Each finding is true of its own subject: the literal does not
+    /// fit the operand type, and the count is not below the operand's width.
+    #[test]
+    fn a044_count_of_two_to_the_127_reported_alongside_a022() {
+        let source = wrap("x << 170141183460469231731687303715884105728");
+        assert!(has_a022(&source), "a count of 2^127 does not fit `i32`");
+        assert_eq!(
+            count_a044(&source),
+            1,
+            "a count of 2^127 is read exactly and is out of range for `i32`"
+        );
+        let diag = a044_diag(&source);
+        assert!(
+            matches!(
+                &diag,
+                AnalysisDiagnostic::ShiftCountOutOfRange { value, type_name, max, .. }
+                    if value == "170141183460469231731687303715884105728"
+                        && type_name == "i32"
+                        && *max == 31
+            ),
+            "expected A044 naming the count 2^127, got: {diag}"
+        );
+    }
+
+    /// The largest count the analysis reads, `2^128 - 1`, is reported by both
+    /// rules too.
+    #[test]
+    fn a044_count_of_two_to_the_128_minus_one_reported_alongside_a022() {
+        let source = wrap("x >> 340282366920938463463374607431768211455");
+        assert!(has_a022(&source), "a count of 2^128 - 1 does not fit `i32`");
+        assert_eq!(count_a044(&source), 1);
+    }
+
+    /// A count of `2^128` is beyond the 128-bit range the analysis reads, so
+    /// A044 stays silent and the literal is A022's alone.
+    #[test]
+    fn a044_count_of_two_to_the_128_left_to_a022() {
+        let source = wrap("x << 340282366920938463463374607431768211456");
+        assert!(has_a022(&source), "a count of 2^128 does not fit `i32`");
+        assert_eq!(
+            count_a044(&source),
+            0,
+            "a count beyond the 128-bit range is A022's finding, not A044's"
+        );
+    }
+
     /// Diagnostic quality through the real pipeline: the finding names the count,
     /// the operand type, the valid range, and reports rule id A044.
     #[test]
@@ -327,5 +386,50 @@ mod analysis_rules_tests {
             "A044 message must state the valid count range, got: {msg}"
         );
         assert_eq!(diag.rule_id(), "A044");
+    }
+
+    /// At both 128-bit types, a count of 128 is the first one out of range in
+    /// either direction, 127 is the last one in, and the message states the
+    /// 128-bit count range.
+    #[test]
+    fn a044_128_bit_shift_counts_at_the_width_boundary() {
+        for ty in ["u128", "i128"] {
+            for op in ["<<", ">>"] {
+                let shift = |count: &str| {
+                    format!("fn f(x: {ty}) -> {ty} {{ return x {op} {count}; }}")
+                };
+                assert_eq!(count_a044(&shift("128")), 1, "{ty} {op} 128");
+                assert_eq!(count_a044(&shift("200")), 1, "{ty} {op} 200");
+                assert_eq!(count_a044(&shift("-1")), 1, "{ty} {op} -1");
+                assert_eq!(count_a044(&shift("127")), 0, "{ty} {op} 127");
+                assert_eq!(count_a044(&shift("64")), 0, "{ty} {op} 64");
+                assert_eq!(count_a044(&shift("0")), 0, "{ty} {op} 0");
+                let diag = a044_diag(&shift("128"));
+                assert!(
+                    matches!(
+                        &diag,
+                        AnalysisDiagnostic::ShiftCountOutOfRange { value, type_name, max, .. }
+                            if value == "128" && type_name == ty && *max == 127
+                    ),
+                    "expected A044 with value 128, type {ty}, max 127, got: {diag}"
+                );
+                assert!(diag.to_string().contains("0..=127"), "{diag}");
+            }
+        }
+    }
+
+    /// The count that is out of range at 64 bits is in range at 128: the width
+    /// is the operand's, and a widening `as` changes it.
+    #[test]
+    fn a044_widening_to_128_bits_moves_the_boundary() {
+        assert_eq!(count_a044("fn f(x: u64) -> u64 { return x << 64; }"), 1);
+        assert_eq!(
+            count_a044("fn f(x: u64) -> u128 { return (x as u128) << 64; }"),
+            0
+        );
+        assert_eq!(
+            count_a044("fn f(x: u64) -> u128 { return (x as u128) << 128; }"),
+            1
+        );
     }
 }

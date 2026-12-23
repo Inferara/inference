@@ -593,6 +593,12 @@ fn infer_expression(&mut self, expr_id: ExprId, ctx: &mut TypedContext) -> Optio
 - `-` (negation): Operand must be signed integer, result is same type
 - `~` (bitwise NOT): Operand must be integer, result is same type
 
+**Conversion** (`expr as T`):
+- Operand and target must be two different integer types (`InvalidCast`, `RedundantCast`)
+- The operand is not a bare literal or a `@` (`CastOfLiteral`, `CastOfUzumaki`)
+- Result type is the target
+- Each conversion is classified as `CastKind::Lossless` or `CastKind::Narrowing` and recorded, readable through `TypedContext::cast_kind`
+
 ## Method Resolution
 
 Methods are resolved in two steps:

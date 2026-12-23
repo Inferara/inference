@@ -23,7 +23,7 @@ Types
 │   ├── Unit
 │   ├── Bool
 │   ├── String
-│   └── Numbers (i8, i16, i32, i64, u8, u16, u32, u64)
+│   └── Numbers (i8, i16, i32, i64, i128, u8, u16, u32, u64, u128)
 ├── Compound
 │   ├── Arrays [T; N]
 │   ├── Structs
@@ -148,7 +148,7 @@ program):
 
 ### Numeric Types
 
-Eight numeric types with different sizes and signedness:
+Ten numeric types with different sizes and signedness:
 
 | Type | Size | Range | Signed |
 |------|------|-------|--------|
@@ -156,30 +156,32 @@ Eight numeric types with different sizes and signedness:
 | `i16` | 16 bits | -32,768 to 32,767 | Yes |
 | `i32` | 32 bits | -2^31 to 2^31-1 | Yes |
 | `i64` | 64 bits | -2^63 to 2^63-1 | Yes |
+| `i128` | 128 bits | -2^127 to 2^127-1 | Yes |
 | `u8` | 8 bits | 0 to 255 | No |
 | `u16` | 16 bits | 0 to 65,535 | No |
 | `u32` | 32 bits | 0 to 2^32-1 | No |
 | `u64` | 64 bits | 0 to 2^64-1 | No |
+| `u128` | 128 bits | 0 to 2^128-1 | No |
 
-**AST Representation**: `Type::Simple(SimpleTypeKind::{I8, I16, I32, I64, U8, U16, U32, U64})`
+**AST Representation**: `Type::Simple(SimpleTypeKind::{I8, I16, I32, I64, I128, U8, U16, U32, U64, U128})`
 **Type Checker Representation**: `TypeInfoKind::Number(NumberType)`
 
 ```rust
 // In the AST (inference_ast crate)
 enum SimpleTypeKind {
     Unit, Bool,
-    I8, I16, I32, I64,
-    U8, U16, U32, U64,
+    I8, I16, I32, I64, I128,
+    U8, U16, U32, U64, U128,
 }
 
 // In the type checker (inference_type_checker crate)
 enum NumberType {
-    I8, I16, I32, I64,
-    U8, U16, U32, U64,
+    I8, I16, I32, I64, I128,
+    U8, U16, U32, U64, U128,
 }
 ```
 
-**WebAssembly representation**: WebAssembly provides only `i32` and `i64` as integer types. All numeric types narrower than 64 bits (`i8`, `i16`, `i32`, `u8`, `u16`, `u32`) are lowered to WASM `i32`. `i64` and `u64` are lowered to WASM `i64`. The type checker preserves the Inference-level type so that the code generator can use the correct parse width when emitting literal values.
+**WebAssembly representation**: WebAssembly provides only `i32` and `i64` as integer types. All numeric types narrower than 64 bits (`i8`, `i16`, `i32`, `u8`, `u16`, `u32`) are lowered to WASM `i32`. `i64` and `u64` are lowered to WASM `i64`. `i128` and `u128` have no single WASM value type and are lowered to two WASM `i64` words, low word first; a function returns one through a hidden result pointer, and their multiplication, division and remainder call routines code generation synthesizes into the module that uses them. The type checker preserves the Inference-level type so that the code generator can use the correct parse width when emitting literal values.
 
 **Range validation**: The type checker records the type of each literal but never parses its value; whether the value fits is analysis rule A022 (`LiteralOutOfRange`), which reads the recorded type. `let a: i8 = 200;` is rejected — 200 exceeds the `i8` maximum of 127 — rather than silently truncated.
 
@@ -718,7 +720,7 @@ let w = !z;           // Error: ! expects bool
 
 **Negation**: `-`
 
-**Type Rule**: Operand must be signed integer (i8, i16, i32, i64), result is same type
+**Type Rule**: Operand must be signed integer (i8, i16, i32, i64, i128), result is same type
 
 ```rust
 let x: i32 = 42;
@@ -753,8 +755,28 @@ let v = ~u;           // v: u32 (bitwise complement)
 | Operator | Name | Operand Type | Result Type |
 |----------|------|--------------|-------------|
 | `!` | Logical NOT | `bool` | `bool` |
-| `-` | Negation | Signed int (i8/i16/i32/i64) | Same as operand |
+| `-` | Negation | Signed int (i8/i16/i32/i64/i128) | Same as operand |
 | `~` | Bitwise NOT | Integer (signed or unsigned) | Same as operand |
+
+### Conversions
+
+**Operator**: `expr as T`
+
+**Type Rule**: The operand and `T` must be two different integer types; the result is `T`. It is the only way to change the type of an integer value.
+
+```rust
+let x: i32 = 300;
+let a: i64 = x as i64;          // Lossless: every i32 is an i64
+let b: u8 = x as u8;            // Narrowing: compiles, and traps when run
+let c: u8 = wrapping(x as u8);  // Narrowing: keeps the low 8 bits (44)
+
+// Errors
+let d: i32 = x as i32;          // RedundantCast: already an i32
+let e: i64 = 5 as i64;          // CastOfLiteral: write `let e: i64 = 5;`
+let f: bool = x as bool;        // InvalidCast: `bool` is not an integer type
+```
+
+A conversion that cannot lose a value is *lossless*; any other is *narrowing*, which traps on a value the target cannot hold under the default checked mode and keeps the low bits under `wrapping(...)`. See [`InvalidCast` and the related errors](./errors.md#invalidcast).
 
 ## Method Resolution
 

@@ -1,0 +1,6 @@
+// A `u128` parameter and draw in an `exists` body. A compile build strips the
+// specification, so it runs to a module; a proof build refuses the body with
+// one P004, since reachability translation represents no 128-bit value, and
+// the sweep runs both.
+spec S { fn f(x: u128) exists { let v: u128 = @; assert(v == x); } }
+pub fn g() -> i32 { return 0; }

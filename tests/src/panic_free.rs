@@ -36,21 +36,23 @@
 //! missing; [`gate::every_panic_free_fixture_is_listed`] closes it in both
 //! directions so a file cannot escape the table by being added beside it.
 //!
-//! The three sources, 243 fixtures and 486 compilations between them:
+//! The three sources, 271 fixtures and 542 compilations between them:
 //!
 //! - `tests/test_data/inf/` — the language corpus, every `.inf` in the
-//!   directory: 55.
+//!   directory: 58.
 //! - `tests/test_data/codegen/wasm/` — the canonical paired golden fixtures,
 //!   selected by the rule that a fixture's file stem equals its parent directory
-//!   name: 151. That rule admits both paired layouts, the one with a module
+//!   name: 156. That rule admits both paired layouts, the one with a module
 //!   directory above the fixture directory and the flat one without, and the 22
 //!   files it excludes are exactly the multi-file project trees under `src/`,
 //!   whose `use` clauses need a project driver this in-process pipeline does not
 //!   have.
 //! - `tests/test_data/panic_free/` — one minimal program per construct whose
-//!   verdict this sweep is written to pin, 37 of them; eight are stopped by
-//!   the type checker. Each is a single offence, so that the stage it stops at
-//!   is attributable to the construct it is named for.
+//!   verdict this sweep is written to pin, 57 of them; nine are stopped by
+//!   the type checker and one by code generation, which refuses a function
+//!   named with the prefix reserved for the routines it synthesizes. Each is
+//!   a single offence, so that the stage it stops at is attributable to the
+//!   construct it is named for.
 //!
 //! ## The single-offence constraint
 //!
@@ -94,12 +96,15 @@ mod gate {
 
     /// The verdict a shape fixture must reach in compile mode.
     ///
-    /// There is deliberately no code-generation verdict. Every construct in
-    /// [`SHAPES`] that cannot be lowered is owned by an analysis rule, and
-    /// analysis runs first, so no fixture here can reach a code generation
-    /// refusal — the backstop behind each rule is pinned by the negative codegen
-    /// tests, which skip analysis in order to get to it. A variant for a stage no
-    /// row can reach would read as coverage this sweep does not have.
+    /// There is one code-generation verdict, and it is narrow on purpose. Every
+    /// other construct in [`SHAPES`] that cannot be lowered is owned by an
+    /// analysis rule, and analysis runs first, so no such fixture can reach a
+    /// code generation refusal — the backstop behind each rule is pinned by the
+    /// negative codegen tests, which skip analysis in order to get to it. A
+    /// function named with the `__inf_` prefix is the exception: the program
+    /// is well-typed and passes analysis, and code generation is the stage
+    /// that refuses it, because the prefix is reserved for the routines it
+    /// synthesizes and only it knows what they are called.
     #[derive(Debug, Clone, Copy)]
     enum Declared {
         /// The construct has a lowering: the pipeline runs to a module.
@@ -108,6 +113,12 @@ mod gate {
         TypeCheck,
         /// Analysis refuses it, reporting exactly these rule ids and no others.
         Analysis(&'static [&'static str]),
+        /// Code generation refuses the construct at this `line:column` with a
+        /// message opening with `refusal`.
+        CodegenRefused {
+            refusal: &'static str,
+            at: &'static str,
+        },
     }
 
     /// One hand-listed shape fixture: the `.inf` stem under
@@ -120,17 +131,19 @@ mod gate {
         why: &'static str,
     }
 
-    use Declared::{Analysis, Module, TypeCheck};
+    use Declared::{Analysis, CodegenRefused, Module, TypeCheck};
 
     /// Every `.inf` under `tests/test_data/panic_free/`.
     ///
     /// Most of these name a construct the compiler once had no lowering for and
-    /// has since gained either a lowering or a rule that refuses it. Eleven run
-    /// to a module, eighteen are refused by analysis, and eight are stopped by
-    /// the type checker: one before its rule is reached, the two repeated array
-    /// literal shapes the type checker owns, a module constant whose
-    /// initializer is not a constant expression, and the four `as`
-    /// conversions the type checker refuses. Each analysis row names the
+    /// has since gained either a lowering or a rule that refuses it. Twenty-eight
+    /// run to a module, eighteen are refused by analysis, one is refused by
+    /// code generation for a name reserved to the routines it synthesizes, and
+    /// nine are stopped by the type checker: one before its rule is reached, the
+    /// two repeated array literal shapes the type checker owns, a module constant
+    /// whose initializer is not a constant expression, the four `as`
+    /// conversions the type checker refuses, and a 128-bit division by a
+    /// literal zero. Each analysis row names the
     /// rule that owns the construct. A construct in that group is refused by analysis
     /// rather than by code generation because analysis runs first — the code
     /// generation backstop behind each of them is pinned separately, by the
@@ -377,6 +390,144 @@ mod gate {
                   path in each position — `let`, `const`, assignment, self-referencing \
                   assignment, sret return, struct field, list element, nested repeat and a \
                   specification body — so the pipeline runs to a module through each of them",
+        },
+        Shape {
+            stem: "wide_integer_parameter",
+            declared: Module,
+            why: "a `u128` parameter is passed as two `i64` parameters, low word first",
+        },
+        Shape {
+            stem: "wide_integer_return",
+            declared: Module,
+            why: "an `i128` result is two words and WebAssembly 1.0 returns at most one value, \
+                  so it is stored through a hidden result pointer, low word first",
+        },
+        Shape {
+            stem: "wide_integer_result_call",
+            declared: Module,
+            why: "a call to a function returning a `u128` passes a staging region in the \
+                  caller's frame and loads both words back, nested or compared, and loads \
+                  nothing for a discarded call; the proof build, which the sweep runs too, \
+                  refuses the specification's bare call with P005",
+        },
+        Shape {
+            stem: "wide_integer_local",
+            declared: Module,
+            why: "an `i128` binding lives in two `i64` locals, low word first",
+        },
+        Shape {
+            stem: "wide_integer_literal",
+            declared: Module,
+            why: "a literal typed `u128` by its position is pushed as its two words",
+        },
+        Shape {
+            stem: "wide_integer_module_constant",
+            declared: Module,
+            why: "a `u128` module constant is computed exactly, and its read in the body \
+                  pushes its two words",
+        },
+        Shape {
+            stem: "wide_integer_struct_field",
+            declared: Module,
+            why: "an `i128` field is sixteen bytes at alignment eight, stored and loaded as \
+                  two words",
+        },
+        Shape {
+            stem: "wide_integer_array_element",
+            declared: Module,
+            why: "an array of `u128` lays its elements out sixteen bytes apart, each stored \
+                  as two words",
+        },
+        Shape {
+            stem: "wide_integer_cast_to",
+            declared: Module,
+            why: "a conversion to `u128` extends its operand to two words by the operand's \
+                  signedness, and the comparison reads both words",
+        },
+        Shape {
+            stem: "wide_integer_cast_from",
+            declared: Module,
+            why: "a conversion from `i128` to `i64` checks the value fits and keeps the low \
+                  word",
+        },
+        Shape {
+            stem: "wide_integer_uzumaki",
+            declared: Module,
+            why: "`@` at `u128` is written only in a specification body, which a compile build \
+                  strips; the proof build supplies it as two `i64` choice parameters and the \
+                  obligation quantifies both halves, and the sweep runs that build too",
+        },
+        Shape {
+            stem: "wide_integer_operand",
+            declared: Module,
+            why: "a `u128` product of two converted operands calls the multiplication routine \
+                  the module synthesizes, whose overflow flag the checked site traps on",
+        },
+        Shape {
+            stem: "wide_integer_division_by_constant_zero",
+            declared: Module,
+            why: "a `u128` quotient and remainder by a module constant that is zero call the \
+                  division routine behind a zero-divisor test, which traps when the program \
+                  runs; no stage refuses it ahead of time",
+        },
+        Shape {
+            stem: "wide_integer_division_by_zero",
+            declared: TypeCheck,
+            why: "a 128-bit `/` whose divisor is the literal `0` is a division by zero the type \
+                  checker sees before any later stage",
+        },
+        Shape {
+            stem: "reserved_function_name",
+            declared: CodegenRefused {
+                refusal: "the function `__inf_mul128_u` is named with the prefix `__inf_`, which \
+                          is reserved for the routines the compiler generates",
+                at: "3:8",
+            },
+            why: "the prefix names the routines code generation synthesizes for 128-bit `*`, `/` \
+                  and `%`, so a function of the program could share a routine's name; the \
+                  refusal does not wait for the module to need the routine",
+        },
+        Shape {
+            stem: "call_of_a_literal",
+            declared: CodegenRefused {
+                refusal: "a call whose callee resolves to no lowerable form",
+                at: "7:13",
+            },
+            why: "the type checker gives a call of a literal no type and no diagnostic, so a \
+                  binary operator over it reaches code generation unable to size its operand; \
+                  the call's refusal is the cause and is the one reported",
+        },
+        Shape {
+            stem: "wide_integer_negation",
+            declared: Module,
+            why: "an `i128` negation subtracts from zero across both words, and its checked \
+                  guard traps on `i128::MIN`",
+        },
+        Shape {
+            stem: "wide_integer_spec_shift",
+            declared: Module,
+            why: "a `u128` shift written only in a `forall` body, which a compile build strips; \
+                  the proof build refuses it with P002, and the sweep runs that build too",
+        },
+        Shape {
+            stem: "wide_integer_assume_division",
+            declared: Module,
+            why: "a `u128` remainder written only in a `forall` body's `assume`, which a compile \
+                  build strips; the proof build refuses it with P002, and the sweep runs that \
+                  build too",
+        },
+        Shape {
+            stem: "wide_integer_reach_body",
+            declared: Module,
+            why: "`u128` values written only in an `exists` body, which a compile build strips; \
+                  the proof build refuses the body with one P004, and the sweep runs that \
+                  build too",
+        },
+        Shape {
+            stem: "wide_integer_shift",
+            declared: Module,
+            why: "a `u128` shift picks between its two cross-word candidates with `select`, \
+                  taking the count modulo 128",
         },
     ];
 
@@ -766,6 +917,15 @@ mod gate {
             );
             match (shape.declared, &outcome) {
                 (Module, Outcome::Module) | (TypeCheck, Outcome::TypeCheckFailed) => {}
+                (CodegenRefused { refusal, at }, Outcome::CodegenFailed(message)) => {
+                    let expected = format!("{at}: {refusal}");
+                    if !message.starts_with(&expected) {
+                        failures.push(format!(
+                            "{stem}: expected a refusal starting {expected:?}, got {message:?}",
+                            stem = shape.stem
+                        ));
+                    }
+                }
                 (Analysis(declared), Outcome::AnalysisFailed(reported)) => {
                     let undeclared: Vec<&&str> =
                         reported.iter().filter(|id| !declared.contains(id)).collect();

@@ -192,8 +192,8 @@ is a `StellarAbiError` variant naming the export and the offending element:
 | a `__`-prefixed name | `ReservedExportName` |
 | a name outside `[A-Za-z0-9_]` | `ExportNameNotASymbol` |
 | more than 32 parameters | `TooManyParameters` |
-| `i64`, `u64`, a narrow integer, a struct, an array or an enum parameter | `UnsupportedParameter` |
-| the same as a return | `UnsupportedReturn` |
+| `i64`, `u64`, `i128`, `u128`, a narrow integer, a struct, an array or an enum parameter | `UnsupportedParameter` |
+| the same as a return — an `i128` or `u128` return included, although it is passed through a hidden pointer | `UnsupportedReturn` |
 | a struct or array return, passed through a hidden pointer | `CompoundReturn` |
 | a parameter with no name — written `_`, or empty in a hand-built descriptor — which `contractspecv0` cannot record | `UnnamedParameter` |
 | a parameter name over 30 bytes, the width of the `contractspecv0` section's input-name field | `ParameterNameTooLong` |

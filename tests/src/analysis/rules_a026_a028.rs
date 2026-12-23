@@ -759,4 +759,32 @@ mod analysis_rules_tests {
             .any(|e| matches!(e, AnalysisDiagnostic::UzumakiOnStructInArray { .. }));
         assert!(has_a028, "uzumaki on struct-in-array via const should be rejected, got: {errors:?}");
     }
+
+    /// The rule ids of every error the analysis reports for `source`.
+    fn wide_rule_ids(source: &str) -> Vec<&'static str> {
+        match analyze(source) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors.errors().iter().map(AnalysisDiagnostic::rule_id).collect(),
+        }
+    }
+
+    /// A 128-bit field or element is a scalar leaf to the `@` shape rules: a
+    /// struct holding one is a flat struct (not A027) and an array of them is a
+    /// scalar array (not A028), at one and two dimensions (#559). The struct
+    /// and array of structs beside them are the controls that do fire.
+    #[test]
+    fn uzumaki_shape_rules_treat_a_128_bit_integer_as_a_scalar() {
+        for ty in ["u128", "i128"] {
+            let flat = format!(
+                "struct S {{ a: u8; w: {ty}; v: [{ty}; 2]; }} fn main() -> i32 {{ forall {{ let s: S = @; let a: [{ty}; 3] = @; let g: [[{ty}; 2]; 2] = @; }} return 0; }}"
+            );
+            let ids = wide_rule_ids(&flat);
+            assert!(!ids.contains(&"A027") && !ids.contains(&"A028"), "`{ty}`: {ids:?}");
+            let nested = format!(
+                "struct In {{ w: {ty}; }} struct Out {{ i: In; }} fn main() -> i32 {{ forall {{ let o: Out = @; let a: [In; 2] = @; }} return 0; }}"
+            );
+            let ids = wide_rule_ids(&nested);
+            assert!(ids.contains(&"A027") && ids.contains(&"A028"), "controls `{ty}`: {ids:?}");
+        }
+    }
 }

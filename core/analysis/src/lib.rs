@@ -106,7 +106,7 @@
 //!   stack the build's layout leaves once the program's static data is placed
 //!   (64 KB by default, less what constant data needs). Because A035 makes the
 //!   call graph acyclic, the worst-case usage is the maximum-weight root-to-leaf
-//!   path (node weight = that function's compound-frame size). The estimator
+//!   path (node weight = that function's frame size). The estimator
 //!   over-approximates each frame to stay sound against codegen; see
 //!   [`rules::stack_depth`].
 //! - A058: The shadow stack and the constant data placed above it must fit the
@@ -510,7 +510,7 @@ mod tests {
             AnalysisDiagnostic::MethodCallChainOnCompoundReturn { location: dummy_location() },
             AnalysisDiagnostic::ArrayIndex64Bit { found: "i64".to_string(), location: dummy_location() },
             AnalysisDiagnostic::DeadCode { terminator: "return", location: dummy_location() },
-            AnalysisDiagnostic::LiteralOutOfRange { value: "256".to_string(), type_name: "u8".to_string(), min: 0, max: 255, type_source: None, location: dummy_location() },
+            AnalysisDiagnostic::LiteralOutOfRange { value: "256".to_string(), type_name: "u8".to_string(), min: 0.into(), max: 255.into(), type_source: None, location: dummy_location() },
             AnalysisDiagnostic::UzumakiInReassignment { location: dummy_location() },
             AnalysisDiagnostic::ExternFunctionCall { name: "print".to_string(), location: dummy_location() },
             AnalysisDiagnostic::UninitializedVariable { name: "x".to_string(), location: dummy_location() },
@@ -539,14 +539,14 @@ mod tests {
             AnalysisDiagnostic::UnitAsValue { position: "a value", location: dummy_location() },
             AnalysisDiagnostic::UnnamedParameter { function: "f".to_string(), index: 0, ty: "i32".to_string(), location: dummy_location() },
             AnalysisDiagnostic::GenericNotSupported { site: errors::GenericSite::Declaration { function: "f".to_string(), params: "T'".to_string() }, location: dummy_location() },
-            AnalysisDiagnostic::ConstantArithmeticOverflow { expression: "max + 1".to_string(), operands: errors::FoldedOperands::Binary(2_147_483_647, 1), op: inference_ast::nodes::GuardedOp::Add, number: inference_type_checker::type_info::NumberType::I32, exact: errors::ExactValue::Narrow(2_147_483_648), wrapped: -2_147_483_648, location: dummy_location() },
+            AnalysisDiagnostic::ConstantArithmeticOverflow { expression: "max + 1".to_string(), operands: errors::FoldedOperands::Binary(2_147_483_647.into(), 1.into()), op: inference_ast::nodes::GuardedOp::Add, number: inference_type_checker::type_info::NumberType::I32, exact: errors::ExactValue::Exact(2_147_483_648_i64.into()), wrapped: (-2_147_483_648).into(), location: dummy_location() },
             AnalysisDiagnostic::ArithModeGovernsNothing { mode: inference_ast::nodes::ArithMode::Wrapping, location: dummy_location() },
             AnalysisDiagnostic::ArithModeChangesNothing { mode: inference_ast::nodes::ArithMode::Wrapping, enclosure: errors::RedundantArithMode::AgainstTheDefault, location: dummy_location() },
             AnalysisDiagnostic::ParamWordsExceeded { function: "f".to_string(), words: errors::ParamWords { receiver: false, params: Vec::new(), result_pointer: None }, location: dummy_location() },
             AnalysisDiagnostic::ArrayIndexNotProvenInBounds { index: Some("i".to_string()), number: inference_type_checker::type_info::NumberType::I32, length: 8, lo: -1, hi: 7, location: dummy_location() },
             AnalysisDiagnostic::AssertAlwaysFails { location: dummy_location() },
             AnalysisDiagnostic::StaticDataExceedsMemory { data: errors::ConstantData { items: Vec::new(), total: 0 }, refusal: inference_compiler_interface::StaticDataError { data_bytes: 0, stack_bytes: 0, stack_requested: false, pages: 1 }, chain_bytes: 0, layout: MemoryLayout::default(), location: dummy_location() },
-            AnalysisDiagnostic::ConversionAlwaysTraps { expression: "X as u8".to_string(), operand_source: "X".to_string(), value: 300, from: inference_type_checker::type_info::NumberType::U16, to: inference_type_checker::type_info::NumberType::U8, wrapped: 44, location: dummy_location() },
+            AnalysisDiagnostic::ConversionAlwaysTraps { expression: "X as u8".to_string(), operand_source: "X".to_string(), value: 300.into(), from: inference_type_checker::type_info::NumberType::U16, to: inference_type_checker::type_info::NumberType::U8, wrapped: 44.into(), location: dummy_location() },
         ];
 
         let rules = rules::all_rules();

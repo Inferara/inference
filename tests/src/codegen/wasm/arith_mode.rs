@@ -547,17 +547,28 @@ struct GuardRow {
 
 /// Every row of the guard catalogue, with its measured cost.
 ///
-/// The list is the one the `checked_arith` fixture compiles, function for
-/// function: three binary operators at each of the eight widths, and unary minus
-/// at the four signed ones. Four numbers carry the design. The narrow widths
-/// cost 13 whatever the operator, because a narrow guard is one shape — the
-/// promoted result compared against its own re-narrowing — rather than one shape
-/// per operator. Unsigned addition costs 13 against signed addition's 23,
+/// The one-word rows are the ones the `checked_arith` fixture compiles,
+/// function for function: three binary operators at each of the eight widths,
+/// and unary minus at the four signed ones. Four numbers carry the design. The
+/// narrow widths cost 13 whatever the operator, because a narrow guard is one
+/// shape — the promoted result compared against its own re-narrowing — rather
+/// than one shape per operator. Unsigned addition costs 13 against signed addition's 23,
 /// because the unsigned test reads one operand where the signed test reads two.
 /// Multiplication costs what it does because it checks by dividing the product
 /// back, and the signed rows carry the extra arm that keeps `MIN * -1` away from
 /// the machine's own division trap. And negation, which the emitter lowers as a
 /// subtraction from zero, costs the width of the constant it compares against.
+///
+/// The 128-bit rows are `+`, `-` and `*` at both types and negation at `i128`.
+/// Each costs only its test and the trap: the sum or difference it checks is
+/// the same two-word sequence the unguarded operator emits, and its test reads
+/// the words that sequence left in the function's 128-bit scratch. The
+/// unsigned rows cost more than the signed ones because their test is a
+/// two-word comparison, where a signed test reads only the signs of high
+/// words; negation pays for its `i128::MIN` constant, as the one-word
+/// negations pay for theirs. A product is computed by a routine in both
+/// sources, which returns its overflow test with it, so the guard is the trap
+/// on that flag where the unguarded product drops it: 3 bytes.
 const CATALOGUE: &[GuardRow] = &[
     GuardRow { width: "i8", form: Binary("+"), guard: 13 },
     GuardRow { width: "i8", form: Binary("-"), guard: 13 },
@@ -587,6 +598,13 @@ const CATALOGUE: &[GuardRow] = &[
     GuardRow { width: "u64", form: Binary("+"), guard: 13 },
     GuardRow { width: "u64", form: Binary("-"), guard: 15 },
     GuardRow { width: "u64", form: Binary("*"), guard: 30 },
+    GuardRow { width: "i128", form: Binary("+"), guard: 20 },
+    GuardRow { width: "i128", form: Binary("-"), guard: 20 },
+    GuardRow { width: "i128", form: Binary("*"), guard: 3 },
+    GuardRow { width: "i128", form: Negation, guard: 28 },
+    GuardRow { width: "u128", form: Binary("+"), guard: 23 },
+    GuardRow { width: "u128", form: Binary("-"), guard: 21 },
+    GuardRow { width: "u128", form: Binary("*"), guard: 3 },
 ];
 
 /// What a function's local declarations grow by when a guard first reserves
@@ -597,6 +615,20 @@ const CATALOGUE: &[GuardRow] = &[
 /// slots are used for. A second guard of the same class therefore costs
 /// nothing, and a class the body never guards at costs nothing at all.
 const POOL_DECLARATION_BYTES: usize = 2;
+
+/// What a function's local declarations grow by when the first guard of
+/// `row`'s kind is added.
+///
+/// A 128-bit row reserves nothing of its own: it borrows the scratch every
+/// function that lowers a 128-bit value already declares, the unguarded
+/// source's included.
+fn declaration_bytes(row: &GuardRow) -> usize {
+    if row.width.ends_with("128") {
+        0
+    } else {
+        POOL_DECLARATION_BYTES
+    }
+}
 
 /// The expression written with its arithmetic guarded, and written without it.
 ///
@@ -701,7 +733,7 @@ fn every_guard_row_costs_the_bytes_the_catalogue_records() {
         let declaration = once * 2 - twice;
         let expected_guard = isize::try_from(row.guard).expect("catalogue entry fits");
         let expected_declaration =
-            isize::try_from(POOL_DECLARATION_BYTES).expect("declaration cost fits");
+            isize::try_from(declaration_bytes(row)).expect("declaration cost fits");
         if guard != expected_guard || declaration != expected_declaration {
             wrong.push(format!(
                 "  {} `{expr}`: guard {guard} (catalogue says {expected_guard}), \

@@ -15,9 +15,10 @@
 //! comparison honest — the same source, compiled twice, differing only in the
 //! requested feature set.
 //!
-//! The entries are exactly the fixtures whose default-level goldens changed when
-//! the compiler dropped bulk memory, which is to say exactly the corpus shapes
-//! that reach a fill or copy emitter at all.
+//! The entries are the fixtures whose default-level goldens changed when the
+//! compiler dropped bulk memory, which is to say the corpus shapes that reach a
+//! fill or copy emitter at all, and the families written since whose compounds
+//! reach one too (`u128_plumbing`, `i128_plumbing`, `u128_arith`, `i128_arith`).
 //!
 //! ## What the initial golden bytes are
 //!
@@ -52,9 +53,13 @@ mod bulk_memory_golden_tests {
     /// at the top level), and the fixture name.
     const SINGLE_FILE_SOURCES: &[(&str, &str)] = &[
         ("", "algo_array"),
+        ("", "i128_arith"),
+        ("", "i128_plumbing"),
         ("", "literal_ctx_array_elements"),
         ("", "literal_ctx_nested_array"),
         ("", "short_circuit"),
+        ("", "u128_arith"),
+        ("", "u128_plumbing"),
         ("base", "array_assign"),
         ("base", "array_index"),
         ("base", "array_literal"),

@@ -213,6 +213,8 @@ mod spacewasm_conformance_tests {
     ("codegen/wasm/extern_import/import_with_locals/import_with_locals.wasm", Maxima(2, 3, 3)),
     ("codegen/wasm/extern_import/multi_import/multi_import.wasm", Maxima(1, 2, 2)),
     ("codegen/wasm/extern_import/single_import/single_import.wasm", Maxima(1, 2, 2)),
+    ("codegen/wasm/i128_arith/i128_arith.wasm", Maxima(4, 8, 15)),
+    ("codegen/wasm/i128_plumbing/i128_plumbing.wasm", Maxima(4, 5, 9)),
     ("codegen/wasm/literal_ctx_array_elements/literal_ctx_array_elements.wasm", Maxima(4, 4, 7)),
     ("codegen/wasm/literal_ctx_i64/literal_ctx_i64.wasm", Maxima(4, 4, 8)),
     ("codegen/wasm/literal_ctx_nested_array/literal_ctx_nested_array.wasm", Maxima(2, 4, 6)),
@@ -273,6 +275,8 @@ mod spacewasm_conformance_tests {
         Maxima(4, 3, 3),
     ),
     ("codegen/wasm/short_circuit/short_circuit.wasm", Maxima(5, 5, 5)),
+    ("codegen/wasm/u128_arith/u128_arith.wasm", Maxima(4, 10, 16)),
+    ("codegen/wasm/u128_plumbing/u128_plumbing.wasm", Maxima(4, 5, 9)),
     (
         "codegen/wasm/unnamed_params/exported_ignored_enum_parameter/exported_ignored_enum_parameter.wasm",
         Maxima(2, 2, 2),
@@ -300,6 +304,7 @@ mod spacewasm_conformance_tests {
         Maxima(1, 1, 1),
     ),
     ("codegen/wasm/void_forms/void_return_inside_if/void_return_inside_if.wasm", Maxima(2, 2, 3)),
+    ("codegen/wasm/wide_runtime/wide_runtime.wasm", Maxima(4, 9, 17)),
     ];
 
     /// Reads a golden, panicking with the path rather than with an io error

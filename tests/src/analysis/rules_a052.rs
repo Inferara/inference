@@ -16,22 +16,29 @@ mod analysis_rules_tests {
 
     /// Every width with the two values at its ends, which are both the vectors
     /// that overflow by one and the vectors that must not.
-    const BOUNDS: [(&str, &str, &str); 8] = [
+    const BOUNDS: [(&str, &str, &str); 10] = [
         ("i8", "-128", "127"),
         ("i16", "-32768", "32767"),
         ("i32", "-2147483648", "2147483647"),
         ("i64", "-9223372036854775808", "9223372036854775807"),
+        (
+            "i128",
+            "-170141183460469231731687303715884105728",
+            "170141183460469231731687303715884105727",
+        ),
         ("u8", "0", "255"),
         ("u16", "0", "65535"),
         ("u32", "0", "4294967295"),
         ("u64", "0", "18446744073709551615"),
+        ("u128", "0", "340282366920938463463374607431768211455"),
     ];
 
-    const SIGNED: [(&str, &str); 4] = [
+    const SIGNED: [(&str, &str); 5] = [
         ("i8", "-128"),
         ("i16", "-32768"),
         ("i32", "-2147483648"),
         ("i64", "-9223372036854775808"),
+        ("i128", "-170141183460469231731687303715884105728"),
     ];
 
     fn type_check(source: &str) -> TypedContext {
@@ -107,8 +114,9 @@ mod analysis_rules_tests {
         }
         for (width, min) in SIGNED {
             // Negating the maximum is representable at every signed width; it is
-            // the minimum that is not.
-            let max = min.trim_start_matches('-').parse::<i128>().expect("bound") - 1;
+            // the minimum that is not. The minimum's magnitude is read as a
+            // `u128`, because at `i128` it is one past every `i128`.
+            let max = min.trim_start_matches('-').parse::<u128>().expect("bound") - 1;
             let source = format!(
                 "pub fn f() -> {width} {{ const a: {width} = {max}; return -a; }}"
             );
@@ -118,10 +126,11 @@ mod analysis_rules_tests {
 
     #[test]
     fn a_product_too_large_for_the_folds_own_arithmetic_is_still_an_overflow() {
-        // The widest product the language can write. Both operands are `u64`s,
-        // so both are inside their own type, and their product is above the
-        // `i128` the fold computes in — which makes it an overflow of `u64` by
-        // an enormous margin rather than an operation the rule cannot measure.
+        // The widest product below 128 bits. Both operands are `u64`s, so both
+        // are inside their own type, and their product is above every `i128`
+        // but still inside the 128-bit magnitude the fold computes in — which
+        // makes it an overflow of `u64` by an enormous margin that the rule
+        // measures exactly, rather than an operation it cannot measure.
         // The message has to name that product, so it is pinned whole.
         let max = "18446744073709551615";
         let messages = a052_messages(&binary("u64", max, "*", max));
@@ -142,16 +151,19 @@ mod analysis_rules_tests {
 
     #[test]
     fn the_widest_products_are_measured_on_both_sides_of_the_folds_own_range() {
-        // `2^64` exactly: one past `u64` and well inside `i128`, so it travels
-        // the ordinary path and must fire like every other overflow.
+        // `2^64` exactly: one past `u64` and well inside the fold's 128-bit
+        // range, so it travels the ordinary path and must fire like every other
+        // overflow.
         assert_eq!(
             count_a052(&binary("u64", "9223372036854775808", "*", "2")),
             1,
             "u64 2^64"
         );
-        // The largest product a signed width can reach is `2^126`, which `i128`
-        // holds with a bit to spare — the reason `u64` is the only width whose
-        // product can leave it.
+        // The largest product an `i64` can reach is `2^126`, which even an
+        // `i128` holds with a bit to spare; a `u64` product can pass
+        // `i128::MAX`, and the fold's `2^128 - 1` bound holds that too. Only
+        // the 128-bit widths reach past the fold's range, and the tests of the
+        // 128-bit products below are where that is measured.
         assert_eq!(
             count_a052(&binary(
                 "i64",
@@ -528,9 +540,9 @@ mod analysis_rules_tests {
             a052_folds(overflowing),
             vec![(
                 "wrapping(A as u8) + B".to_string(),
-                FoldedOperands::Binary(44, 212),
+                FoldedOperands::Binary(44.into(), 212.into()),
                 NumberType::U8,
-                ExactValue::Narrow(256)
+                ExactValue::Exact(256.into())
             )]
         );
         assert_eq!(rule_ids(overflowing), vec!["A052"]);
@@ -543,9 +555,9 @@ mod analysis_rules_tests {
             a052_folds(signed),
             vec![(
                 "wrapping(A as i8) - B".to_string(),
-                FoldedOperands::Binary(-56, 100),
+                FoldedOperands::Binary((-56).into(), 100.into()),
                 NumberType::I8,
-                ExactValue::Narrow(-156)
+                ExactValue::Exact((-156).into())
             )]
         );
     }
@@ -562,9 +574,9 @@ mod analysis_rules_tests {
             a052_folds(narrower),
             vec![(
                 "A as u8 + B".to_string(),
-                FoldedOperands::Binary(200, 100),
+                FoldedOperands::Binary(200.into(), 100.into()),
                 NumberType::U8,
-                ExactValue::Narrow(300)
+                ExactValue::Exact(300.into())
             )]
         );
         // Lossless widening: the same constants that overflow at `i32` fit at
@@ -581,12 +593,151 @@ mod analysis_rules_tests {
             a052_folds(wide_overflows),
             vec![(
                 "A as i64 + B".to_string(),
-                FoldedOperands::Binary(4_294_967_295, i128::from(i64::MAX)),
+                FoldedOperands::Binary(4_294_967_295_u32.into(), i64::MAX.into()),
                 NumberType::I64,
-                ExactValue::Narrow(i128::from(i64::MAX) + 4_294_967_295)
+                ExactValue::Exact((i128::from(i64::MAX) + 4_294_967_295).into())
             )]
         );
         let negated = "pub fn f() -> i8 { const A: i64 = -128; return -(A as i8); }";
         assert_eq!(rule_ids(negated), vec!["A052"]);
+    }
+
+    /// The exact result and the wrapped value of the one A052 `source` reports.
+    fn a052_exact_and_wrapped(
+        source: &str,
+    ) -> (
+        inference_analysis::errors::ExactValue,
+        inference_type_checker::ConstInt,
+    ) {
+        let errors = analyze(source).expect_err("expected an A052");
+        let found: Vec<_> = errors
+            .errors()
+            .iter()
+            .filter_map(|e| match e {
+                AnalysisDiagnostic::ConstantArithmeticOverflow { exact, wrapped, .. } => {
+                    Some((*exact, *wrapped))
+                }
+                _ => None,
+            })
+            .collect();
+        let [only] = found.as_slice() else {
+            panic!("expected exactly one A052, got {found:?}");
+        };
+        *only
+    }
+
+    /// One past each end of the 128-bit ranges is an overflow the fold still
+    /// holds exactly, and the message names the true result.
+    #[test]
+    fn the_128_bit_bounds_overflow_by_one_with_an_exact_result() {
+        use inference_analysis::errors::ExactValue;
+        use inference_type_checker::ConstInt;
+        let max = "340282366920938463463374607431768211455";
+        let (exact, wrapped) = a052_exact_and_wrapped(&binary("u128", max, "+", "1"));
+        assert_eq!(exact, ExactValue::Beyond128, "`u128::MAX + 1` is `2^128`, past the fold");
+        assert_eq!(wrapped, ConstInt::ZERO);
+        let (exact, wrapped) = a052_exact_and_wrapped(&binary("u128", "0", "-", "1"));
+        assert_eq!(exact, ExactValue::Exact(ConstInt::from(-1)));
+        assert_eq!(wrapped, ConstInt::from(u128::MAX));
+        let min = "-170141183460469231731687303715884105728";
+        let (exact, wrapped) = a052_exact_and_wrapped(&binary("i128", min, "-", "1"));
+        assert_eq!(exact, ExactValue::Exact(-ConstInt::from((1_u128 << 127) + 1)));
+        assert_eq!(wrapped, ConstInt::from(i128::MAX));
+        let i128_max = "170141183460469231731687303715884105727";
+        let (exact, wrapped) = a052_exact_and_wrapped(&binary("i128", i128_max, "+", "1"));
+        assert_eq!(exact, ExactValue::Exact(ConstInt::from(1_u128 << 127)));
+        assert_eq!(wrapped, ConstInt::from(i128::MIN));
+        let negation = format!("pub fn f() -> i128 {{ const a: i128 = {min}; return -a; }}");
+        let messages = a052_messages(&negation);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains(
+                "the true result `170141183460469231731687303715884105728` is outside that range"
+            ),
+            "{messages:?}"
+        );
+        assert!(
+            messages[0].contains(
+                "write `wrapping(-a)`, which computes `-170141183460469231731687303715884105728`"
+            ),
+            "{messages:?}"
+        );
+    }
+
+    /// A product of two 128-bit operands can leave the fold's own range; it is
+    /// still an overflow, worded as beyond the 128-bit range rather than given
+    /// a figure the fold does not have, and pinned whole.
+    #[test]
+    fn a_128_bit_product_beyond_the_fold_is_still_an_overflow() {
+        let max = "340282366920938463463374607431768211455";
+        let messages = a052_messages(&binary("u128", max, "*", max));
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(
+            messages[0],
+            "`a * b` overflows `u128` before the program runs; its operands fold to the \
+             constants `340282366920938463463374607431768211455` and \
+             `340282366920938463463374607431768211455`, each of which is itself within \
+             `0..=340282366920938463463374607431768211455`, and it is their `*` that is not — \
+             the true result is beyond the 128-bit range, and so outside that range — so this \
+             is not a value the program computes but a trap it takes on every run that \
+             reaches it, and no `assume`, envelope or specification can recover a result the \
+             type cannot hold: if the wrap is what you meant, write `wrapping(a * b)`, which \
+             computes `1` and does not trap, and otherwise the operands or the declared type \
+             have to change"
+        );
+        let i128_min = "-170141183460469231731687303715884105728";
+        assert_eq!(count_a052(&binary("i128", i128_min, "*", i128_min)), 1, "(2^127)^2");
+        assert_eq!(count_a052(&binary("i128", i128_min, "*", "2")), 1, "-(2^128)");
+    }
+
+    /// The figure a beyond-range product names as its wrap is Rust's own
+    /// `wrapping_mul` at the type, over a spread of operand pairs on both sides
+    /// of every 64-bit boundary.
+    #[test]
+    fn a_128_bit_wrapping_figure_is_the_machines() {
+        use inference_type_checker::ConstInt;
+        let unsigned: [u128; 4] = [
+            u128::MAX,
+            u128::MAX - 2,
+            (1 << 127) + 3,
+            (1 << 65) + 0x1234_5678_9abc_def0,
+        ];
+        for &a in &unsigned {
+            for &b in &unsigned {
+                let source = binary("u128", &a.to_string(), "*", &b.to_string());
+                let (_, wrapped) = a052_exact_and_wrapped(&source);
+                assert_eq!(wrapped, ConstInt::from(a.wrapping_mul(b)), "{a} * {b}");
+            }
+        }
+        let signed: [i128; 4] = [i128::MIN, i128::MAX, i128::MIN + 7, -(1 << 100) - 5];
+        for &a in &signed {
+            for &b in &signed {
+                let source = binary("i128", &a.to_string(), "*", &b.to_string());
+                let (_, wrapped) = a052_exact_and_wrapped(&source);
+                assert_eq!(wrapped, ConstInt::from(a.wrapping_mul(b)), "{a} * {b}");
+            }
+        }
+    }
+
+    /// A wrapping region at 128 bits is exempt like at any other width, and
+    /// the product it wraps to is the constant the enclosing operator reads.
+    #[test]
+    fn a_128_bit_wrapping_region_is_exempt_and_folds_modularly() {
+        let max = "340282366920938463463374607431768211455";
+        let wrapped = format!(
+            "pub fn f() -> u128 {{ const a: u128 = {max}; const b: u128 = {max}; \
+             return wrapping(a * b); }}"
+        );
+        assert_eq!(count_a052(&wrapped), 0);
+        let used = format!(
+            "pub fn f() -> u128 {{ const a: u128 = {max}; const b: u128 = {max}; \
+             const c: u128 = 2; return wrapping(a * b) - c; }}"
+        );
+        let messages = a052_messages(&used);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0].contains("its operands fold to the constants `1` and `2`"),
+            "{messages:?}"
+        );
     }
 }

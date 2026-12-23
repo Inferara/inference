@@ -1,0 +1,3 @@
+// A literal typed `u128` by its position, the left operand of a comparison
+// with a `u128`: it is pushed as its two words.
+pub fn f(x: u64) -> bool { return 18446744073709551616 == x as u128; }

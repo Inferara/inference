@@ -1,0 +1,2 @@
+// An array of `u128`: each element is sixteen bytes, stored as two words.
+pub fn f() -> i32 { let a: [u128; 2] = [1, 2]; return 0; }

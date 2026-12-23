@@ -2063,7 +2063,9 @@ mod reachability_emission {
     use super::errors::{ReservedNameOwner, WasmToVError};
     use super::rocq_names::ROCQ_CONTRACT_NAMES;
     use super::wasm_parser::translate_bytes;
-    use inference_hassert::{HAssert, HFnRef, HSpecEntry, HSpecMap, HTerm, ReachMeta, SpecKind};
+    use inference_hassert::{
+        HAssert, HFnRef, HSpecEntry, HSpecMap, HTerm, HWideOperand, HWideRel, ReachMeta, SpecKind,
+    };
     use rustc_hash::{FxHashMap, FxHashSet};
 
     fn exists_entry(symbol: &str, entry_arity: u32, visible_locs: Vec<u32>) -> HSpecEntry {
@@ -2241,15 +2243,31 @@ mod reachability_emission {
             .collect()
     }
 
+    /// A universal obligation that compares two 128-bit values.
+    fn wide_entry(symbol: &str) -> HSpecEntry {
+        HSpecEntry::new(
+            HFnRef(symbol.to_string()),
+            HAssert::wide_holds(
+                HWideRel::LtU,
+                HWideOperand::pair(HTerm::Local(0), HTerm::Local(1)),
+                HWideOperand::constant(5),
+            ),
+            SpecKind::Forall,
+        )
+    }
+
     /// Every library the contract list is grouped by is imported under that
     /// logical path, and exactly the libraries
-    /// `ReservedNameOwner::is_imported_conditionally` names wait for a
-    /// reachability obligation, of either kind. The reserved-module-name
-    /// diagnostics say the generated file imports a contract library on the
-    /// strength of this, and qualify the claim with that method's answer.
+    /// `ReservedNameOwner::is_imported_conditionally` names wait for an
+    /// obligation that needs them: `WasmVerifier.Exists` for a reachability
+    /// obligation, of either kind, and `WasmVerifier.Wide` for an obligation
+    /// over a 128-bit integer — each for its own obligation and neither for the
+    /// other's. The reserved-module-name diagnostics say the generated file
+    /// imports a contract library on the strength of this, and qualify the
+    /// claim with that method's answer.
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn every_contract_library_is_imported_and_only_exists_waits_for_an_obligation() {
+    fn every_contract_library_is_imported_and_only_exists_and_wide_wait_for_an_obligation() {
         let contract: FxHashSet<String> = ROCQ_CONTRACT_NAMES
             .iter()
             .map(|&(library, _)| library.to_string())
@@ -2260,10 +2278,19 @@ mod reachability_emission {
             .filter(|&library| !ReservedNameOwner::Contract { library }.is_imported_conditionally())
             .map(str::to_string)
             .collect();
+        let with = |library: &str| -> FxHashSet<String> {
+            let mut libraries = unconditional.clone();
+            libraries.insert(library.to_string());
+            libraries
+        };
+        let conditional: FxHashSet<String> = contract.difference(&unconditional).cloned().collect();
         assert_eq!(
-            contract.len() - unconditional.len(),
-            1,
-            "exactly one contract library is imported conditionally",
+            conditional,
+            FxHashSet::from_iter([
+                "WasmVerifier.Exists".to_string(),
+                "WasmVerifier.Wide".to_string(),
+            ]),
+            "exactly the reachability and the 128-bit libraries are imported conditionally",
         );
 
         let plain = translate(
@@ -2275,7 +2302,7 @@ mod reachability_emission {
         assert_eq!(
             imported_libraries(&plain),
             unconditional,
-            "a module without a reachability obligation imports every other library:\n{plain}",
+            "a module without obligations imports every unconditional library:\n{plain}",
         );
 
         for (kind, entry) in [
@@ -2293,10 +2320,98 @@ mod reachability_emission {
             });
             assert_eq!(
                 imported_libraries(&reaching),
-                contract,
-                "a module with a `{kind}` obligation imports every library:\n{reaching}",
+                with("WasmVerifier.Exists"),
+                "a module with a `{kind}` obligation imports `Exists` and not `Wide`:\n{reaching}",
             );
         }
+
+        let (spec_funcs, hspecs) = spec_maps("Wide", vec![1], vec![wide_entry("probe")]);
+        let wide = translate(
+            "(module (func $exec) (func $probe (param i32)))",
+            &spec_funcs,
+            &hspecs,
+        )
+        .expect("a module with a 128-bit obligation translates");
+        assert_eq!(
+            imported_libraries(&wide),
+            with("WasmVerifier.Wide"),
+            "a module with a 128-bit obligation imports `Wide` and not `Exists`:\n{wide}",
+        );
+
+        let (spec_funcs, hspecs) = spec_maps(
+            "Both",
+            vec![1, 2],
+            vec![exists_entry("probe", 0, vec![0]), wide_entry("wide")],
+        );
+        let both = translate(
+            "(module (func $exec) (func $probe (param i32)) (func $wide))",
+            &spec_funcs,
+            &hspecs,
+        )
+        .expect("a module with both obligations translates");
+        assert_eq!(
+            imported_libraries(&both),
+            contract,
+            "a module with both obligations imports every library:\n{both}",
+        );
+        assert!(
+            both.contains("From WasmVerifier Require Import Assertions Verifier Exists Wide.\n"),
+            "the conditional imports join the line in a fixed order:\n{both}",
+        );
+    }
+
+    /// The ` Wide` import costs a module nothing else: the same module with a
+    /// one-word obligation in place of the 128-bit one prints the import line
+    /// it always had, byte for byte, and the two outputs differ in exactly two
+    /// lines — that import line and the obligation's own body.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_wide_import_changes_only_the_import_line() {
+        let narrow_entry = HSpecEntry::new(
+            HFnRef("probe".to_string()),
+            HAssert::Defined(HTerm::Local(0)),
+            SpecKind::Forall,
+        );
+        let module = "(module (func $exec) (func $probe (param i32)))";
+        let (spec_funcs, hspecs) = spec_maps("Wide", vec![1], vec![narrow_entry]);
+        let narrow = translate(module, &spec_funcs, &hspecs).expect("a narrow module translates");
+        let (spec_funcs, hspecs) = spec_maps("Wide", vec![1], vec![wide_entry("probe")]);
+        let wide = translate(module, &spec_funcs, &hspecs).expect("a wide module translates");
+
+        let import = "From WasmVerifier Require Import Assertions Verifier";
+        assert_eq!(
+            narrow.lines().filter(|l| l.starts_with(import)).collect::<Vec<_>>(),
+            [format!("{import}.")],
+            "{narrow}"
+        );
+        assert_eq!(
+            wide.lines().filter(|l| l.starts_with(import)).collect::<Vec<_>>(),
+            [format!("{import} Wide.")],
+            "{wide}"
+        );
+        let (narrow_lines, wide_lines): (Vec<&str>, Vec<&str>) =
+            (narrow.lines().collect(), wide.lines().collect());
+        assert_eq!(narrow_lines.len(), wide_lines.len(), "{narrow}\n---\n{wide}");
+        let differing: Vec<(&str, &str)> = narrow_lines
+            .iter()
+            .zip(&wide_lines)
+            .filter(|(n, w)| n != w)
+            .map(|(n, w)| (*n, *w))
+            .collect();
+        assert_eq!(
+            differing,
+            [
+                (
+                    format!("{import}.").as_str(),
+                    format!("{import} Wide.").as_str()
+                ),
+                (
+                    "  HA_defined (T_local 0%N).",
+                    "  W_true (W_rel WR_ltu (T_local 0%N, T_local 1%N) (W_const 5)).",
+                ),
+            ],
+            "{narrow}\n---\n{wide}"
+        );
     }
 
     /// A forall-only module keeps its pre-reachability output: the preamble
@@ -2393,6 +2508,82 @@ mod reachability_emission {
             "the retained function's own record indexes it at its unshifted \
              `mod_funcs` position; got:\n{output}",
         );
+    }
+
+    /// The routines code generation appends for 128-bit `*`, `/` and `%` sit
+    /// after every specification function, so an omitted universal one below
+    /// them moves each down by one: every call to a routine is renumbered,
+    /// each keeps its `Definition` under its escaped name, in order, and the
+    /// division loop's unsigned `i64` division survives as written. A retained
+    /// existential one moves nothing.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn routines_after_a_specification_function_are_renumbered_with_the_rest() {
+        const MODULE: &str = r#"
+            (module
+              (memory 1)
+              (func $f (param i32 i64 i64 i64 i64) (result i32)
+                local.get 1 local.get 2 local.get 3 local.get 4 local.get 0
+                call $__inf_mul128_u
+                local.get 1 local.get 2 local.get 3 local.get 4 local.get 0
+                call $__inf_divmod128_u
+                drop)
+              (func $spec_fn (param i32))
+              (func $__inf_mul128_u (param i64 i64 i64 i64 i32) (result i32)
+                local.get 4 local.get 0 local.get 2 i64.mul i64.store
+                i32.const 0)
+              (func $__inf_divmod128_u (param i64 i64 i64 i64 i32) (local i32)
+                i32.const 128 local.set 5
+                (loop
+                  local.get 5 i32.const 1 i32.sub local.tee 5 br_if 0)
+                local.get 4 local.get 0 local.get 2 i64.div_u i64.store
+                local.get 4 local.get 0 local.get 2 i64.rem_u i64.store offset=16))
+            "#;
+        for (kind, mul, divmod) in [
+            (SpecKind::Forall, 1, 2),
+            (SpecKind::Exists(ReachMeta { entry_arity: 0, visible_locs: vec![0] }), 2, 3),
+        ] {
+            let omitted = matches!(kind, SpecKind::Forall);
+            let (spec_funcs, hspecs) = spec_maps(
+                "Wide",
+                vec![1],
+                vec![HSpecEntry::new(
+                    HFnRef("spec_fn".to_string()),
+                    HAssert::Defined(HTerm::Local(0)),
+                    kind,
+                )],
+            );
+            let output = translate(MODULE, &spec_funcs, &hspecs)
+                .expect("a module with trailing routines translates");
+            assert!(
+                output.contains(&format!("BI_call {mul}%N"))
+                    && output.contains(&format!("BI_call {divmod}%N"))
+                    && !output.contains(&format!("BI_call {}%N", divmod + 1)),
+                "omitted = {omitted}: the calls reach the routines at {mul} and {divmod}; \
+                 got:\n{output}",
+            );
+            assert_eq!(
+                output.contains("Definition spec_fn : module_func :="),
+                !omitted,
+                "omitted = {omitted}; got:\n{output}",
+            );
+            let mul_def = output
+                .find("Definition f_inf_mul128_u : module_func :=")
+                .unwrap_or_else(|| panic!("no multiplication routine; got:\n{output}"));
+            let divmod_def = output
+                .find("Definition f_inf_divmod128_u : module_func :=")
+                .unwrap_or_else(|| panic!("no division routine; got:\n{output}"));
+            assert!(mul_def < divmod_def, "the routines keep their order; got:\n{output}");
+            assert!(
+                output.contains("f_inf_mul128_u ::") && output.contains("f_inf_divmod128_u ::"),
+                "both routines are listed in `mod_funcs`; got:\n{output}",
+            );
+            assert!(
+                output.contains("BI_binop T_i64 (Binop_i (BOI_div SX_U))")
+                    && output.contains("BI_binop T_i64 (Binop_i (BOI_rem SX_U))"),
+                "the routine's unsigned division is translated as written; got:\n{output}",
+            );
+        }
     }
 
     /// Renumbering in both directions at once: an omitted forall spec function

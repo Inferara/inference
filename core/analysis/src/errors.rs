@@ -26,6 +26,7 @@ use inference_ast::nodes::{ArithMode, BlockKind, GuardedOp, Location};
 use inference_compiler_interface::{
     FRAME_ALIGNMENT, MemoryLayout, MemoryRequest, PAGE_SIZE, StaticDataError,
 };
+use inference_type_checker::ConstInt;
 use inference_type_checker::errors::TypeMismatchContext;
 use inference_type_checker::type_info::NumberType;
 use thiserror::Error;
@@ -146,42 +147,26 @@ pub enum RedundantArithMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoldedOperands {
     /// A unary `-`, whose single operand folded to this value.
-    Unary(i128),
+    Unary(ConstInt),
     /// A binary `+`, `-` or `*`, whose operands folded to these values.
-    Binary(i128, i128),
+    Binary(ConstInt, ConstInt),
 }
 
 /// The exact result of an [`AnalysisDiagnostic::ConstantArithmeticOverflow`]
 /// operation, in the mathematical integers.
 ///
-/// `i128` holds every result the language's widths can produce but one: two
-/// `u64` operands, each inside `0..=18446744073709551615`, can have a product as
-/// large as `(2^64 - 1)^2`, which is above `i128::MAX`. Nothing else comes near
-/// it — a product that large needs both magnitudes above `2^63`, and `u64` is
-/// the only width that reaches there, while every sum, difference and negation
-/// of two values from any width stays below `2^65` — so one wide arm completes
-/// the type, and a `u64` value being non-negative is what makes that arm a
-/// `u128` rather than something signed.
-///
-/// The wide case is a value rather than an absence because of what it proves: a
-/// product too large for the fold's own arithmetic is an overflow of every width
-/// there is, so the message names it instead of the rule falling silent on the
-/// largest overflow it can be shown.
+/// [`ConstInt`] holds every value of every width, and every sum, difference,
+/// product and negation of values up to 64 bits wide. Two 128-bit operands can
+/// have a sum or a product beyond it, and that result is still an overflow of
+/// every width there is, so it is a case of its own rather than an absence: the
+/// message says the result is beyond the 128-bit range instead of the rule
+/// falling silent on the largest overflow it can be shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExactValue {
-    /// A result `i128` holds, which is every result but the product below.
-    Narrow(i128),
-    /// A product of two non-negative operands above `i128::MAX`.
-    Wide(u128),
-}
-
-impl Display for ExactValue {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            ExactValue::Narrow(value) => Display::fmt(value, f),
-            ExactValue::Wide(value) => Display::fmt(value, f),
-        }
-    }
+    /// A result [`ConstInt`] holds.
+    Exact(ConstInt),
+    /// A result beyond `-(2^128 - 1)..=2^128 - 1`.
+    Beyond128,
 }
 
 /// The message of [`AnalysisDiagnostic::ConstantArithmeticOverflow`].
@@ -204,7 +189,7 @@ fn constant_arithmetic_overflow_message(
     op: GuardedOp,
     number: NumberType,
     exact: ExactValue,
-    wrapped: i128,
+    wrapped: ConstInt,
 ) -> String {
     let range = number.range();
     let (min, max) = (range.start(), range.end());
@@ -226,13 +211,18 @@ fn constant_arithmetic_overflow_message(
             "the operand or the declared type has to change",
         ),
     };
+    let truth = match exact {
+        ExactValue::Exact(value) => format!("the true result `{value}` is outside that range"),
+        ExactValue::Beyond128 => {
+            "the true result is beyond the 128-bit range, and so outside that range".to_string()
+        }
+    };
     format!(
-        "`{expression}` overflows `{ty}` before the program runs; {folds} — the true result \
-         `{exact}` is outside that range — so this is not a value the program computes but a \
-         trap it takes on every run that reaches it, and no `assume`, envelope or specification \
-         can recover a result the type cannot hold: if the wrap is what you meant, write \
-         `wrapping({expression})`, which computes `{wrapped}` and does not trap, and otherwise \
-         {repair}"
+        "`{expression}` overflows `{ty}` before the program runs; {folds} — {truth} — so this \
+         is not a value the program computes but a trap it takes on every run that reaches it, \
+         and no `assume`, envelope or specification can recover a result the type cannot hold: \
+         if the wrap is what you meant, write `wrapping({expression})`, which computes \
+         `{wrapped}` and does not trap, and otherwise {repair}"
     )
 }
 
@@ -247,10 +237,10 @@ fn constant_arithmetic_overflow_message(
 fn conversion_always_traps_message(
     expression: &str,
     operand_source: &str,
-    value: i128,
+    value: ConstInt,
     from: NumberType,
     to: NumberType,
-    wrapped: i128,
+    wrapped: ConstInt,
 ) -> String {
     let range = to.range();
     let (min, max) = (range.start(), range.end());
@@ -385,8 +375,9 @@ pub struct ParamWords {
     /// The declared parameters that have a lowering, grouped by type in the
     /// order each type first appears.
     pub params: Vec<ParamWordsGroup>,
-    /// The type of a struct or array result, which the caller receives through a
-    /// hidden pointer passed ahead of every declared parameter: one word.
+    /// The type of a struct, array or 128-bit integer result, which the caller
+    /// receives through a hidden pointer passed ahead of every declared
+    /// parameter: one word.
     pub result_pointer: Option<String>,
 }
 
@@ -397,8 +388,8 @@ pub struct ParamWordsGroup {
     pub ty: String,
     /// How many parameters are declared at it.
     pub count: u32,
-    /// The words one of them occupies: two for `i64` and `u64`, one for every
-    /// other type.
+    /// The words one of them occupies: two for `i64` and `u64`, four for
+    /// `i128` and `u128`, one for every other type.
     pub words_each: u32,
 }
 
@@ -668,8 +659,9 @@ fn join_with_and(items: &[String]) -> String {
 ///
 /// The itemization is the part a reader cannot recover from the declaration: that
 /// an `i64` costs two words, that a struct costs one however many fields it has,
-/// and that a struct or array *result* costs a word the parameter list does not
-/// show. The rest says why a byte is the limit and what to change.
+/// and that a struct, array or 128-bit integer *result* costs a word the
+/// parameter list does not show. The rest says why a byte is the limit and what
+/// to change.
 ///
 /// The whole message is `SpaceWasm`'s — the runtime, the limit, and the word
 /// model it explains — because that is the only target with a parameter-word
@@ -680,10 +672,11 @@ fn param_words_exceeded_message(function: &str, words: &ParamWords) -> String {
     format!(
         "`{function}` declares {total} parameter words, and SpaceWasm accepts at most {limit} in \
          one function: {words}; SpaceWasm counts a function's parameters in four-byte words — \
-         two for an `i64` or `u64`, one for any other type, a struct or an array included, \
-         since it is passed as its address — and records the count in a single byte, so it \
-         refuses to load a module that declares more; pass related values together in a \
-         struct, which costs one word however many fields it has, or split the function",
+         two for an `i64` or `u64`, four for an `i128` or `u128`, one for any other type, a \
+         struct or an array included, since it is passed as its address — and records the \
+         count in a single byte, so it refuses to load a module that declares more; pass \
+         related values together in a struct, which costs one word however many fields it \
+         has, or split the function",
         total = words.total(),
         limit = crate::rules::param_words_exceeded::SPACEWASM_MAX_PARAM_WORDS,
     )
@@ -908,8 +901,8 @@ pub enum AnalysisDiagnostic {
     LiteralOutOfRange {
         value: String,
         type_name: String,
-        min: i128,
-        max: i128,
+        min: ConstInt,
+        max: ConstInt,
         type_source: Option<TypeMismatchContext>,
         location: Location,
     },
@@ -1172,10 +1165,10 @@ pub enum AnalysisDiagnostic {
         number: NumberType,
         exact: ExactValue,
         /// The result the `wrapping(...)` spelling computes, which every width
-        /// holds by construction — including the one whose exact product does
-        /// not fit `i128`, since reducing it into the range is what makes it a
-        /// value of the type.
-        wrapped: i128,
+        /// holds by construction — including one whose exact result is beyond
+        /// the 128-bit range, since it is computed on two's-complement bits
+        /// rather than reduced from the exact value.
+        wrapped: ConstInt,
         location: Location,
     },
 
@@ -1196,11 +1189,11 @@ pub enum AnalysisDiagnostic {
         /// The operand as the source spells it.
         operand_source: String,
         /// The constant the operand folds to, a value of `from`.
-        value: i128,
+        value: ConstInt,
         from: NumberType,
         to: NumberType,
         /// The value of `to` the `wrapping(...)` spelling computes.
-        wrapped: i128,
+        wrapped: ConstInt,
         location: Location,
     },
 
@@ -1716,8 +1709,8 @@ mod tests {
         let with_source = AnalysisDiagnostic::LiteralOutOfRange {
             value: "300".to_string(),
             type_name: "u8".to_string(),
-            min: 0,
-            max: 255,
+            min: ConstInt::from(0),
+            max: ConstInt::from(255),
             type_source: Some(TypeMismatchContext::Return),
             location: test_location(),
         };
@@ -1735,8 +1728,8 @@ mod tests {
         let without_source = AnalysisDiagnostic::LiteralOutOfRange {
             value: "300".to_string(),
             type_name: "u8".to_string(),
-            min: 0,
-            max: 255,
+            min: ConstInt::from(0),
+            max: ConstInt::from(255),
             type_source: None,
             location: test_location(),
         };
@@ -3309,11 +3302,11 @@ mod tests {
     fn display_constant_arithmetic_overflow() {
         let err = AnalysisDiagnostic::ConstantArithmeticOverflow {
             expression: "max + 1".to_string(),
-            operands: FoldedOperands::Binary(2_147_483_647, 1),
+            operands: FoldedOperands::Binary(2_147_483_647.into(), 1.into()),
             op: GuardedOp::Add,
             number: NumberType::I32,
-            exact: ExactValue::Narrow(2_147_483_648),
-            wrapped: -2_147_483_648,
+            exact: ExactValue::Exact(2_147_483_648_i64.into()),
+            wrapped: (-2_147_483_648).into(),
             location: test_location(),
         };
         assert_eq!(err.rule_id(), "A052");
@@ -3347,11 +3340,11 @@ mod tests {
     fn display_constant_arithmetic_overflow_unary_arm() {
         let err = AnalysisDiagnostic::ConstantArithmeticOverflow {
             expression: "-min".to_string(),
-            operands: FoldedOperands::Unary(-128),
+            operands: FoldedOperands::Unary((-128).into()),
             op: GuardedOp::Neg,
             number: NumberType::I8,
-            exact: ExactValue::Narrow(128),
-            wrapped: -128,
+            exact: ExactValue::Exact(128.into()),
+            wrapped: (-128).into(),
             location: test_location(),
         };
         assert_eq!(err.rule_id(), "A052");
@@ -3373,8 +3366,8 @@ mod tests {
         );
     }
 
-    /// The one result `i128` does not hold still has to be stated, and stated as
-    /// the number it is: a message that rendered `u64::MAX * u64::MAX` as
+    /// The largest product of two 64-bit operands still has to be stated, and
+    /// stated as the number it is: a message that rendered `u64::MAX * u64::MAX` as
     /// anything but its true product would be claiming something the fold did
     /// not establish, which is the whole reason the field carries a value here
     /// rather than an absence.
@@ -3382,14 +3375,11 @@ mod tests {
     fn display_constant_arithmetic_overflow_wide_product() {
         let err = AnalysisDiagnostic::ConstantArithmeticOverflow {
             expression: "a * b".to_string(),
-            operands: FoldedOperands::Binary(
-                i128::from(u64::MAX),
-                i128::from(u64::MAX),
-            ),
+            operands: FoldedOperands::Binary(u64::MAX.into(), u64::MAX.into()),
             op: GuardedOp::Mul,
             number: NumberType::U64,
-            exact: ExactValue::Wide(u128::from(u64::MAX) * u128::from(u64::MAX)),
-            wrapped: 1,
+            exact: ExactValue::Exact((u128::from(u64::MAX) * u128::from(u64::MAX)).into()),
+            wrapped: 1.into(),
             location: test_location(),
         };
         assert_eq!(err.rule_id(), "A052");
@@ -3407,6 +3397,40 @@ mod tests {
         );
     }
 
+    /// A result beyond the 128-bit range has no figure to quote, so the message
+    /// says where it lies instead, and still quotes the wrapped value in the
+    /// remedy. No width the language has today can produce one, so the wording
+    /// is pinned here rather than through a program.
+    #[test]
+    fn display_constant_arithmetic_overflow_beyond_128_bits() {
+        let err = AnalysisDiagnostic::ConstantArithmeticOverflow {
+            expression: "a * b".to_string(),
+            operands: FoldedOperands::Binary(ConstInt::MAX, 2.into()),
+            op: GuardedOp::Mul,
+            number: NumberType::U64,
+            exact: ExactValue::Beyond128,
+            wrapped: u64::MAX.wrapping_mul(2).into(),
+            location: test_location(),
+        };
+        assert_eq!(err.rule_id(), "A052");
+        let text = err.to_string();
+        assert!(
+            text.contains(
+                "— the true result is beyond the 128-bit range, and so outside that range — so \
+                 this is not a value the program computes"
+            ),
+            "a result beyond the 128-bit range must be stated as such, got: {text}"
+        );
+        assert!(
+            !text.contains("the true result `"),
+            "no figure may be quoted for a result beyond the range, got: {text}"
+        );
+        assert!(
+            text.contains("write `wrapping(a * b)`, which computes `18446744073709551614`"),
+            "the remedy must still quote the wrapped value, got: {text}"
+        );
+    }
+
     /// `A059` names the operand twice — as written and as the constant it folds
     /// to — and states that the constant is a value of its own type, which is
     /// what makes the conversion, not the operand, the thing that fails. The
@@ -3416,10 +3440,10 @@ mod tests {
         let err = AnalysisDiagnostic::ConversionAlwaysTraps {
             expression: "LIMIT as u8".to_string(),
             operand_source: "LIMIT".to_string(),
-            value: 300,
+            value: 300.into(),
             from: NumberType::U16,
             to: NumberType::U8,
-            wrapped: 44,
+            wrapped: 44.into(),
             location: test_location(),
         };
         assert_eq!(err.rule_id(), "A059");
@@ -3442,10 +3466,10 @@ mod tests {
         let err = AnalysisDiagnostic::ConversionAlwaysTraps {
             expression: "(A - B) as i8".to_string(),
             operand_source: "(A - B)".to_string(),
-            value: -200,
+            value: (-200).into(),
             from: NumberType::I32,
             to: NumberType::I8,
-            wrapped: 56,
+            wrapped: 56.into(),
             location: test_location(),
         };
         let text = err.to_string();
@@ -3828,10 +3852,11 @@ mod tests {
              one function: 1 for the `self` receiver, 254 for 127 `i64` parameters, 1 for one \
              `u8` parameter and 1 for the hidden pointer a `Frame` result is written through; \
              SpaceWasm counts a function's parameters in four-byte words — two for an `i64` or \
-             `u64`, one for any other type, a struct or an array included, since it is passed \
-             as its address — and records the count in a single byte, so it refuses to load a \
-             module that declares more; pass related values together in a struct, which costs \
-             one word however many fields it has, or split the function"
+             `u64`, four for an `i128` or `u128`, one for any other type, a struct or an array \
+             included, since it is passed as its address — and records the count in a single \
+             byte, so it refuses to load a module that declares more; pass related values \
+             together in a struct, which costs one word however many fields it has, or split \
+             the function"
         );
     }
 

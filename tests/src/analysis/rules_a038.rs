@@ -541,4 +541,29 @@ mod analysis_rules_tests {
             "a struct literal with no field `@` must not trip A038"
         );
     }
+
+    /// The rule ids of every error the analysis reports for `source`.
+    fn wide_rule_ids(source: &str) -> Vec<&'static str> {
+        match analyze(source) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors.errors().iter().map(AnalysisDiagnostic::rule_id).collect(),
+        }
+    }
+
+    /// A 128-bit struct field initialised with `@` is a scalar field, not a
+    /// compound one, so it is not A038 (#559); a struct-typed field beside it is
+    /// the control that fires.
+    #[test]
+    fn a038_a_128_bit_field_is_a_scalar_field() {
+        for ty in ["u128", "i128"] {
+            let scalar = format!(
+                "struct S {{ a: i32; w: {ty}; }} fn main() -> i32 {{ forall {{ let s: S = S {{ a: 1, w: @ }}; }} return 0; }}"
+            );
+            assert!(!has_a038(&scalar), "`{ty}`: {:?}", wide_rule_ids(&scalar));
+            let compound = format!(
+                "struct In {{ w: {ty}; }} struct S {{ a: i32; i: In; }} fn main() -> i32 {{ forall {{ let s: S = S {{ a: 1, i: @ }}; }} return 0; }}"
+            );
+            assert!(has_a038(&compound), "control `{ty}`: {:?}", wide_rule_ids(&compound));
+        }
+    }
 }

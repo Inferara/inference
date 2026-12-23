@@ -2,7 +2,7 @@
 
 This document describes how `let` variable definitions are compiled to WebAssembly locals,
 covering the two-pass design that the WebAssembly binary format requires, the expression kinds
-that are accepted as initializers, and the type-dispatch logic inside `lower_literal`.
+that are accepted as initializers, and the type-dispatch logic inside `lower_number_literal`.
 
 ## Prerequisites
 
@@ -39,7 +39,8 @@ Pass 1 — pre_scan_locals
   Walk the entire function body (recursively into nested blocks and if/else arms).
   For every VariableDefinition or ConstantDefinition statement encountered,
   assign a sequential local index and record (name -> (index, ValType))
-  in locals_map.
+  in locals_map. A u128 or i128 binding takes two consecutive
+  indices, its low word first.
 
 Pass 2 — lower_statement
   Walk the function body again to emit instructions.
@@ -134,8 +135,8 @@ respectively, so the refusals are the defence for a caller that skipped analysis
 
 ### Literal
 
-A compile-time constant written directly in source. The compiler calls `lower_literal` to
-push the value onto the operand stack, then emits `local.set`.
+A value written directly in source. The compiler pushes it onto the operand stack
+(`lower_number_literal` for a number), then emits `local.set`.
 
 ```inference
 let x: i32 = 42;
@@ -177,6 +178,7 @@ reachability-lowered `exists`/`unique` spec-function body, where a `@` is instea
 ```inference
 let a: i32 = @;
 let b: i64 = @;
+let w: u128 = @;
 ```
 
 Generated instructions (for `let a: i32 = @`):
@@ -193,9 +195,10 @@ Generated instructions (for `let b: i64 = @`):
 local.set 1
 ```
 
-The uzumaki opcode is selected by consulting `TypedContext::is_node_i64`. If the node is
-typed as `i64` or `u64`, `UZUMAKI_I64_OPCODE (0x32)` is used; otherwise
-`UZUMAKI_I32_OPCODE (0x31)` is used.
+The uzumaki opcode is selected by the node's recorded type: `i64` and `u64` draw with
+`UZUMAKI_I64_OPCODE (0x32)`; `bool`, an enum and the integers narrower than 64 bits draw
+with `UZUMAKI_I32_OPCODE (0x31)`. A `u128` or `i128` takes two `i64` draws, low word
+first, which are then popped into the binding's two locals, high word first.
 
 For a declared type narrower than `i32` (`i8`/`u8`/`i16`/`u16`/`bool`/an enum), the
 draw is followed by a domain-constraint sequence before the `local.set`, so the
@@ -211,17 +214,16 @@ local.set 2
 
 `i8`/`i16` use `shl`+`shr_s` (sign-narrow) instead of `and`; `bool` uses `and 1`;
 a non-empty enum uses `rem_u <variant count>` (an empty enum is uninhabited and
-left unconstrained, since `rem_u 0` would trap). `i32`/`u32`/`i64`/`u64` draws —
-including both examples above — need no constraint, since their value set
+left unconstrained, since `rem_u 0` would trap). `i32`/`u32`/`i64`/`u64`/`u128`/`i128`
+draws — including the examples above — need no constraint, since their value set
 already spans the full draw width. See `emit_uzumaki_domain_constraint` in
 `compiler.rs`.
 
-## The `lower_literal` Type-Dispatch Logic
+## The `lower_number_literal` Type-Dispatch Logic
 
-`lower_literal` is a shared helper called by both `ConstantDefinition` and
-`VariableDefinition` arms. It takes a `&Literal` and emits the corresponding WASM const
-instruction. The type information comes from `TypedContext::get_node_typeinfo`, which
-carries the `TypeInfoKind` resolved by the type-checker.
+`lower_number_literal` emits the WASM const instruction, or pair of them, for a number
+literal wherever one is lowered. It parses the literal's text at the width of the type
+the type-checker recorded on it, read through `TypedContext::get_node_typeinfo`.
 
 ### Bool
 
@@ -262,9 +264,22 @@ and use `.cast_signed()` to obtain the `i64` bit pattern before emitting `i64.co
 ensures that `18446744073709551615` (which is `u64::MAX`) is emitted as `i64.const -1`,
 the correct 2's-complement bit pattern.
 
+### Number — i128 and u128
+
+A 128-bit literal parses to Rust `i128` or `u128` and is pushed by `wide::emit_const` as
+two `i64.const`, the low word and then the high word. For example, `let x: u128 = 1;`
+lowers to:
+
+```text
+i64.const 1   ; low word
+i64.const 0   ; high word
+local.set 1   ; x.hi
+local.set 0   ; x.lo
+```
+
 ### The remaining literal kinds
 
-An **array** literal is not lowered by `lower_literal` at all: it needs a named frame slot
+An **array** literal is not lowered as a scalar at all: it needs a named frame slot
 to be written into, so it is handled by the compound path described in
 [Arrays and Memory](arrays-and-memory.md).
 
@@ -280,14 +295,9 @@ rather than a malformed module.
 
 ## Relationship to `ConstantDefinition`
 
-`const` definitions use an identical code path for their values because `const` in Inference
-only accepts literal initializers. Both `VariableDefinition` (for `let`) and
-`ConstantDefinition` (for `const`) call `lower_literal` to push the value onto the stack,
-then emit `local.set <index>`. The index in both cases comes from `locals_map` populated
-during `pre_scan_locals`.
-
-The difference is that `ConstantDefinition` does not need to handle `Identifier` or
-`Uzumaki` initializers, because the grammar does not allow them as `const` values.
+A function-body `const` takes the same path as a `let`: both arms of `lower_statement` call
+`lower_named_binding_init`, which lowers the initializer expression and stores the result in
+the local (or pair of locals) that `pre_scan_locals` assigned in `locals_map`.
 
 ## Coverage Marks
 
@@ -297,8 +307,9 @@ exercised in tests:
 | Mark | Location | Meaning |
 |------|----------|---------|
 | `wasm_codegen_emit_variable_definition` | `lower_statement`, `VariableDefinition` arm | A `let` statement was lowered |
-| `wasm_codegen_variable_definition_uzumaki_i32` | uzumaki branch, i32 path | `let x: i32 = @` was lowered |
-| `wasm_codegen_variable_definition_uzumaki_i64` | uzumaki branch, i64 path | `let x: i64 = @` was lowered |
+| `wasm_codegen_emit_uzumaki_i32` | uzumaki arm, `i32` path | A `@` drawn as one `i32` was lowered |
+| `wasm_codegen_emit_uzumaki_i64` | uzumaki arm, `i64` path | A `@` drawn as one `i64` was lowered |
+| `wasm_codegen_emit_uzumaki_wide` | uzumaki arm, 128-bit path | A `u128`/`i128` `@` was lowered as two `i64` draws |
 | `wasm_codegen_uzumaki_domain_narrow_int` | `emit_uzumaki_domain_constraint`, sub-i32 arm | An `i8`/`u8`/`i16`/`u16` draw was mask/shift-narrowed |
 | `wasm_codegen_uzumaki_domain_bool` | `emit_uzumaki_domain_constraint`, `bool` arm | A `bool` draw was constrained via `and 1` |
 | `wasm_codegen_uzumaki_domain_enum` | `emit_uzumaki_domain_constraint`, non-empty enum arm | A non-empty enum draw was constrained via `rem_u <variant count>` |
@@ -311,7 +322,7 @@ bindings in `tests/test_data/codegen/wasm/base/local_variables/local_variables.i
 
 ## Related Files
 
-- `core/wasm-codegen/src/compiler.rs` — `pre_scan_locals`, `lower_statement`, `lower_literal`, `take_completed_function`
+- `core/wasm-codegen/src/compiler.rs` — `pre_scan_locals`, `lower_statement`, `lower_number_literal`, `take_completed_function`
 - `core/wasm-codegen/src/memory.rs` — `RegionEmit`
 - `core/wasm-codegen/docs/arrays-and-memory.md` — Region fill/copy lowering that uses `RegionEmit`
 - `core/wasm-codegen/README.md` — Crate-level overview and compilation phases

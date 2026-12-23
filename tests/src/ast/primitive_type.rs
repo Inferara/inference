@@ -35,6 +35,11 @@ fn test_simple_type_kind_as_str_i64() {
 }
 
 #[test]
+fn test_simple_type_kind_as_str_i128() {
+    assert_eq!(SimpleTypeKind::I128.as_str(), "i128");
+}
+
+#[test]
 fn test_simple_type_kind_as_str_u8() {
     assert_eq!(SimpleTypeKind::U8.as_str(), "u8");
 }
@@ -52,6 +57,34 @@ fn test_simple_type_kind_as_str_u32() {
 #[test]
 fn test_simple_type_kind_as_str_u64() {
     assert_eq!(SimpleTypeKind::U64.as_str(), "u64");
+}
+
+#[test]
+fn test_simple_type_kind_as_str_u128() {
+    assert_eq!(SimpleTypeKind::U128.as_str(), "u128");
+}
+
+/// Every primitive spelling reads back as the kind whose `as_str` it is.
+#[test]
+fn test_simple_type_kind_as_str_round_trips_through_its_spelling() {
+    for kind in [
+        SimpleTypeKind::Unit,
+        SimpleTypeKind::Bool,
+        SimpleTypeKind::I8,
+        SimpleTypeKind::I16,
+        SimpleTypeKind::I32,
+        SimpleTypeKind::I64,
+        SimpleTypeKind::I128,
+        SimpleTypeKind::U8,
+        SimpleTypeKind::U16,
+        SimpleTypeKind::U32,
+        SimpleTypeKind::U64,
+        SimpleTypeKind::U128,
+    ] {
+        assert_eq!(parse_simple_type(kind.as_str()), Some(kind), "{kind:?}");
+    }
+    assert_eq!(parse_simple_type("i256"), None);
+    assert_eq!(parse_simple_type("usize"), None);
 }
 
 /// Tests for `SimpleTypeKind` trait implementations.
@@ -300,18 +333,19 @@ fn test_parse_struct_field_type_bool_is_simple() {
 #[test]
 #[allow(unused_variables)]
 fn test_parse_all_signed_integer_types() {
-    let source = r#"fn test(a: i8, b: i16, c: i32, d: i64) {}"#;
+    let source = r#"fn test(a: i8, b: i16, c: i32, d: i64, e: i128) {}"#;
     let arena = build_ast(source.to_string());
 
     let func_id = find_function_by_name(&arena, "test").unwrap();
     if let Def::Function { args, .. } = &arena[func_id].kind {
-        assert_eq!(args.len(), 4);
+        assert_eq!(args.len(), 5);
 
         let expected_types = [
             SimpleTypeKind::I8,
             SimpleTypeKind::I16,
             SimpleTypeKind::I32,
             SimpleTypeKind::I64,
+            SimpleTypeKind::I128,
         ];
 
         for (i, (arg, expected)) in args.iter().zip(expected_types.iter()).enumerate() {
@@ -329,18 +363,19 @@ fn test_parse_all_signed_integer_types() {
 #[test]
 #[allow(unused_variables)]
 fn test_parse_all_unsigned_integer_types() {
-    let source = r#"fn test(a: u8, b: u16, c: u32, d: u64) {}"#;
+    let source = r#"fn test(a: u8, b: u16, c: u32, d: u64, e: u128) {}"#;
     let arena = build_ast(source.to_string());
 
     let func_id = find_function_by_name(&arena, "test").unwrap();
     if let Def::Function { args, .. } = &arena[func_id].kind {
-        assert_eq!(args.len(), 4);
+        assert_eq!(args.len(), 5);
 
         let expected_types = [
             SimpleTypeKind::U8,
             SimpleTypeKind::U16,
             SimpleTypeKind::U32,
             SimpleTypeKind::U64,
+            SimpleTypeKind::U128,
         ];
 
         for (i, (arg, expected)) in args.iter().zip(expected_types.iter()).enumerate() {

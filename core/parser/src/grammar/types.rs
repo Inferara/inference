@@ -11,16 +11,18 @@ use crate::parser::{CompletedMarker, Parser};
 use crate::syntax_kind::SyntaxKind;
 use crate::token_set::TokenSet;
 
-/// The primitive type keyword tokens (`i8`..`u64`, `bool`).
+/// The primitive type keyword tokens (`i8`..`u128`, `bool`).
 const PRIMITIVE_TYPE_KW: TokenSet = TokenSet::new(&[
     SyntaxKind::I8Kw,
     SyntaxKind::I16Kw,
     SyntaxKind::I32Kw,
     SyntaxKind::I64Kw,
+    SyntaxKind::I128Kw,
     SyntaxKind::U8Kw,
     SyntaxKind::U16Kw,
     SyntaxKind::U32Kw,
     SyntaxKind::U64Kw,
+    SyntaxKind::U128Kw,
     SyntaxKind::BoolKw,
 ]);
 
@@ -155,10 +157,12 @@ fn primitive_type(p: &mut Parser) {
         SyntaxKind::I16Kw => SyntaxKind::TypeI16,
         SyntaxKind::I32Kw => SyntaxKind::TypeI32,
         SyntaxKind::I64Kw => SyntaxKind::TypeI64,
+        SyntaxKind::I128Kw => SyntaxKind::TypeI128,
         SyntaxKind::U8Kw => SyntaxKind::TypeU8,
         SyntaxKind::U16Kw => SyntaxKind::TypeU16,
         SyntaxKind::U32Kw => SyntaxKind::TypeU32,
         SyntaxKind::U64Kw => SyntaxKind::TypeU64,
+        SyntaxKind::U128Kw => SyntaxKind::TypeU128,
         SyntaxKind::BoolKw => SyntaxKind::TypeBool,
         other => unreachable!("primitive_type called on {other:?}"),
     };
@@ -261,7 +265,7 @@ pub(crate) fn name(p: &mut Parser) {
 }
 
 /// Parses the `_simple_name` after the `::` of a qualified name, additionally
-/// accepting a primitive type keyword spelling (`i8`..`u64`, `bool`) as the
+/// accepting a primitive type keyword spelling (`i8`..`u128`, `bool`) as the
 /// identifier.
 ///
 /// Tree-sitter's GLR lexer is context-sensitive: in the `name` field of

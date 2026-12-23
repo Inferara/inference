@@ -85,7 +85,7 @@ hljs.registerLanguage("x86asm",function(){"use strict";return function(s){return
         hljs.QUOTE_STRING_MODE,
         {
           className: "type",
-          begin: /\b(?:i8|i16|i32|i64|u8|u16|u32|u64|bool|unit)\b/,
+          begin: /\b(?:i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|bool|unit)\b/,
           relevance: 0
         },
         {

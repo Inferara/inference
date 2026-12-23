@@ -8,8 +8,8 @@
 //!
 //! The regression this guards is specific. Had lowering kept reading the node
 //! span, `Expr::NumberLiteral.value` would be `"16i64"`, which fails A022's
-//! `i128` parse and is reported as "out of range" — a wrong, confusing second
-//! error next to a correct first one.
+//! parse of the digits and is reported as "out of range" — a wrong, confusing
+//! second error next to a correct first one.
 
 #[cfg(test)]
 mod tests {

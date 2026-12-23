@@ -82,6 +82,8 @@ impl ValScalar {
             | AbiType::U16
             | AbiType::I64
             | AbiType::U64
+            | AbiType::I128
+            | AbiType::U128
             | AbiType::Enum { .. }
             | AbiType::Struct { .. }
             | AbiType::Array { .. } => None,
@@ -99,8 +101,9 @@ pub(crate) enum ValReturn {
 
 impl ValReturn {
     /// The return this ABI gives back for `ret`, or `None` when it cannot carry
-    /// it. A compound return is `None` here as well: its hidden pointer
-    /// parameter is a linear-memory convention with no Val counterpart.
+    /// it. A pointer return (compound or 128-bit) is `None` here as well: its
+    /// hidden pointer parameter is a linear-memory convention with no Val
+    /// counterpart.
     pub(crate) fn from_abi(ret: &AbiReturn) -> Option<Self> {
         match ret {
             AbiReturn::Unit => Some(Self::Void),
@@ -220,6 +223,8 @@ pub(crate) fn render_type(ty: &AbiType) -> String {
         AbiType::U32 => "u32".to_string(),
         AbiType::I64 => "i64".to_string(),
         AbiType::U64 => "u64".to_string(),
+        AbiType::I128 => "i128".to_string(),
+        AbiType::U128 => "u128".to_string(),
         AbiType::Enum { name } | AbiType::Struct { name } => name.clone(),
         AbiType::Array { elem, len } => format!("[{}; {len}]", render_type(elem)),
     }
@@ -351,6 +356,8 @@ mod tests {
             AbiType::U16,
             AbiType::I64,
             AbiType::U64,
+            AbiType::I128,
+            AbiType::U128,
             AbiType::Enum {
                 name: "Colour".to_string(),
             },

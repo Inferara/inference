@@ -28,7 +28,8 @@
 mod checked_link_tests {
     use std::path::Path;
 
-    use inf_wasmparser::{BinaryReader, Parser, Payload};
+    use crate::utils::checked_indices;
+    use inf_wasmparser::{Parser, Payload};
     use inference::wasm_link::{resolve_external_modules, SearchPath};
     use inference::{LinkOptions, link_with_options, parse, type_check};
     use inference_type_checker::typed_context::TypedContext;
@@ -391,30 +392,6 @@ mod checked_link_tests {
         payload.extend_from_slice(spec.as_bytes());
         payload.push(0);
         payload
-    }
-
-    /// The function indices an `inference.checked` section lists, or `None` when
-    /// the module carries no such section.
-    fn checked_indices(wasm: &[u8]) -> Option<Vec<u32>> {
-        for payload in Parser::new(0).parse_all(wasm) {
-            let Payload::CustomSection(reader) = payload.expect("the module parses") else {
-                continue;
-            };
-            if reader.name() != CHECKED_SECTION_NAME {
-                continue;
-            }
-            let mut bytes = BinaryReader::new(reader.data(), 0);
-            let version = bytes.read_var_u32().expect("a version");
-            assert_eq!(version, CHECKED_SECTION_VERSION, "unexpected section version");
-            let count = bytes.read_var_u32().expect("a count");
-            let mut indices = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                indices.push(bytes.read_var_u32().expect("an index"));
-            }
-            assert_eq!(bytes.bytes_remaining(), 0, "trailing bytes in the payload");
-            return Some(indices);
-        }
-        None
     }
 
     /// `function index -> debug name` from the module's `name` section.

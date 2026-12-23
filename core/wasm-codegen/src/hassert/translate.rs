@@ -256,6 +256,53 @@
 //! symbolic read of one already-selected row. A chain with two non-constant
 //! steps is rejected: the split would be their product, and one obligation
 //! carries one such split per chain.
+//!
+//! ## A 128-bit value is a pair of typed `i64` leaves
+//!
+//! The term language has one machine word per term, and a `u128`/`i128` is
+//! two. A 128-bit value is therefore never a term: it is an
+//! [`HWideOperand`] — a pair of `i64` terms, low half first, a constant, or
+//! an `i64`/`i32` term extended to 128 bits — and only the flat 128-bit nodes
+//! ([`HAssert::WideDef`], [`HAssert::WideDiv`], [`HTerm::WideRel`]) take one.
+//! A parameter, a `let x: u128 = @`, and a 128-bit field or element of an
+//! aggregate introduction take two slots or levels each, and the leaf budget
+//! counts both. Both halves are typed `i64` at every binder and in every
+//! universal hypothesis: the verifier's division forms are undefined, and its
+//! remainder forms refutable, over a pair whose halves are not `i64` values,
+//! so an untyped half would let a prover pick its way past a definition.
+//!
+//! Every operator result is pinned to a fresh witness pair by its definition
+//! — `W_def` for `+ - * & | ^` (and for `-x` as `0 - x`, `~x` as
+//! `x ^ (2^128 - 1)`), `W_div_u`/`W_div_s` for `/`, `W_rem_u`/`W_rem_s` with
+//! a co-witness pair for `%` — so every operand of every 128-bit node is a
+//! leaf, and the obligation grows linearly with the source. The pairs ride
+//! the short-circuit witness machinery as *groups*: two levels per pair (four
+//! for a remainder), one typing guard per level, and one definition that is
+//! kept, with every guard of the group, as soon as the body reads any level of
+//! it ([`quantify_group`]). A comparison is `W_true (W_rel …)` — the `nz` of
+//! an `i32` truth term, as a one-word comparison is — except an `==` that
+//! pins (an existential or reachability `==`) over operands that cannot trap,
+//! which is `term_eq` half by half, the strict reading a one-word `==` has
+//! there; over one that can, the one atom keeps the trap inside it. A conversion to 128
+//! bits is an extension by the source's own signedness; a conversion from 128
+//! bits reads the low half and goes on as a conversion from 64 bits would.
+//! A 128-bit call argument is its two terms, so an application's arity is the
+//! compiled callee's.
+//!
+//! Refused, each tracked under a follow-up issue (#567 for `exists` and
+//! `unique`, #568 for the rest): a 128-bit shift ([`PCode::P002`]:
+//! the vocabulary has no shift for a pair); a 128-bit `/` or `%` inside a
+//! universal `assume`, or a 128-bit operator there over an operand that can
+//! trap ([`PCode::P002`]: the pinned definition would sit in a negative
+//! position, where its failure to denote refutes the assumption instead of
+//! leaving it undefined); a call whose result is 128-bit ([`PCode::P005`]:
+//! the callee returns it through a result pointer no application names); any
+//! 128-bit value in an `exists`/`unique` body ([`PCode::P004`], once per body:
+//! the frame a real run reaches holds the value as two locals reachability
+//! translation does not represent); a 128-bit value where a term takes one
+//! machine word ([`PCode::P004`]); and any 128-bit expression in a `unique`
+//! block ([`PCode::P004`], once per block: the block is read again as the
+//! premise of every rival, the other negative position).
 
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{BlockId, DefId, ExprId, IdentId, StmtId, TypeId};
@@ -264,9 +311,12 @@ use inference_ast::nodes::{
     file_label,
 };
 use inference_fn_key::{FnKey, merged_name};
-use inference_hassert::{HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HTerm};
+use inference_hassert::{
+    HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HTerm, HWideBits, HWideDiv, HWideOp,
+    HWideOperand, HWidePair, HWideRel,
+};
 use inference_type_checker::module_consts::ConstValue;
-use inference_type_checker::{ExternIndex, ExternKind};
+use inference_type_checker::{ConstInt, ExternIndex, ExternKind};
 use inference_type_checker::type_info::{CastKind, NumberType, TypeInfo, TypeInfoKind};
 use inference_type_checker::typed_context::TypedContext;
 use rustc_hash::FxHashMap;
@@ -363,6 +413,11 @@ enum Binding {
     /// An aggregate value — a compound `@`, a compound parameter, an
     /// array/struct literal, or a copy of one — held as its leaf tree.
     Aggregate(AggValue),
+    /// A 128-bit integer: a parameter or a drawn value (a pair of slots or of
+    /// levels), or a pure `let`, inlined as the leaf operand its right-hand
+    /// side translated to. Never an operator result: that is pinned to a
+    /// witness pair first, and the pair is what is bound.
+    Wide(HWideOperand),
 }
 
 /// Cumulative cap on the quantified scalar leaves one specification function
@@ -428,6 +483,8 @@ enum AggValue {
     Array(Vec<AggValue>),
     /// A struct, `(field_name, child)` in field-layout order.
     Struct(Vec<(String, AggValue)>),
+    /// A 128-bit leaf: two `i64` leaves read as one value.
+    Wide(HWideOperand),
     /// Bound in place of a rejected aggregate (out-of-surface shape, leaf
     /// budget, or a rejected introduction mode): any read at any path resolves
     /// to a silent zero sentinel without a second diagnostic — one mistake,
@@ -444,6 +501,11 @@ impl AggValue {
         match self {
             AggValue::Scalar(term) => {
                 out.push(term.clone());
+                true
+            }
+            AggValue::Wide(operand) => {
+                let (lo, hi) = wide_halves(operand);
+                out.extend([lo, hi]);
                 true
             }
             AggValue::Array(children) => children.iter().all(|child| child.collect_leaves(out)),
@@ -527,6 +589,8 @@ enum AggShape {
     /// A scalar leaf's numeric class and the value domain its declared element
     /// or field type admits.
     Scalar(HNumType, ScalarDomain),
+    /// A 128-bit leaf: two `i64` leaves, both typed, with no narrower domain.
+    Wide,
     /// An array of `u32` children of one shape.
     Array(Box<AggShape>, u32),
     /// A struct, `(field_name, field_shape)` in field-layout order.
@@ -539,10 +603,22 @@ impl AggShape {
     fn leaf_count(&self) -> u32 {
         match self {
             AggShape::Scalar(..) => 1,
+            AggShape::Wide => 2,
             AggShape::Array(elem, len) => elem.leaf_count().saturating_mul(*len),
             AggShape::Struct(fields) => fields
                 .iter()
                 .fold(0u32, |acc, (_, f)| acc.saturating_add(f.leaf_count())),
+        }
+    }
+
+    /// Whether any leaf is a 128-bit integer, which the leaf budget counts
+    /// twice.
+    fn holds_wide(&self) -> bool {
+        match self {
+            AggShape::Scalar(..) => false,
+            AggShape::Wide => true,
+            AggShape::Array(elem, _) => elem.holds_wide(),
+            AggShape::Struct(fields) => fields.iter().any(|(_, f)| f.holds_wide()),
         }
     }
 }
@@ -653,9 +729,23 @@ enum Binder {
     All,
 }
 
-/// One binder allocated but not yet wrapped around the assertion that reads it.
+/// One binder allocated but not yet wrapped around the assertion that reads
+/// it — or one *group* of binders that a single definition constrains together.
+///
+/// A scalar binder is one level whose definition carries everything it states.
+/// A 128-bit witness or variable is a group: two levels per pair, low half
+/// first, each with its own typing guard, and one definition — a `W_def`, a
+/// division form — spanning them all. A group is kept or dropped whole (see
+/// [`quantify_group`]), which a per-level rule could not do: the definition of
+/// `n / H` names the quotient's high half, which nothing may read.
 struct PendingBinder {
     quant: Binder,
+    /// How many consecutive levels the binder occupies: 1 for a scalar, 2 per
+    /// 128-bit pair.
+    levels: u32,
+    /// One typing guard per level, in level order, for a group; empty for a
+    /// scalar binder, whose typing (if any) is part of its definition.
+    typings: Vec<HAssert>,
     definition: HAssert,
 }
 
@@ -748,6 +838,12 @@ pub(super) struct SpecFnTranslator<'a> {
     prebound: FxHashMap<ExprId, Prebound>,
     /// How many `unique` blocks enclose the statement being translated.
     unique_nesting: u32,
+    /// How many universal `assume` blocks enclose the statement being
+    /// translated: nonzero exactly while it translates into the antecedent of
+    /// an `Himpl`, a negative position, where a pinned 128-bit result is
+    /// unsound unless its definition is total (see
+    /// [`Self::refuse_partial_wide_in_antecedent`]).
+    antecedent: u32,
 }
 
 impl<'a> SpecFnTranslator<'a> {
@@ -781,6 +877,7 @@ impl<'a> SpecFnTranslator<'a> {
             fn_name: String::new(),
             prebound: FxHashMap::default(),
             unique_nesting: 0,
+            antecedent: 0,
         }
     }
 
@@ -848,6 +945,12 @@ impl<'a> SpecFnTranslator<'a> {
         // a diagnostic, which is what lets the rest of the body report its own
         // mistakes in the same pass.
         self.reject_untranslatable_arithmetic(body);
+        // A reachability body that names a 128-bit value is refused once and
+        // not translated: every later read of the value would only restate
+        // the same refusal, and its obligation is discarded either way.
+        if mode == Mode::Reach && self.refuse_wide_in_reach(&args, body) {
+            return HAssert::True;
+        }
 
         self.bind_parameters(&args, mode);
         if body_kind == BlockKind::Unique {
@@ -927,6 +1030,17 @@ impl<'a> SpecFnTranslator<'a> {
         mode: Mode,
         name: &str,
     ) -> Binding {
+        if self.type_is_wide(ty) {
+            // Two slots, low half first — the order the compiled function
+            // takes the two `i64` parameters in — and one hypothesis typing
+            // both.
+            return Binding::Wide(if mode.is_universal() {
+                self.univ_wide_slots()
+            } else {
+                self.slots += 2;
+                wide_sentinel()
+            });
+        }
         if self.type_is_scalar(ty) {
             let slot = self.next_slot();
             // Resolved and admitted ahead of the mode split, like every other
@@ -950,13 +1064,14 @@ impl<'a> SpecFnTranslator<'a> {
                     PCode::P013,
                     location,
                     format!(
-                        "parameter `{name}` of type `{}` contributes {count} scalar leaves, and \
+                        "parameter `{name}` of type `{}` contributes {count} scalar leaves{}, and \
                          this specification already quantifies {} of the \
                          {SPEC_FN_MAX_QUANTIFIED_LEAVES} one function may hold: every leaf \
                          becomes its own quantified variable with its own typing guard, and the \
                          assertion encoding caps how deeply one obligation may nest; take the \
                          components the property reads as scalar parameters instead",
                         TypeInfo::from_type_id(self.arena, ty),
+                        wide_leaf_note(shape.holds_wide()),
                         self.leaves_introduced,
                     ),
                 );
@@ -991,6 +1106,50 @@ impl<'a> SpecFnTranslator<'a> {
         } else {
             Binding::Slot(slot)
         }
+    }
+
+    /// Refuses a reachability body that names a 128-bit value anywhere — a
+    /// parameter, a drawn or computed value, a literal, a constant, a
+    /// conversion either way — with one [`PCode::P004`] at the first, the
+    /// parameters before the body. Returns whether it did.
+    ///
+    /// The payload of such a body denotes against the frame a real run
+    /// reaches, where a 128-bit value is two locals the choice plan and the
+    /// reachability vocabulary have no reading for; a `forall` body quantifies
+    /// the same value as two typed leaves instead.
+    fn refuse_wide_in_reach(
+        &mut self,
+        args: &[inference_ast::nodes::ArgData],
+        body: BlockId,
+    ) -> bool {
+        let declared = args.iter().find_map(|arg| match &arg.kind {
+            ArgKind::Named { ty, .. } | ArgKind::Ignored { ty } | ArgKind::TypeOnly(ty) => self
+                .wide_leaf(&TypeInfo::from_type_id(self.arena, *ty).kind)
+                .map(|number| (arg.location, number)),
+            ArgKind::SelfRef { .. } => None,
+        });
+        let first = declared.or_else(|| self.first_wide_expression(body));
+        let Some((location, number)) = first else {
+            return false;
+        };
+        let message = wide_in_reach_message(number, self.reach_kind());
+        self.error(PCode::P004, location, message);
+        true
+    }
+
+    /// The location and 128-bit type of the first expression in `block`, at
+    /// any depth, whose type is or holds a 128-bit integer.
+    fn first_wide_expression(&self, block: BlockId) -> Option<(Location, NumberType)> {
+        let mut first = None;
+        Compiler::visit_body_expressions(self.arena, block, &mut |arena, expr_id| {
+            if first.is_none()
+                && let Some(info) = self.ctx.get_node_typeinfo(node_expr(expr_id))
+                && let Some(number) = self.wide_leaf(&info.kind)
+            {
+                first = Some((arena[expr_id].location, number));
+            }
+        });
+        first
     }
 
     /// The reachability-body [`PCode::P004`] message for a compound parameter.
@@ -1228,11 +1387,17 @@ impl<'a> SpecFnTranslator<'a> {
         // Pure `let`: translate the right-hand side once, then inline it. A
         // call-argument `@` or a short-circuit witness in the right-hand side
         // introduces binders that must scope over the rest of the block, since
-        // that is where the inlined term is read.
+        // that is where the inlined term is read. A 128-bit right-hand side is
+        // the leaf operand it translates to — a pinned witness pair where it
+        // computes anything.
         let base = self.pending.len();
-        let term = self.term(value_expr, mode);
+        let binding = if self.type_is_wide(ty) {
+            Binding::Wide(self.wide(value_expr, mode))
+        } else {
+            Binding::Term(self.term(value_expr, mode))
+        };
         let group = self.split_pending(base);
-        self.env.insert(name, Binding::Term(term));
+        self.env.insert(name, binding);
         self.scoped_over_rest(group, rest, mode)
     }
 
@@ -1259,6 +1424,9 @@ impl<'a> SpecFnTranslator<'a> {
             };
             self.env.insert(name, binding);
             return self.t_stmts(rest, mode);
+        }
+        if self.type_is_wide(ty) {
+            return self.t_wide_uzumaki_let(name, rest, mode);
         }
         if self.type_is_scalar(ty) {
             // Resolved once for every mode, including the reachability mode
@@ -1321,6 +1489,59 @@ impl<'a> SpecFnTranslator<'a> {
         self.t_compound_uzumaki_let(name, ty, value_expr, rest, mode)
     }
 
+    /// `let x: u128 = @;` (or `i128`): two quantified `i64` leaves, low half
+    /// first, both typed — two slots under one hypothesis universally, two
+    /// `Hall` binders over one hypothesis in a nested universal block, and an
+    /// existential pair, each half typed inside its own binder.
+    ///
+    /// A reachability body never gets here: it is refused whole before its
+    /// translation starts, the moment it names a 128-bit value.
+    fn t_wide_uzumaki_let(&mut self, name: String, rest: &[StmtId], mode: Mode) -> HAssert {
+        match mode {
+            Mode::Univ => {
+                let pair = self.univ_wide_slots();
+                self.env.insert(name, Binding::Wide(pair));
+                self.t_stmts(rest, Mode::Univ)
+            }
+            Mode::UnivLvl => {
+                let level = self.depth;
+                let (lo, hi) = (HTerm::LVar(level), HTerm::LVar(level + 1));
+                self.univ_guards.push(typed_pair(&lo, &hi));
+                self.env
+                    .insert(name, Binding::Wide(HWideOperand::pair(lo, hi)));
+                self.depth += 2;
+                let body = self.t_stmts(rest, Mode::UnivLvl);
+                self.depth -= 2;
+                HAssert::all(HAssert::all(body))
+            }
+            Mode::Exist => {
+                let level = self.depth;
+                let pair = (HTerm::LVar(level), HTerm::LVar(level + 1));
+                let typings = wide_typings(std::slice::from_ref(&pair));
+                self.env
+                    .insert(name, Binding::Wide(HWideOperand::pair(pair.0, pair.1)));
+                self.depth += 2;
+                let body = self.t_stmts(rest, Mode::Exist);
+                self.depth -= 2;
+                quantify_group(Binder::Ex, level, 2, typings, HAssert::True, body)
+            }
+            Mode::Reach => {
+                self.env.insert(name, Binding::Wide(wide_sentinel()));
+                self.t_stmts(rest, Mode::Reach)
+            }
+        }
+    }
+
+    /// Two fresh universal slots for a 128-bit value, low half first, and the
+    /// one hypothesis typing both — what a parameter, a `let … = @;` and a
+    /// leaf of an aggregate introduction take universally.
+    fn univ_wide_slots(&mut self) -> HWideOperand {
+        let lo = HTerm::Local(self.next_slot());
+        let hi = HTerm::Local(self.next_slot());
+        self.univ_guards.push(typed_pair(&lo, &hi));
+        HWideOperand::pair(lo, hi)
+    }
+
     /// A compound-type `let … = @;`. A supported shape quantifies one variable
     /// per scalar leaf (slots under universal quantification, nested `Hall`
     /// binders under nested-universal, nested `HA_ex` binders under
@@ -1346,13 +1567,14 @@ impl<'a> SpecFnTranslator<'a> {
                     PCode::P013,
                     self.arena[value_expr].location,
                     format!(
-                        "uzumaki (@) over compound type `{}` quantifies {count} scalar leaves, \
-                         and this specification already quantifies {} of the \
+                        "uzumaki (@) over compound type `{}` quantifies {count} scalar \
+                         leaves{}, and this specification already quantifies {} of the \
                          {SPEC_FN_MAX_QUANTIFIED_LEAVES} one function may hold: every leaf \
                          becomes its own quantified variable with its own typing guard, and the \
                          assertion encoding caps how deeply one obligation may nest; quantify a \
                          smaller aggregate, or only the components the property actually reads",
                         TypeInfo::from_type_id(self.arena, ty),
+                        wide_leaf_note(shape.holds_wide()),
                         self.leaves_introduced,
                     ),
                 );
@@ -1397,18 +1619,18 @@ impl<'a> SpecFnTranslator<'a> {
                     // Innermost first, so the last level allocated becomes the
                     // innermost binder and a bound dropped over an unread leaf
                     // cascades outward — the same walk, and the same shared
-                    // decision, every other binder site goes through.
-                    bounds
-                        .into_iter()
-                        .rev()
-                        .fold(body, |acc, (level, width, domain)| {
-                            quantify(
-                                Binder::Ex,
-                                level,
-                                typed(&HTerm::LVar(level), width, &domain),
-                                acc,
-                            )
-                        })
+                    // decision, every other binder site goes through. A 128-bit
+                    // leaf is one group of two levels, typed whole or not at all.
+                    bounds.into_iter().rev().fold(body, |acc, bound| {
+                        quantify_group(
+                            Binder::Ex,
+                            bound.base_level,
+                            bound.levels,
+                            bound.typings,
+                            HAssert::True,
+                            acc,
+                        )
+                    })
                 }
                 Mode::Reach => unreachable!("excluded above"),
             };
@@ -1515,7 +1737,7 @@ impl<'a> SpecFnTranslator<'a> {
         F: FnOnce(&mut Self) -> HAssert,
     {
         let outer_depth = self.depth;
-        self.depth = group.base_level + level_count(group.binders.len());
+        self.depth = group.base_level + binder_levels(&group.binders);
         let body = f(self);
         self.depth = outer_depth;
         wrap_binders(body, group)
@@ -1599,7 +1821,10 @@ impl<'a> SpecFnTranslator<'a> {
         };
         match kind {
             BlockKind::Assume => {
+                let negative = mode.is_universal();
+                self.antecedent += u32::from(negative);
                 let body = self.scoped_block(block_id, nested_exist_mode);
+                self.antecedent -= u32::from(negative);
                 match mode {
                     Mode::Univ | Mode::UnivLvl => {
                         let antecedent = self.drain_guards_over(body);
@@ -1656,7 +1881,11 @@ impl<'a> SpecFnTranslator<'a> {
     /// wraps them at a depth where their levels name something else.
     fn discard_term(&mut self, expr: ExprId, mode: Mode) {
         let base = self.pending.len();
-        let _ = self.term(expr, mode);
+        if self.expr_is_wide(expr) {
+            let _ = self.wide(expr, mode);
+        } else {
+            let _ = self.term(expr, mode);
+        }
         self.pending.truncate(base);
     }
 
@@ -1686,10 +1915,13 @@ impl<'a> SpecFnTranslator<'a> {
                 .insert(self.arena[name].name.clone(), Binding::Aggregate(agg));
             return self.scoped_over_rest(group, rest, mode);
         }
-        let term = self.term(value, mode);
+        let binding = if self.type_is_wide(ty) {
+            Binding::Wide(self.wide(value, mode))
+        } else {
+            Binding::Term(self.term(value, mode))
+        };
         let group = self.split_pending(base);
-        self.env
-            .insert(self.arena[name].name.clone(), Binding::Term(term));
+        self.env.insert(self.arena[name].name.clone(), binding);
         self.scoped_over_rest(group, rest, mode)
     }
 
@@ -1865,6 +2097,9 @@ impl<'a> SpecFnTranslator<'a> {
             let negated = matches!(op, OperatorKind::Ne);
             return self.aggregate_comparison(left, right, negated, mode);
         }
+        if let Some(number) = self.number_type_of(left).and_then(wide_number) {
+            return self.wide_comparison(left, right, op, number, mode);
+        }
         let (num_ty, unsigned) = self.operand_class(left);
         let ta = self.term(left, mode);
         let tb = self.term(right, mode);
@@ -1886,12 +2121,76 @@ impl<'a> SpecFnTranslator<'a> {
         }
     }
 
+    /// A comparison of two 128-bit operands in assertion position, on the
+    /// rule [`Self::p_comparison`] states for one-word operands.
+    ///
+    /// Every comparison is `W_true (W_rel …)` — the same `nz` of an `i32`
+    /// truth term a one-word comparison is — except `==` where an equality
+    /// pins (the existential and reachability positions). There a one-word
+    /// `==` is the strict `term_eq`, and the 128-bit equivalent is `term_eq`
+    /// of each half: true exactly where the two values are one, which is the
+    /// 64-bit reading half by half and the leafwise reading an aggregate `==`
+    /// already has.
+    ///
+    /// Only while both operands always denote, though. Two conjuncts are
+    /// refuted as soon as one is, so over an extension of a term that can
+    /// trap — `(x / y) as u128 == k` — the half that does not read the trap
+    /// would refute the comparison where the program traps, and inside an
+    /// `assume` that excludes the input. The single `W_true (W_rel WR_eq …)`
+    /// atom keeps the trap inside the atom, as a one-word comparison does.
+    fn wide_comparison(
+        &mut self,
+        left: ExprId,
+        right: ExprId,
+        op: &OperatorKind,
+        number: NumberType,
+        mode: Mode,
+    ) -> HAssert {
+        let rel = wide_relation(op, number.is_signed())
+            .expect("p_comparison only handles comparison operators");
+        let a = self.wide(left, mode);
+        let b = self.wide(right, mode);
+        let pins = match mode {
+            Mode::Exist | Mode::Reach => true,
+            Mode::Univ | Mode::UnivLvl => false,
+        };
+        match rel {
+            HWideRel::Eq if pins && !operand_may_fail(&a) && !operand_may_fail(&b) => {
+                let ((a_lo, a_hi), (b_lo, b_hi)) = (wide_halves(&a), wide_halves(&b));
+                HAssert::and(HAssert::TermEq(a_lo, b_lo), HAssert::TermEq(a_hi, b_hi))
+            }
+            HWideRel::Eq
+            | HWideRel::Ne
+            | HWideRel::LtU
+            | HWideRel::LeU
+            | HWideRel::GtU
+            | HWideRel::GeU
+            | HWideRel::LtS
+            | HWideRel::LeS
+            | HWideRel::GtS
+            | HWideRel::GeS => HAssert::wide_holds(rel, a, b),
+        }
+    }
+
     // ----- term translation ---------------------------------------------
 
     /// Translates an expression to a term. On an untranslatable expression a
     /// diagnostic is recorded and a zero sentinel returned, so a single pass
     /// still collects every problem before the build is discarded.
     fn term(&mut self, expr: ExprId, mode: Mode) -> HTerm {
+        // Every position that can hold a 128-bit value asks for it through
+        // [`Self::wide`]: an operand of a 128-bit operator or comparison, a
+        // conversion's operand, a call argument, a `let`. What is left is a
+        // position that takes one machine word — an array index — and there a
+        // 128-bit value has no single term to be.
+        if let Some(number) = self.number_type_of(expr).and_then(wide_number) {
+            self.error(
+                PCode::P004,
+                self.arena[expr].location,
+                wide_in_word_position_message(number),
+            );
+            return zero_sentinel();
+        }
         match &self.arena[expr].kind {
             Expr::Parenthesized { expr } => {
                 let expr = *expr;
@@ -1946,7 +2245,9 @@ impl<'a> SpecFnTranslator<'a> {
                 // against the value tree and take the leaf's term.
                 match self.agg_value(expr, mode) {
                     AggValue::Scalar(term) => term,
-                    AggValue::Sentinel => zero_sentinel(),
+                    // A 128-bit leaf carries its type on the read, which the
+                    // gate above refused before the chain was walked.
+                    AggValue::Sentinel | AggValue::Wide(_) => zero_sentinel(),
                     AggValue::Array(_) | AggValue::Struct(_) => {
                         // An aggregate-valued access read in scalar term
                         // position — ill-typed source the checker rejects
@@ -2032,7 +2333,29 @@ impl<'a> SpecFnTranslator<'a> {
             );
             return zero_sentinel();
         };
-        let term = self.term(operand, mode);
+        // A conversion to a 128-bit type is a 128-bit value, which only
+        // [`Self::wide`] translates; [`Self::term`]'s gate refuses it before
+        // dispatching here.
+        debug_assert!(
+            wide_number(to).is_none(),
+            "a conversion to `{}` reached the one-word conversion",
+            to.as_str()
+        );
+        // From a 128-bit source the conversion keeps the low bits, so it reads
+        // the low half of the operand's leaf pair and goes on exactly as a
+        // conversion from a 64-bit source would: wrapped to the `i32` class,
+        // then re-narrowed to a sub-word target.
+        let (term, from) = if wide_number(from).is_some() {
+            let operand = self.wide(operand, mode);
+            let from = if from.is_signed() {
+                NumberType::I64
+            } else {
+                NumberType::U64
+            };
+            (wide_halves(&operand).0, from)
+        } else {
+            (self.term(operand, mode), from)
+        };
         let (from_kind, to_kind) = (TypeInfoKind::Number(from), TypeInfoKind::Number(to));
         let converted = match (num_class(Some(&from_kind)), num_class(Some(&to_kind))) {
             (HNumType::I32, HNumType::I64) => {
@@ -2070,7 +2393,20 @@ impl<'a> SpecFnTranslator<'a> {
                  records a type for every literal",
             );
         match kind {
-            TypeInfoKind::Number(width) => HTerm::Const(number_const(width, value)),
+            TypeInfoKind::Number(width) => {
+                if let Some(constant) = number_const(width, value) {
+                    HTerm::Const(constant)
+                } else {
+                    // Not reached from `term`, whose 128-bit gate takes the
+                    // literal first; kept so the match over widths is total.
+                    self.error(
+                        PCode::P004,
+                        self.arena[expr].location,
+                        wide_in_word_position_message(width),
+                    );
+                    zero_sentinel()
+                }
+            }
             other => {
                 self.error(
                     PCode::P004,
@@ -2093,7 +2429,16 @@ impl<'a> SpecFnTranslator<'a> {
                 self.error_non_scalar_expr(expr);
                 zero_sentinel()
             }
-            Some(value) => const_scalar_term(value),
+            // A 128-bit scalar is taken by `term`'s gate before this call; the
+            // fallback exists because `const_scalar_term` is total.
+            Some(value) => const_scalar_term(value).unwrap_or_else(|number| {
+                self.error(
+                    PCode::P004,
+                    self.arena[expr].location,
+                    wide_in_word_position_message(number),
+                );
+                zero_sentinel()
+            }),
             None => zero_sentinel(),
         }
     }
@@ -2127,7 +2472,7 @@ impl<'a> SpecFnTranslator<'a> {
                     PCode::P013,
                     self.arena[at].location,
                     format!(
-                        "this `{rendered}` constant value has {count} scalar leaves, and this \
+                        "this `{rendered}` constant value has {count} scalar leaves{}, and this \
                          specification already quantifies {} of the \
                          {SPEC_FN_MAX_QUANTIFIED_LEAVES} one function may hold: each leaf \
                          becomes a term of its own, a comparison against the value or a \
@@ -2135,6 +2480,7 @@ impl<'a> SpecFnTranslator<'a> {
                          assertion encoding caps how deeply one obligation may nest; read the \
                          elements you need at constant indices, or state the property over a \
                          smaller constant",
+                        wide_leaf_note(const_holds_wide(value)),
                         self.leaves_introduced,
                     ),
                 );
@@ -2179,7 +2525,8 @@ impl<'a> SpecFnTranslator<'a> {
                     let Some(k) = self.fold_const_index(index) else {
                         return Some((value, reached, taken));
                     };
-                    let Some(element) = u32::try_from(k).ok().and_then(|p| value.element(p)) else {
+                    let position = k.to_u128().and_then(|p| u32::try_from(p).ok());
+                    let Some(element) = position.and_then(|p| value.element(p)) else {
                         let _ = self.reject_out_of_bounds(index, k, len as usize);
                         return None;
                     };
@@ -2228,7 +2575,9 @@ impl<'a> SpecFnTranslator<'a> {
             Some(Binding::Slot(n)) => HTerm::Local(*n),
             Some(Binding::Level(level)) => HTerm::LVar(*level),
             Some(Binding::Term(term) | Binding::Aggregate(AggValue::Scalar(term))) => term.clone(),
-            Some(Binding::Aggregate(AggValue::Sentinel)) => zero_sentinel(),
+            // A 128-bit binding read as one word is refused by `term`'s gate
+            // before this lookup, from the type the read carries.
+            Some(Binding::Aggregate(AggValue::Sentinel) | Binding::Wide(_)) => zero_sentinel(),
             Some(Binding::Aggregate(_)) | None => {
                 self.error_non_scalar_expr(expr);
                 zero_sentinel()
@@ -2259,6 +2608,16 @@ impl<'a> SpecFnTranslator<'a> {
         }
         if matches!(op, OperatorKind::And | OperatorKind::Or) {
             return self.short_circuit(left, right, op, mode);
+        }
+        // A comparison of two 128-bit operands is an `i32` truth term like
+        // any other; every other 128-bit operator has a 128-bit result, which
+        // only `wide` translates and `term`'s gate refuses before this point.
+        if let Some(number) = self.number_type_of(left).and_then(wide_number) {
+            let rel = wide_relation(op, number.is_signed())
+                .expect("a 128-bit operator with a 128-bit result is translated by `wide`");
+            let a = self.wide(left, mode);
+            let b = self.wide(right, mode);
+            return HTerm::wide_rel(rel, a, b);
         }
         let (num_ty, unsigned) = self.operand_class(left);
         let l = self.term(left, mode);
@@ -2363,11 +2722,8 @@ impl<'a> SpecFnTranslator<'a> {
     /// (`relop Eq 0`), bitwise `~` is `xor -1` (narrowed).
     fn unary(&mut self, expr: ExprId, inner: ExprId, op: &UnaryOperatorKind, mode: Mode) -> HTerm {
         let kind = self.ctx.get_node_typeinfo(node_expr(expr)).map(|t| t.kind);
-        let is_i64 = matches!(
-            kind,
-            Some(TypeInfoKind::Number(NumberType::I64 | NumberType::U64))
-        );
-        let num_ty = if is_i64 { HNumType::I64 } else { HNumType::I32 };
+        let num_ty = num_class(kind.as_ref());
+        let is_i64 = num_ty == HNumType::I64;
         let inner_term = self.term(inner, mode);
         match op {
             UnaryOperatorKind::Neg => {
@@ -2405,9 +2761,385 @@ impl<'a> SpecFnTranslator<'a> {
         }
     }
 
+    // ----- 128-bit translation --------------------------------------------
+
+    /// Translates an expression of a 128-bit type to the leaf operand that
+    /// stands for its value: a pair of slots or levels, a constant, an
+    /// extension of a one-word term — never an operator. Every operator result
+    /// is pinned to a fresh witness pair by its definition and the pair is
+    /// returned, so every operand of every 128-bit node is a leaf, the
+    /// obligation stays linear in the source, and the IR needs no recursive
+    /// 128-bit sort.
+    ///
+    /// Every operator denotes the wrapping machine operation modulo 2^128, as
+    /// all arithmetic in an obligation does. On an untranslatable expression a
+    /// diagnostic is recorded and the zero constant returned, as
+    /// [`Self::term`] does.
+    fn wide(&mut self, expr: ExprId, mode: Mode) -> HWideOperand {
+        match &self.arena[expr].kind {
+            Expr::Parenthesized { expr: inner } | Expr::ArithMode { expr: inner, .. } => {
+                let inner = *inner;
+                self.wide(inner, mode)
+            }
+            Expr::NumberLiteral { value } => {
+                let value = value.clone();
+                self.wide_literal(expr, &value)
+            }
+            Expr::Identifier(_) | Expr::TypeMemberAccess { .. }
+                if self.ctx.module_const_ref(expr).is_some() =>
+            {
+                match self.module_const(expr) {
+                    Some(ConstValue::Int { value, .. }) => wide_constant(*value),
+                    // A constant with no value carries its own diagnostic.
+                    _ => wide_sentinel(),
+                }
+            }
+            Expr::Identifier(ident_id) => {
+                let name = &self.arena[*ident_id].name;
+                match self.env.get(name) {
+                    Some(Binding::Wide(operand)) => operand.clone(),
+                    // A refused draw, already diagnosed.
+                    Some(Binding::Aggregate(AggValue::Sentinel)) => wide_sentinel(),
+                    _ => {
+                        self.error_non_scalar_expr(expr);
+                        wide_sentinel()
+                    }
+                }
+            }
+            Expr::ArrayIndexAccess { .. } | Expr::MemberAccess { .. } => {
+                match self.agg_value(expr, mode) {
+                    AggValue::Wide(operand) => operand,
+                    AggValue::Sentinel => wide_sentinel(),
+                    AggValue::Scalar(_) | AggValue::Array(_) | AggValue::Struct(_) => {
+                        self.error_non_scalar_expr(expr);
+                        wide_sentinel()
+                    }
+                }
+            }
+            Expr::Binary { left, right, op } => {
+                let (left, right, op) = (*left, *right, op.clone());
+                self.wide_binary(expr, left, right, &op, mode)
+            }
+            Expr::PrefixUnary { expr: inner, op } => {
+                let (inner, op) = (*inner, op.clone());
+                self.wide_unary(expr, inner, &op, mode)
+            }
+            Expr::Cast { expr: operand, .. } => {
+                let operand = *operand;
+                self.wide_cast(expr, operand, mode)
+            }
+            Expr::FunctionCall { .. } => {
+                if let Some(number) = self.number_type_of(expr).and_then(wide_number) {
+                    self.refuse_wide_result_call(expr, number);
+                }
+                wide_sentinel()
+            }
+            Expr::Uzumaki => {
+                // The one diagnostic `term` raises for a `@` in this position.
+                let _ = self.term(expr, mode);
+                wide_sentinel()
+            }
+            Expr::BoolLiteral { .. }
+            | Expr::StringLiteral { .. }
+            | Expr::UnitLiteral
+            | Expr::Type(_)
+            | Expr::TypeMemberAccess { .. }
+            | Expr::StructLiteral { .. }
+            | Expr::ArrayLiteral { .. }
+            | Expr::ArrayRepeat { .. } => {
+                // None of these has a 128-bit type in a checked program.
+                self.error(
+                    PCode::P004,
+                    self.arena[expr].location,
+                    unknown_type_term_message(),
+                );
+                wide_sentinel()
+            }
+        }
+    }
+
+    /// A number literal typed at a 128-bit width: its two's-complement bits.
+    fn wide_literal(&mut self, expr: ExprId, value: &str) -> HWideOperand {
+        if let Some(width) = self.number_type_of(expr) {
+            return wide_constant(number_value(width, value));
+        }
+        self.error(
+            PCode::P004,
+            self.arena[expr].location,
+            unknown_type_term_message(),
+        );
+        wide_sentinel()
+    }
+
+    /// A binary operator with a 128-bit result: `+ - * & | ^` pinned by
+    /// `W_def`, `/` and `%` by the division forms, a shift refused.
+    ///
+    /// Signedness is the result type's, which is both operands' type.
+    fn wide_binary(
+        &mut self,
+        expr: ExprId,
+        left: ExprId,
+        right: ExprId,
+        op: &OperatorKind,
+        mode: Mode,
+    ) -> HWideOperand {
+        let number = self.number_type_of(expr).unwrap_or(NumberType::U128);
+        let def_op = match op {
+            OperatorKind::Add => HWideOp::Add,
+            OperatorKind::Sub => HWideOp::Sub,
+            OperatorKind::Mul => HWideOp::Mul,
+            OperatorKind::BitAnd => HWideOp::And,
+            OperatorKind::BitOr => HWideOp::Or,
+            OperatorKind::BitXor => HWideOp::Xor,
+            OperatorKind::Div => {
+                let n = self.wide(left, mode);
+                let d = self.wide(right, mode);
+                let division = WidePartiality::Division;
+                if self.refuse_partial_wide_in_antecedent(expr, "/", number, division) {
+                    return wide_sentinel();
+                }
+                return self.pin_wide_quotient(number.is_signed(), n, d);
+            }
+            OperatorKind::Mod => {
+                let n = self.wide(left, mode);
+                let d = self.wide(right, mode);
+                let division = WidePartiality::Division;
+                if self.refuse_partial_wide_in_antecedent(expr, "%", number, division) {
+                    return wide_sentinel();
+                }
+                return self.pin_wide_remainder(number.is_signed(), n, d);
+            }
+            OperatorKind::Shl | OperatorKind::Shr => {
+                self.error(
+                    PCode::P002,
+                    self.arena[expr].location,
+                    wide_shift_message(binary_operator_spelling(op), number),
+                );
+                return wide_sentinel();
+            }
+            OperatorKind::Pow => {
+                self.error_no_encoding(self.arena[expr].location, "`**` (the power operator)");
+                return wide_sentinel();
+            }
+            OperatorKind::And
+            | OperatorKind::Or
+            | OperatorKind::Eq
+            | OperatorKind::Ne
+            | OperatorKind::Lt
+            | OperatorKind::Le
+            | OperatorKind::Gt
+            | OperatorKind::Ge => {
+                // A `bool` result, never a 128-bit one, in a checked program.
+                self.error(
+                    PCode::P004,
+                    self.arena[expr].location,
+                    unknown_type_term_message(),
+                );
+                return wide_sentinel();
+            }
+        };
+        let a = self.wide(left, mode);
+        let b = self.wide(right, mode);
+        if operand_may_fail(&a) || operand_may_fail(&b) {
+            let op = binary_operator_spelling(op);
+            if self.refuse_partial_wide_in_antecedent(expr, op, number, WidePartiality::Operand) {
+                return wide_sentinel();
+            }
+        }
+        self.pin_wide_def(def_op, a, b)
+    }
+
+    /// A prefix operator with a 128-bit result: `-x` is `0 - x` and `~x` is
+    /// `x ^ (2^128 - 1)`, both pinned by `W_def`. Over a constant they are
+    /// folded instead, so a negative literal stays the constant it names.
+    fn wide_unary(
+        &mut self,
+        expr: ExprId,
+        inner: ExprId,
+        op: &UnaryOperatorKind,
+        mode: Mode,
+    ) -> HWideOperand {
+        let operand = self.wide(inner, mode);
+        if operand_may_fail(&operand) {
+            let spelling = match op {
+                UnaryOperatorKind::Neg => "-",
+                UnaryOperatorKind::BitNot => "~",
+                UnaryOperatorKind::Not => "!",
+            };
+            let number = self.number_type_of(expr).unwrap_or(NumberType::U128);
+            if self.refuse_partial_wide_in_antecedent(
+                expr,
+                spelling,
+                number,
+                WidePartiality::Operand,
+            ) {
+                return wide_sentinel();
+            }
+        }
+        match op {
+            UnaryOperatorKind::Neg => match operand {
+                HWideOperand::Const(bits) => {
+                    HWideOperand::constant(bits.get().wrapping_neg())
+                }
+                operand => self.pin_wide_def(HWideOp::Sub, HWideOperand::constant(0), operand),
+            },
+            UnaryOperatorKind::BitNot => match operand {
+                HWideOperand::Const(bits) => HWideOperand::constant(!bits.get()),
+                operand => {
+                    self.pin_wide_def(HWideOp::Xor, operand, HWideOperand::constant(u128::MAX))
+                }
+            },
+            UnaryOperatorKind::Not => {
+                // `!` takes and gives a `bool` in a checked program.
+                self.error(
+                    PCode::P004,
+                    self.arena[expr].location,
+                    unknown_type_term_message(),
+                );
+                wide_sentinel()
+            }
+        }
+    }
+
+    /// The conversion `operand as T` to a 128-bit `T`, the wrapping one as
+    /// every conversion in an obligation is: a 128-bit operand is the same
+    /// pair under either signedness, and a one-word operand is extended by its
+    /// *own* signedness — `W_ext` from an `i64`-class value, `W_ext32` from an
+    /// `i32`-class one, which holds a sub-word value already sign- or
+    /// zero-extended to its word by the source's signedness.
+    fn wide_cast(&mut self, expr: ExprId, operand: ExprId, mode: Mode) -> HWideOperand {
+        let Some(from) = self.number_type_of(operand) else {
+            self.error(
+                PCode::P004,
+                self.arena[expr].location,
+                unknown_type_term_message(),
+            );
+            return wide_sentinel();
+        };
+        if wide_number(from).is_some() {
+            return self.wide(operand, mode);
+        }
+        let term = self.term(operand, mode);
+        match num_class(Some(&TypeInfoKind::Number(from))) {
+            HNumType::I64 => HWideOperand::ext(from.is_signed(), term),
+            HNumType::I32 => HWideOperand::ext32(from.is_signed(), term),
+        }
+    }
+
+    /// Refuses, with [`PCode::P002`], a 128-bit result about to be pinned
+    /// inside a universal `assume` when its definition can fail to denote,
+    /// and returns whether it did.
+    ///
+    /// A pinned result is a group `∃w. (def ∧ rest)`, and inside an `Himpl`
+    /// antecedent that group sits in negative position. The strictified
+    /// conjunction is refuted as soon as either side is, so at an input where
+    /// `def` does not denote — a division by zero, an operand that traps — a
+    /// `rest` false of every witness refutes the whole group: the assumption
+    /// then excludes the trapping input instead of leaving the claim
+    /// undefined there, and the obligation becomes provable for the wrong
+    /// reason. A one-word operator is immune, because its partial term stays
+    /// inside the atom that reads it. A total definition — a `W_def` over
+    /// operands that always denote — has exactly one typed witness for every
+    /// input, so it is sound in either position and is not refused; neither
+    /// is a 128-bit comparison, which pins nothing.
+    fn refuse_partial_wide_in_antecedent(
+        &mut self,
+        expr: ExprId,
+        op: &str,
+        number: NumberType,
+        partiality: WidePartiality,
+    ) -> bool {
+        if self.antecedent == 0 {
+            return false;
+        }
+        self.error(
+            PCode::P002,
+            self.arena[expr].location,
+            wide_in_antecedent_message(op, number, partiality),
+        );
+        true
+    }
+
+    /// Pins `a op b` to a fresh witness pair by `W_def`, and returns the pair.
+    fn pin_wide_def(&mut self, op: HWideOp, a: HWideOperand, b: HWideOperand) -> HWideOperand {
+        let pairs = self.bind_wide_witnesses(1, |pairs| {
+            HAssert::wide_def(op, a, b, pairs[0].clone())
+        });
+        let [(lo, hi)]: [HWidePair; 1] = pairs.try_into().expect("one pair was allocated");
+        HWideOperand::pair(lo, hi)
+    }
+
+    /// Pins `n / d` to a fresh quotient pair by `W_div_u` or `W_div_s`, which
+    /// are undefined exactly where the division traps.
+    fn pin_wide_quotient(
+        &mut self,
+        signed: bool,
+        n: HWideOperand,
+        d: HWideOperand,
+    ) -> HWideOperand {
+        let pairs = self.bind_wide_witnesses(1, |pairs| {
+            let q = pairs[0].clone();
+            HAssert::wide_div(if signed {
+                HWideDiv::DivS { n, d, q }
+            } else {
+                HWideDiv::DivU { n, d, q }
+            })
+        });
+        let [(lo, hi)]: [HWidePair; 1] = pairs.try_into().expect("one pair was allocated");
+        HWideOperand::pair(lo, hi)
+    }
+
+    /// Pins `n % d` to a fresh remainder pair by `W_rem_u` or `W_rem_s`, with
+    /// the co-witness each form needs in front of it: the quotient for the
+    /// unsigned form, the quotient's unsigned magnitude for the signed one —
+    /// which exists at `MIN % -1`, where the remainder is defined and the
+    /// quotient is not. Four levels, one group; the remainder is the second
+    /// pair, and nothing reads the first.
+    fn pin_wide_remainder(
+        &mut self,
+        signed: bool,
+        n: HWideOperand,
+        d: HWideOperand,
+    ) -> HWideOperand {
+        let pairs = self.bind_wide_witnesses(2, |pairs| {
+            let (co, r) = (pairs[0].clone(), pairs[1].clone());
+            HAssert::wide_div(if signed {
+                HWideDiv::RemS { n, d, m: co, r }
+            } else {
+                HWideDiv::RemU { n, d, q: co, r }
+            })
+        });
+        let [_, (lo, hi)]: [HWidePair; 2] = pairs.try_into().expect("two pairs were allocated");
+        HWideOperand::pair(lo, hi)
+    }
+
+    /// The [`PCode::P005`] refusal of a call whose result is 128-bit, in a
+    /// term or as a statement alike: the compiled callee returns the value
+    /// through a leading result pointer the call does not write, so no
+    /// application over the written arguments names it.
+    fn refuse_wide_result_call(&mut self, call_expr: ExprId, number: NumberType) {
+        let (function, _) = self.call_parts(call_expr);
+        let name = self.call_display_name(function);
+        let ty = number.as_str();
+        self.error(
+            PCode::P005,
+            self.arena[function].location,
+            format!(
+                "call to `{name}` cannot be used in a specification (it returns `{ty}` through a \
+                 hidden result pointer, so no application can name its result — tracked under \
+                 issue #568); write the callee's expression inline, or split the callee into two \
+                 functions that return the low and high 64-bit halves and call those"
+            ),
+        );
+    }
+
     /// A call in term position: a single scalar result becomes a `T_app` term,
     /// anything else is [`PCode::P005`].
     fn call_term(&mut self, call_expr: ExprId, mode: Mode) -> HTerm {
+        if let Some(number) = self.number_type_of(call_expr).and_then(wide_number) {
+            self.refuse_wide_result_call(call_expr, number);
+            return zero_sentinel();
+        }
         let (function, args) = self.call_parts(call_expr);
         match self.resolve_callee(function) {
             Ok(callee) => match self.result_class(call_expr, callee.def_id()) {
@@ -2429,7 +3161,15 @@ impl<'a> SpecFnTranslator<'a> {
     }
 
     /// A bare statement call, realized as `HA_app_ok` at any result arity.
+    ///
+    /// A call returning a 128-bit integer is refused, as it is in a term: see
+    /// [`Self::refuse_wide_result_call`].
     fn app_ok(&mut self, call_expr: ExprId, mode: Mode) -> HAssert {
+        if let Some(number) = self.number_type_of(call_expr).and_then(wide_number) {
+            cov_mark::hit!(wasm_codegen_hassert_wide_result_call_rejected);
+            self.refuse_wide_result_call(call_expr, number);
+            return HAssert::True;
+        }
         let (function, args) = self.call_parts(call_expr);
         match self.resolve_callee(function) {
             Ok(callee) => {
@@ -2446,16 +3186,46 @@ impl<'a> SpecFnTranslator<'a> {
 
     /// Translates a call's arguments, with `@` in argument position taking a
     /// fresh slot (universal) or an existential binder (existential).
+    ///
+    /// A 128-bit argument is passed as its two `i64` terms, low half first —
+    /// the two parameters the compiled callee declares for it — so the
+    /// application's arity is the callee's WebAssembly arity. A constant or an
+    /// extension is spelled out as two closed terms ([`wide_halves`]) rather
+    /// than pinned to a witness: nothing about it needs one.
     fn arg_terms(&mut self, args: &[(Option<IdentId>, ExprId)], mode: Mode) -> Vec<HTerm> {
-        args.iter()
-            .map(|(_, arg)| {
-                if matches!(self.arena[*arg].kind, Expr::Uzumaki) {
-                    self.uzumaki_argument(*arg, mode)
+        let mut terms = Vec::with_capacity(args.len());
+        for &(_, arg) in args {
+            let uzumaki = matches!(self.arena[arg].kind, Expr::Uzumaki);
+            if self.expr_is_wide(arg) {
+                let operand = if uzumaki {
+                    self.wide_uzumaki_argument(mode)
                 } else {
-                    self.term(*arg, mode)
-                }
-            })
-            .collect()
+                    self.wide(arg, mode)
+                };
+                let (lo, hi) = wide_halves(&operand);
+                terms.extend([lo, hi]);
+            } else if uzumaki {
+                terms.push(self.uzumaki_argument(arg, mode));
+            } else {
+                terms.push(self.term(arg, mode));
+            }
+        }
+        terms
+    }
+
+    /// A `@` passed for a 128-bit parameter: two fresh slots under one
+    /// hypothesis universally, and otherwise a pending pair of binders — `Hall`
+    /// in a nested universal block, `HA_ex` in an existential one — both halves
+    /// typed `i64` inside their binders. A 128-bit integer has no narrower
+    /// domain to state.
+    fn wide_uzumaki_argument(&mut self, mode: Mode) -> HWideOperand {
+        match mode {
+            Mode::Univ => self.univ_wide_slots(),
+            Mode::UnivLvl => self.bind_wide_variable(Binder::All),
+            Mode::Exist => self.bind_wide_variable(Binder::Ex),
+            // Refused whole before translation starts.
+            Mode::Reach => wide_sentinel(),
+        }
     }
 
     /// A `@` in call-argument position: an anonymous universal slot, a pending
@@ -2874,6 +3644,16 @@ impl<'a> SpecFnTranslator<'a> {
             self.refuse_unique_nesting(location);
             return HAssert::True;
         }
+        // A reachability body naming a 128-bit value was refused whole before
+        // its translation started. Anywhere else, a block that names one is
+        // refused once and not read: its second reading is the premise of
+        // every rival, a negative position where a pinned 128-bit result can
+        // rule a rival out instead of leaving the premise undefined, and its
+        // values are compared with their rivals one machine word at a time.
+        if !reach && let Some((at, number)) = self.first_wide_expression(block_id) {
+            self.error(PCode::P004, at, wide_in_unique_block_message(number));
+            return HAssert::True;
+        }
 
         let before = self.diags.len();
         let mut scan = UniqueScan::new(UniqueScope::Block, reach);
@@ -3155,9 +3935,11 @@ impl<'a> SpecFnTranslator<'a> {
         let location = self.arena[draw].location;
         let rendered = TypeInfo::from_type_id(self.arena, ty).to_string();
         let aggregate = self.type_is_aggregate(ty);
+        let wide = self.type_is_wide(ty);
         // What the refused draw is bound to while the rest of the block is
-        // read for its other diagnostics: an aggregate's reads resolve
-        // silently, and a scalar takes a level nothing will ever wrap.
+        // read for its other diagnostics: an aggregate's or a 128-bit value's
+        // reads resolve silently, and a scalar takes a level nothing will ever
+        // wrap.
         let planned = if scan.reach {
             self.reach
                 .as_ref()
@@ -3165,7 +3947,7 @@ impl<'a> SpecFnTranslator<'a> {
         } else {
             None
         };
-        let stand_in = match (aggregate, planned) {
+        let stand_in = match (aggregate || wide, planned) {
             (true, _) => Prebound::Sentinel,
             (false, Some(slot)) => Prebound::Slot(slot),
             (false, None) => Prebound::Level(self.depth),
@@ -3212,6 +3994,15 @@ impl<'a> SpecFnTranslator<'a> {
             return;
         }
         scan.direct_draws += 1;
+        if wide {
+            // Never reached in practice: a `unique`-quantified function naming
+            // a 128-bit value is refused whole before its translation starts,
+            // and a `unique` block naming one before it is scanned. Kept so a
+            // draw that did get here is bound silently rather than read as a
+            // one-word value.
+            scan.rejected.push((draw, stand_in));
+            return;
+        }
         if aggregate && scan.scope == UniqueScope::Body {
             // The ordinary `let` path refuses a compound choice in a body
             // judged by running it, in the wording for that judgment.
@@ -3471,13 +4262,25 @@ impl<'a> SpecFnTranslator<'a> {
         resolved.map_or(ScalarDomain::Full, |info| enum_tag_domain(&info))
     }
 
-    /// Whether a declared type is a scalar the term language can represent (a
-    /// bool, an integer, or an enum).
+    /// Whether a declared type is a scalar the term language represents as one
+    /// term (a bool, an integer of at most 64 bits, or an enum). A 128-bit
+    /// integer is two, and every site that introduces one asks
+    /// [`Self::type_is_wide`] first.
     fn type_is_scalar(&self, ty: TypeId) -> bool {
         self.kind_is_scalar_in(
             &TypeInfo::from_type_id(self.arena, ty).kind,
             self.module_path,
         )
+    }
+
+    /// Whether a declared type is a 128-bit integer.
+    fn type_is_wide(&self, ty: TypeId) -> bool {
+        wide_scalar_leaf(&TypeInfo::from_type_id(self.arena, ty).kind).is_some()
+    }
+
+    /// Whether an expression's recorded type is a 128-bit integer.
+    fn expr_is_wide(&self, expr: ExprId) -> bool {
+        self.number_type_of(expr).and_then(wide_number).is_some()
     }
 
     /// Whether a type kind is a scalar as referenced from the file whose
@@ -3486,7 +4289,8 @@ impl<'a> SpecFnTranslator<'a> {
     /// *field's* type resolves relative to the struct's defining file.
     fn kind_is_scalar_in(&self, kind: &TypeInfoKind, module_path: &[String]) -> bool {
         match kind {
-            TypeInfoKind::Bool | TypeInfoKind::Number(_) | TypeInfoKind::Enum(_, _) => true,
+            TypeInfoKind::Bool | TypeInfoKind::Enum(_, _) => true,
+            TypeInfoKind::Number(number) => wide_number(*number).is_none(),
             TypeInfoKind::Custom(name) => self.ctx.lookup_enum_in(name, module_path).is_some(),
             TypeInfoKind::Qualified(path) => {
                 let segments: Vec<String> = path.split("::").map(str::to_string).collect();
@@ -3594,6 +4398,7 @@ impl<'a> SpecFnTranslator<'a> {
                 num_class(Some(kind)),
                 self.domain_of_kind(kind, self.module_path),
             )),
+            _ if wide_scalar_leaf(kind).is_some() => Some(AggShape::Wide),
             _ => None,
         }
     }
@@ -3615,6 +4420,8 @@ impl<'a> SpecFnTranslator<'a> {
             let kind = &field.type_info.kind;
             let shape = if self.kind_is_scalar_in(kind, &defining) {
                 AggShape::Scalar(num_class(Some(kind)), self.domain_of_kind(kind, &defining))
+            } else if wide_scalar_leaf(kind).is_some() {
+                AggShape::Wide
             } else if let TypeInfoKind::Array(elem, len) = kind
                 && self.kind_is_scalar_in(&elem.kind, &defining)
             {
@@ -3625,6 +4432,10 @@ impl<'a> SpecFnTranslator<'a> {
                     )),
                     *len,
                 )
+            } else if let TypeInfoKind::Array(elem, len) = kind
+                && wide_scalar_leaf(&elem.kind).is_some()
+            {
+                AggShape::Array(Box::new(AggShape::Wide), *len)
             } else {
                 return None;
             };
@@ -3660,6 +4471,7 @@ impl<'a> SpecFnTranslator<'a> {
                 self.push_univ_guard(slot, *width, domain);
                 AggValue::Scalar(HTerm::Local(slot))
             }
+            AggShape::Wide => AggValue::Wide(self.univ_wide_slots()),
             AggShape::Array(elem, len) => {
                 AggValue::Array((0..*len).map(|_| self.univ_agg_value(elem)).collect())
             }
@@ -3687,6 +4499,13 @@ impl<'a> SpecFnTranslator<'a> {
                 *next_level += 1;
                 self.push_lvar_guard(level, *width, domain);
                 AggValue::Scalar(HTerm::LVar(level))
+            }
+            AggShape::Wide => {
+                let level = *next_level;
+                *next_level += 2;
+                let (lo, hi) = (HTerm::LVar(level), HTerm::LVar(level + 1));
+                self.univ_guards.push(typed_pair(&lo, &hi));
+                AggValue::Wide(HWideOperand::pair(lo, hi))
             }
             AggShape::Array(elem, len) => AggValue::Array(
                 (0..*len)
@@ -3846,7 +4665,8 @@ impl<'a> SpecFnTranslator<'a> {
                 let len = children.len();
                 match self.fold_const_index(index) {
                     Some(k) => {
-                        let position = usize::try_from(k).ok().filter(|p| *p < len);
+                        let position = k.to_u128().and_then(|p| usize::try_from(p).ok());
+                        let position = position.filter(|p| *p < len);
                         let Some(position) = position else {
                             return self.reject_out_of_bounds(index, k, len);
                         };
@@ -3862,7 +4682,12 @@ impl<'a> SpecFnTranslator<'a> {
     /// direct-literal index, at the folded-constant path `A037`'s pattern
     /// cannot see — and the no-analysis code generation paths make this the
     /// only guard for either spelling.
-    fn reject_out_of_bounds(&mut self, index: ExprId, k: i128, len: usize) -> Option<ChainValue> {
+    fn reject_out_of_bounds(
+        &mut self,
+        index: ExprId,
+        k: ConstInt,
+        len: usize,
+    ) -> Option<ChainValue> {
         self.error(
             PCode::P014,
             self.arena[index].location,
@@ -4313,11 +5138,15 @@ impl<'a> SpecFnTranslator<'a> {
         class: HNumType,
         candidates: &[AggValue],
     ) -> AggValue {
+        if let Some(AggValue::Wide(_)) = candidates.first() {
+            return self.symbolic_wide_element(index, class, candidates);
+        }
         let mut leaves = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             match candidate {
                 AggValue::Scalar(term) => leaves.push(term.clone()),
                 AggValue::Sentinel => return AggValue::Sentinel,
+                AggValue::Wide(_) => unreachable!("sibling elements share one type"),
                 AggValue::Array(_) | AggValue::Struct(_) => {
                     // The chain does not end at a scalar: a case split pins
                     // one value, and an aggregate element would need one
@@ -4353,6 +5182,49 @@ impl<'a> SpecFnTranslator<'a> {
             HAssert::and(range, conjoin(cases))
         });
         AggValue::Scalar(element)
+    }
+
+    /// [`Self::symbolic_element`] over 128-bit elements: a fresh witness pair,
+    /// both halves typed, pinned by the same range bound and one case per
+    /// element, each case equating the pair half by half.
+    fn symbolic_wide_element(
+        &mut self,
+        index: &HTerm,
+        class: HNumType,
+        candidates: &[AggValue],
+    ) -> AggValue {
+        let mut leaves = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            match candidate {
+                AggValue::Wide(operand) => leaves.push(wide_halves(operand)),
+                AggValue::Sentinel => return AggValue::Sentinel,
+                AggValue::Scalar(_) | AggValue::Array(_) | AggValue::Struct(_) => {
+                    unreachable!("sibling elements share one type")
+                }
+            }
+        }
+        let extent = index_const(class, leaves.len());
+        let range = HAssert::nz(relop(class, HRelop::LtU, index.clone(), extent));
+        let index = index.clone();
+        let pairs = self.bind_wide_witnesses(1, move |pairs| {
+            let (v_lo, v_hi) = &pairs[0];
+            let cases = leaves
+                .into_iter()
+                .enumerate()
+                .map(|(case, (lo, hi))| {
+                    HAssert::imp(
+                        HAssert::TermEq(index.clone(), index_const(class, case)),
+                        HAssert::and(
+                            HAssert::TermEq(v_lo.clone(), lo),
+                            HAssert::TermEq(v_hi.clone(), hi),
+                        ),
+                    )
+                })
+                .collect();
+            HAssert::and(range, conjoin(cases))
+        });
+        let [(lo, hi)]: [HWidePair; 1] = pairs.try_into().expect("one pair was allocated");
+        AggValue::Wide(HWideOperand::pair(lo, hi))
     }
 
     /// An array/struct literal in aggregate position: an introduction of
@@ -4402,12 +5274,13 @@ impl<'a> SpecFnTranslator<'a> {
                 PCode::P013,
                 self.arena[expr].location,
                 format!(
-                    "this `{rendered}` literal has {count} scalar leaves, and this \
+                    "this `{rendered}` literal has {count} scalar leaves{}, and this \
                      specification already quantifies {} of the \
                      {SPEC_FN_MAX_QUANTIFIED_LEAVES} one function may hold: each leaf becomes a \
                      term of its own, a comparison against the value nests one conjunct per \
                      leaf, and the assertion encoding caps how deeply one obligation may nest; \
                      build a smaller value, or state the property over the elements it reads",
+                    wide_leaf_note(shape.holds_wide()),
                     self.leaves_introduced,
                 ),
             );
@@ -4497,9 +5370,10 @@ impl<'a> SpecFnTranslator<'a> {
     /// without a re-count either, its leaves being this literal's own.
     fn literal_child(&mut self, expr: ExprId, shape: &AggShape, mode: Mode) -> AggValue {
         let child = self.arena.peel_transparent(expr);
-        if let AggShape::Scalar(..) = shape {
-            let term = self.term(child, mode);
-            return AggValue::Scalar(term);
+        match shape {
+            AggShape::Scalar(..) => return AggValue::Scalar(self.term(child, mode)),
+            AggShape::Wide => return AggValue::Wide(self.wide(child, mode)),
+            AggShape::Array(..) | AggShape::Struct(_) => {}
         }
         match &self.arena[child].kind {
             Expr::ArrayLiteral { .. } | Expr::ArrayRepeat { .. } | Expr::StructLiteral { .. } => {
@@ -4528,8 +5402,8 @@ impl<'a> SpecFnTranslator<'a> {
     /// The result is the number the source names, read at its recorded type's
     /// signedness — not the bit pattern the term language carries it at, under
     /// which an unsigned index would fold to a negative number no reader could
-    /// find in the program. `i128` holds every width at either reading, so no
-    /// intermediate result wraps unseen.
+    /// find in the program. [`ConstInt`] holds every width at either reading,
+    /// so no intermediate result wraps unseen.
     ///
     /// An operation whose result leaves the width the source computes it at
     /// stays unfolded, as does one with no total reading (division by zero, and
@@ -4538,7 +5412,7 @@ impl<'a> SpecFnTranslator<'a> {
     /// answer there: the index becomes a closed term the assertion language
     /// evaluates at the source's own width, wrapping exactly where the source
     /// wraps.
-    fn fold_const_index(&self, index: ExprId) -> Option<i128> {
+    fn fold_const_index(&self, index: ExprId) -> Option<ConstInt> {
         // The grouping forms fold through: an index is evaluated at the source's
         // own machine width whichever spelling encloses it, so a `wrapping(…)`
         // around a constant index names the same element a bare one does. The
@@ -4571,8 +5445,8 @@ impl<'a> SpecFnTranslator<'a> {
                     OperatorKind::Add => left.checked_add(right),
                     OperatorKind::Sub => left.checked_sub(right),
                     OperatorKind::Mul => left.checked_mul(right),
-                    OperatorKind::Div => left.checked_div(right),
-                    OperatorKind::Mod => left.checked_rem(right),
+                    OperatorKind::Div => left.div_trunc(right),
+                    OperatorKind::Mod => left.rem_trunc(right),
                     _ => None,
                 }?;
                 self.at_source_width(index, folded)
@@ -4582,7 +5456,7 @@ impl<'a> SpecFnTranslator<'a> {
                 op: UnaryOperatorKind::Neg,
             } => {
                 let value = self.fold_const_index(*expr)?;
-                self.at_source_width(index, value.checked_neg()?)
+                self.at_source_width(index, -value)
             }
             _ => None,
         }
@@ -4591,7 +5465,7 @@ impl<'a> SpecFnTranslator<'a> {
     /// A folded value, kept only when the width the source computes it at can
     /// name it — an expression the checker left untyped names nothing, so it
     /// does not fold either.
-    fn at_source_width(&self, expr: ExprId, value: i128) -> Option<i128> {
+    fn at_source_width(&self, expr: ExprId, value: ConstInt) -> Option<ConstInt> {
         let Some(TypeInfoKind::Number(width)) =
             self.ctx.get_node_typeinfo(node_expr(expr)).map(|t| t.kind)
         else {
@@ -4675,6 +5549,19 @@ impl<'a> SpecFnTranslator<'a> {
         non_scalar_term_message(&TypeInfo::from_type_id(self.arena, ty))
     }
 
+    /// The 128-bit integer type `kind` is or holds as a leaf, looking through
+    /// arrays and one level of struct fields — the aggregate surface a
+    /// specification names. What the refusal of a reachability body keys on.
+    fn wide_leaf(&self, kind: &TypeInfoKind) -> Option<NumberType> {
+        let element = innermost_element(kind);
+        wide_scalar_leaf(element).or_else(|| {
+            self.struct_info_of_kind(element)?
+                .fields
+                .iter()
+                .find_map(|field| wide_scalar_leaf(innermost_element(&field.type_info.kind)))
+        })
+    }
+
     /// Emits the right diagnostic for a `@` at a non-scalar type: [`PCode::P008`]
     /// for a compound (array/struct) type, [`PCode::P004`] otherwise. The
     /// `P008` wording is mode-aware — in a reachability body the reason a
@@ -4706,7 +5593,7 @@ impl<'a> SpecFnTranslator<'a> {
             };
             self.error(PCode::P008, location, message);
         } else {
-            self.error(PCode::P004, location, non_scalar_term_message(&type_info));
+            self.error(PCode::P004, location, self.non_scalar_message(ty));
         }
     }
 
@@ -4797,9 +5684,9 @@ impl<'a> SpecFnTranslator<'a> {
         slot
     }
 
-    /// The number of binders pending at this point, as a level offset.
+    /// The number of levels the binders pending at this point occupy.
     fn pending_len(&self) -> u32 {
-        level_count(self.pending.len())
+        binder_levels(&self.pending)
     }
 
     /// Allocates the next pending binder and constrains it with what `define`
@@ -4817,9 +5704,51 @@ impl<'a> SpecFnTranslator<'a> {
         let definition = define(&witness);
         self.pending.push(PendingBinder {
             quant: Binder::Ex,
+            levels: 1,
+            typings: Vec::new(),
             definition,
         });
         witness
+    }
+
+    /// Allocates `pairs` 128-bit witness pairs as one pending group, both
+    /// halves of each typed `i64`, constrained together by what `define`
+    /// builds over them — the definition of the operator result they pin.
+    ///
+    /// The pairs take consecutive levels just past every binder in scope or
+    /// pending, low half first, so the definition may name any operand
+    /// translated before it.
+    fn bind_wide_witnesses<F>(&mut self, pairs: u32, define: F) -> Vec<HWidePair>
+    where
+        F: FnOnce(&[HWidePair]) -> HAssert,
+    {
+        let base = self.depth + self.pending_len();
+        let witnesses: Vec<HWidePair> = (0..pairs)
+            .map(|i| (HTerm::LVar(base + 2 * i), HTerm::LVar(base + 2 * i + 1)))
+            .collect();
+        let definition = define(&witnesses);
+        self.pending.push(PendingBinder {
+            quant: Binder::Ex,
+            levels: 2 * pairs,
+            typings: wide_typings(&witnesses),
+            definition,
+        });
+        witnesses
+    }
+
+    /// Allocates a 128-bit variable as one pending group of two levels under
+    /// `quant`, both halves typed `i64` and nothing else stated — an anonymous
+    /// `@` passed for a 128-bit parameter.
+    fn bind_wide_variable(&mut self, quant: Binder) -> HWideOperand {
+        let base = self.depth + self.pending_len();
+        let pair = (HTerm::LVar(base), HTerm::LVar(base + 1));
+        self.pending.push(PendingBinder {
+            quant,
+            levels: 2,
+            typings: wide_typings(std::slice::from_ref(&pair)),
+            definition: HAssert::True,
+        });
+        HWideOperand::pair(pair.0, pair.1)
     }
 
     /// Allocates the next pending binder as a *universal* one, carrying the
@@ -4837,6 +5766,8 @@ impl<'a> SpecFnTranslator<'a> {
         );
         self.pending.push(PendingBinder {
             quant: Binder::All,
+            levels: 1,
+            typings: Vec::new(),
             definition,
         });
         variable
@@ -4845,7 +5776,7 @@ impl<'a> SpecFnTranslator<'a> {
     /// Removes the binders allocated since `base` as one group.
     fn split_pending(&mut self, base: usize) -> PendingGroup {
         PendingGroup {
-            base_level: self.depth + level_count(base),
+            base_level: self.depth + binder_levels(&self.pending[..base]),
             binders: self.pending.split_off(base),
         }
     }
@@ -4858,6 +5789,10 @@ impl<'a> SpecFnTranslator<'a> {
     /// the levels allocated inside `f` remain valid and the `HA_ex`s still hoist
     /// to the enclosing atom. A binder left unconstrained that way is exactly
     /// right — on the arm the source skips, nothing reads it.
+    ///
+    /// A 128-bit group gives up its definition the same way and keeps its
+    /// typing guards at the binders: they type the pair wherever it is bound,
+    /// and the arm that receives the definition reads the pair through it.
     ///
     /// A *universal* binder keeps its definition where it is. That definition is
     /// a hypothesis — the typing guard and, at a narrow type, the values the
@@ -5231,6 +6166,195 @@ fn non_scalar_term_message(ty: &impl std::fmt::Display) -> String {
     format!("type `{ty}` cannot appear in a specification term; {TERM_SURFACE}")
 }
 
+/// The diagnostic for a 128-bit value in a position that takes one machine
+/// word — an array index — distinct from [`non_scalar_term_message`] because
+/// that one's surface description counts the integers among what a term can
+/// be.
+fn wide_in_word_position_message(number: NumberType) -> String {
+    format!(
+        "type `{}` cannot appear in this position of a specification term yet: a 128-bit \
+         integer is two machine words, and this position takes a single one — tracked under \
+         issue #568; convert the value to a 64-bit type with `as` first",
+        number.as_str()
+    )
+}
+
+/// The [`PCode::P002`] diagnostic for a shift of a 128-bit value.
+fn wide_shift_message(op: &str, number: NumberType) -> String {
+    format!(
+        "`{op}` on `{}` has no encoding in a specification term yet: a 128-bit shift moves bits \
+         across two machine words under a count masked to 0..=127, and the proof vocabulary has \
+         no shift for that pair — tracked under issue #568; for a constant count `k`, multiply \
+         by the literal 2^k instead of `<< k`, divide an unsigned value by 2^k instead of \
+         `>> k`, or keep the low bits with `&` and a mask; for a variable count, move the shift \
+         into an executable function that returns a 64-bit result and call it",
+        number.as_str()
+    )
+}
+
+/// The [`PCode::P004`] diagnostic for a 128-bit value anywhere in an
+/// `exists`/`unique`-quantified body.
+fn wide_in_reach_message(number: NumberType, kind: &str) -> String {
+    let article = quantifier_article(kind);
+    format!(
+        "type `{}` cannot appear in {article} `{kind}`-quantified spec function yet: its \
+         obligation is checked against the frame a real run reaches, and a 128-bit value there \
+         is two machine words that reachability translation does not represent — tracked under \
+         issue #567; state the property in a `forall`-bodied spec function, where a 128-bit \
+         value is two quantified 64-bit leaves, or use 64-bit values in this body",
+        number.as_str()
+    )
+}
+
+/// The [`PCode::P004`] diagnostic for a 128-bit value anywhere in a `unique`
+/// block of a `forall` body.
+fn wide_in_unique_block_message(number: NumberType) -> String {
+    format!(
+        "type `{}` cannot appear in a `unique` block yet: the block is read a second time as the \
+         premise every rival must satisfy, where a 128-bit result's separate definition could \
+         rule a rival out instead of leaving the premise undefined, and drawn values are \
+         compared with their rivals one machine word at a time — tracked under issue #567; move \
+         the 128-bit computation outside the `unique` block, or draw 64-bit values in it",
+        number.as_str()
+    )
+}
+
+/// Why a 128-bit result pinned inside an assumption could fail to denote.
+#[derive(Clone, Copy)]
+enum WidePartiality {
+    /// A `/` or `%`, undefined where the division traps.
+    Division,
+    /// A total operator over an operand that can trap.
+    Operand,
+}
+
+/// The [`PCode::P002`] diagnostic for a 128-bit result pinned inside a
+/// universal `assume` by a definition that can fail to denote.
+fn wide_in_antecedent_message(op: &str, number: NumberType, partiality: WidePartiality) -> String {
+    let ty = number.as_str();
+    let (what, trap) = match partiality {
+        WidePartiality::Division => ("a 128-bit division", "the division traps"),
+        WidePartiality::Operand => ("a 128-bit operation over a value that can trap", "it traps"),
+    };
+    format!(
+        "`{op}` on `{ty}` has no encoding inside an assumption yet: {what} names its result by a \
+         separate definition, and where {trap} that definition would rule the input out instead \
+         of leaving the assumption undefined — tracked under issue #568; state the guard first \
+         and bind the result outside the assumption, as in `assume {{ assert(d != 0); }} let q: \
+         {ty} = n / d; assume {{ assert(q > 3); }}`"
+    )
+}
+
+/// Whether a term can fail to denote over typed inputs: it divides, or it
+/// applies a function, whose body may trap.
+fn term_may_fail(term: &HTerm) -> bool {
+    match term {
+        HTerm::Const(_) | HTerm::LVar(_) | HTerm::Local(_) => false,
+        HTerm::App(..) => true,
+        HTerm::Binop(_, op, a, b) => {
+            let divides = match op {
+                HBinop::DivS | HBinop::DivU | HBinop::RemS | HBinop::RemU => true,
+                HBinop::Add
+                | HBinop::Sub
+                | HBinop::Mul
+                | HBinop::And
+                | HBinop::Or
+                | HBinop::Xor
+                | HBinop::Shl
+                | HBinop::ShrS
+                | HBinop::ShrU => false,
+            };
+            divides || term_may_fail(a) || term_may_fail(b)
+        }
+        HTerm::Relop(_, _, a, b) => term_may_fail(a) || term_may_fail(b),
+        HTerm::Cvt(_, of) => term_may_fail(of),
+        HTerm::WideRel(_, a, b) => operand_may_fail(a) || operand_may_fail(b),
+    }
+}
+
+/// Whether a 128-bit operand reads a term that can fail to denote.
+fn operand_may_fail(operand: &HWideOperand) -> bool {
+    operand.terms().any(term_may_fail)
+}
+
+/// The comparison `op` over 128-bit operands of the given signedness, or
+/// `None` for an operator that is not a comparison.
+fn wide_relation(op: &OperatorKind, signed: bool) -> Option<HWideRel> {
+    Some(match (op, signed) {
+        (OperatorKind::Eq, _) => HWideRel::Eq,
+        (OperatorKind::Ne, _) => HWideRel::Ne,
+        (OperatorKind::Lt, false) => HWideRel::LtU,
+        (OperatorKind::Lt, true) => HWideRel::LtS,
+        (OperatorKind::Le, false) => HWideRel::LeU,
+        (OperatorKind::Le, true) => HWideRel::LeS,
+        (OperatorKind::Gt, false) => HWideRel::GtU,
+        (OperatorKind::Gt, true) => HWideRel::GtS,
+        (OperatorKind::Ge, false) => HWideRel::GeU,
+        (OperatorKind::Ge, true) => HWideRel::GeS,
+        (
+            OperatorKind::Add
+            | OperatorKind::Sub
+            | OperatorKind::Mul
+            | OperatorKind::Div
+            | OperatorKind::Mod
+            | OperatorKind::Pow
+            | OperatorKind::BitAnd
+            | OperatorKind::BitOr
+            | OperatorKind::BitXor
+            | OperatorKind::Shl
+            | OperatorKind::Shr
+            | OperatorKind::And
+            | OperatorKind::Or,
+            _,
+        ) => return None,
+    })
+}
+
+/// The 128-bit constant with the two's-complement bits of `value`.
+fn wide_constant(value: ConstInt) -> HWideOperand {
+    let (lo, hi) = value.twos_complement_halves();
+    HWideOperand::Const(HWideBits::from_words(lo, hi))
+}
+
+/// The zero constant a refused 128-bit value is read as, so one mistake
+/// yields one message — the 128-bit twin of [`zero_sentinel`].
+fn wide_sentinel() -> HWideOperand {
+    HWideOperand::constant(0)
+}
+
+/// The element type an array kind ultimately holds, or `kind` itself when it
+/// is no array.
+fn innermost_element(mut kind: &TypeInfoKind) -> &TypeInfoKind {
+    while let TypeInfoKind::Array(element, _) = kind {
+        kind = &element.kind;
+    }
+    kind
+}
+
+/// The type of `kind` when it is a 128-bit integer.
+fn wide_scalar_leaf(kind: &TypeInfoKind) -> Option<NumberType> {
+    match kind {
+        TypeInfoKind::Number(number) => wide_number(*number),
+        _ => None,
+    }
+}
+
+/// `number`, when it is one of the 128-bit integer types, which no term
+/// represents.
+fn wide_number(number: NumberType) -> Option<NumberType> {
+    match number {
+        NumberType::I128 | NumberType::U128 => Some(number),
+        NumberType::I8
+        | NumberType::I16
+        | NumberType::I32
+        | NumberType::I64
+        | NumberType::U8
+        | NumberType::U16
+        | NumberType::U32
+        | NumberType::U64 => None,
+    }
+}
+
 /// [`non_scalar_term_message`] for a site whose expression the type checker left
 /// untyped, where naming the type is not an option.
 fn unknown_type_term_message() -> String {
@@ -5287,20 +6411,52 @@ fn relop(ty: HNumType, op: HRelop, l: HTerm, r: HTerm) -> HTerm {
 
 /// A scalar module constant's computed value as the constant code generation
 /// emits for it: the low 32 or 64 bits of the two's-complement value, a `bool`
-/// as 0 or 1, an enum as its tag.
+/// as 0 or 1, an enum as its tag. A 128-bit integer is no one term (it is a
+/// [`wide_constant`]); its type comes back as the error, for the caller to
+/// refuse.
 #[allow(clippy::cast_possible_truncation)]
-fn const_scalar_term(value: &ConstValue) -> HTerm {
-    HTerm::Const(match value {
-        ConstValue::Int { value, number } => match number {
-            NumberType::I64 | NumberType::U64 => HConst::I64(*value as i64),
-            _ => HConst::I32(*value as i64 as i32),
-        },
+fn const_scalar_term(value: &ConstValue) -> Result<HTerm, NumberType> {
+    Ok(HTerm::Const(match value {
+        ConstValue::Int { value, number } => {
+            let (low, _) = value.twos_complement_halves();
+            match number {
+                NumberType::I64 | NumberType::U64 => HConst::I64(low.cast_signed()),
+                NumberType::I8
+                | NumberType::I16
+                | NumberType::I32
+                | NumberType::U8
+                | NumberType::U16
+                | NumberType::U32 => HConst::I32((low as u32).cast_signed()),
+                NumberType::I128 | NumberType::U128 => return Err(*number),
+            }
+        }
         ConstValue::Bool(value) => HConst::I32(i32::from(*value)),
         ConstValue::Enum { tag } => HConst::I32(tag.cast_signed()),
         ConstValue::Array(_) | ConstValue::Repeat { .. } | ConstValue::Struct(_) => {
             unreachable!("a compound constant is a value tree, never one term")
         }
-    })
+    }))
+}
+
+/// The clause a [`PCode::P013`] message adds after its leaf count when the
+/// value holds a 128-bit integer, which the count includes twice.
+fn wide_leaf_note(holds_wide: bool) -> &'static str {
+    if holds_wide {
+        " (a 128-bit integer counts as two, one per 64-bit half)"
+    } else {
+        ""
+    }
+}
+
+/// Whether a module constant's value holds a 128-bit leaf.
+fn const_holds_wide(value: &ConstValue) -> bool {
+    match value {
+        ConstValue::Int { number, .. } => wide_number(*number).is_some(),
+        ConstValue::Bool(_) | ConstValue::Enum { .. } => false,
+        ConstValue::Array(elements) => elements.first().is_some_and(const_holds_wide),
+        ConstValue::Repeat { value, .. } => const_holds_wide(value),
+        ConstValue::Struct(fields) => fields.iter().any(|(_, field)| const_holds_wide(field)),
+    }
 }
 
 /// The number of scalar leaves in a module constant's value, saturating like
@@ -5309,6 +6465,7 @@ fn const_scalar_term(value: &ConstValue) -> HTerm {
 /// element of a list, whose elements share one type.
 fn const_leaf_count(value: &ConstValue) -> u32 {
     match value {
+        ConstValue::Int { number, .. } if wide_number(*number).is_some() => 2,
         ConstValue::Int { .. } | ConstValue::Bool(_) | ConstValue::Enum { .. } => 1,
         ConstValue::Array(elements) => elements.first().map_or(0, |first| {
             const_leaf_count(first)
@@ -5322,11 +6479,15 @@ fn const_leaf_count(value: &ConstValue) -> u32 {
 }
 
 /// A module constant's computed value as an aggregate value tree, its scalar
-/// leaves the terms [`const_scalar_term`] gives them.
+/// leaves the terms [`const_scalar_term`] gives them and its 128-bit leaves
+/// constants.
 fn const_agg_value(value: &ConstValue) -> AggValue {
     match value {
+        ConstValue::Int { value, number } if wide_number(*number).is_some() => {
+            AggValue::Wide(wide_constant(*value))
+        }
         ConstValue::Int { .. } | ConstValue::Bool(_) | ConstValue::Enum { .. } => {
-            AggValue::Scalar(const_scalar_term(value))
+            const_scalar_term(value).map_or(AggValue::Sentinel, AggValue::Scalar)
         }
         ConstValue::Array(elements) => {
             AggValue::Array(elements.iter().map(const_agg_value).collect())
@@ -5393,9 +6554,10 @@ fn element_child(value: &AggValue, position: usize) -> AggValue {
 /// The constant a number literal denotes at the width recorded for it, chosen
 /// exactly as code generation lowers the same literal: every width below 64 bits
 /// rides in an `i32` constant, and an unsigned value is reinterpreted as the
-/// signed constant with the same bit pattern.
-fn number_const(width: NumberType, value: &str) -> HConst {
-    match width {
+/// signed constant with the same bit pattern. A 128-bit width is no one
+/// constant, and answers `None`.
+fn number_const(width: NumberType, value: &str) -> Option<HConst> {
+    Some(match width {
         // `i8` and `i16` are read at `i32` width, the same latitude code
         // generation takes: whether the value fits the narrower type is the
         // literal-range analysis rule's call, and it has already made it.
@@ -5405,7 +6567,8 @@ fn number_const(width: NumberType, value: &str) -> HConst {
         NumberType::U32 => HConst::I32(parse_at::<u32>(value, width).cast_signed()),
         NumberType::I64 => HConst::I64(parse_at(value, width)),
         NumberType::U64 => HConst::I64(parse_at::<u64>(value, width).cast_signed()),
-    }
+        NumberType::I128 | NumberType::U128 => return None,
+    })
 }
 
 /// The number a literal names, read at the width recorded for it. This is the
@@ -5413,16 +6576,18 @@ fn number_const(width: NumberType, value: &str) -> HConst {
 /// encoding carries it, which for an unsigned width is a different number with
 /// the same bit pattern — the constant to compute with, never the one to name
 /// back to the author.
-fn number_value(width: NumberType, value: &str) -> i128 {
+fn number_value(width: NumberType, value: &str) -> ConstInt {
     match width {
         NumberType::I8 | NumberType::I16 | NumberType::I32 => {
-            i128::from(parse_at::<i32>(value, width))
+            ConstInt::from(parse_at::<i32>(value, width))
         }
-        NumberType::U8 => i128::from(parse_at::<u8>(value, width)),
-        NumberType::U16 => i128::from(parse_at::<u16>(value, width)),
-        NumberType::U32 => i128::from(parse_at::<u32>(value, width)),
-        NumberType::I64 => i128::from(parse_at::<i64>(value, width)),
-        NumberType::U64 => i128::from(parse_at::<u64>(value, width)),
+        NumberType::U8 => ConstInt::from(parse_at::<u8>(value, width)),
+        NumberType::U16 => ConstInt::from(parse_at::<u16>(value, width)),
+        NumberType::U32 => ConstInt::from(parse_at::<u32>(value, width)),
+        NumberType::I64 => ConstInt::from(parse_at::<i64>(value, width)),
+        NumberType::U64 => ConstInt::from(parse_at::<u64>(value, width)),
+        NumberType::I128 => ConstInt::from(parse_at::<i128>(value, width)),
+        NumberType::U128 => ConstInt::from(parse_at::<u128>(value, width)),
     }
 }
 
@@ -5432,7 +6597,7 @@ fn number_value(width: NumberType, value: &str) -> i128 {
 ///
 /// The bounds are the type's own, so a value this pass folds and a literal the
 /// analysis rules measure are held against one table.
-fn width_names(width: NumberType, value: i128) -> bool {
+fn width_names(width: NumberType, value: ConstInt) -> bool {
     width.range().contains(&value)
 }
 
@@ -5452,12 +6617,22 @@ fn parse_at<T: std::str::FromStr>(value: &str, width: NumberType) -> T {
 /// The `emit_sub_i32_narrowing` mirror: truncates an i32 result to a sub-word
 /// width. Signed widths sign-extend by `shl`/`shr_s`; unsigned widths mask.
 fn narrow(term: HTerm, kind: Option<&TypeInfoKind>) -> HTerm {
-    match kind {
-        Some(TypeInfoKind::Number(NumberType::I8)) => sign_extend(term, 24),
-        Some(TypeInfoKind::Number(NumberType::I16)) => sign_extend(term, 16),
-        Some(TypeInfoKind::Number(NumberType::U8)) => mask(term, 0xFF),
-        Some(TypeInfoKind::Number(NumberType::U16)) => mask(term, 0xFFFF),
-        _ => term,
+    let Some(TypeInfoKind::Number(number)) = kind else {
+        return term;
+    };
+    match number {
+        NumberType::I8 => sign_extend(term, 24),
+        NumberType::I16 => sign_extend(term, 16),
+        NumberType::U8 => mask(term, 0xFF),
+        NumberType::U16 => mask(term, 0xFFFF),
+        // The machine widths need no narrowing, and a 128-bit term is refused
+        // before it is built.
+        NumberType::I32
+        | NumberType::I64
+        | NumberType::I128
+        | NumberType::U32
+        | NumberType::U64
+        | NumberType::U128 => term,
     }
 }
 
@@ -5510,21 +6685,34 @@ fn kind_is_unsigned(kind: Option<&TypeInfoKind>) -> bool {
     matches!(
         kind,
         Some(TypeInfoKind::Number(
-            NumberType::U8 | NumberType::U16 | NumberType::U32 | NumberType::U64
+            NumberType::U8
+                | NumberType::U16
+                | NumberType::U32
+                | NumberType::U64
+                | NumberType::U128
         ))
     )
 }
 
 /// The number class a scalar's values ride in: `i64` and `u64` at 64 bits,
 /// every other scalar — bool, enums, and the sub-word integer widths — at 32.
+///
+/// A 128-bit integer answers the class of each of its two words. No term of
+/// one is ever built — it is refused where it would be — so the answer is read
+/// only beside a refusal already recorded, by a translation whose obligation
+/// is discarded.
 fn num_class(kind: Option<&TypeInfoKind>) -> HNumType {
-    if matches!(
-        kind,
-        Some(TypeInfoKind::Number(NumberType::I64 | NumberType::U64))
-    ) {
-        HNumType::I64
-    } else {
-        HNumType::I32
+    let Some(TypeInfoKind::Number(number)) = kind else {
+        return HNumType::I32;
+    };
+    match number {
+        NumberType::I64 | NumberType::U64 | NumberType::I128 | NumberType::U128 => HNumType::I64,
+        NumberType::I8
+        | NumberType::I16
+        | NumberType::I32
+        | NumberType::U8
+        | NumberType::U16
+        | NumberType::U32 => HNumType::I32,
     }
 }
 
@@ -5629,7 +6817,15 @@ fn number_domain(width: NumberType) -> ScalarDomain {
             lo_incl: -32768,
             hi_excl: 32768,
         },
-        NumberType::I32 | NumberType::U32 | NumberType::I64 | NumberType::U64 => ScalarDomain::Full,
+        // A 128-bit integer is refused as a term before a domain is stated
+        // over one; it is listed with the unconstrained widths only to keep
+        // this match total.
+        NumberType::I32
+        | NumberType::U32
+        | NumberType::I64
+        | NumberType::U64
+        | NumberType::I128
+        | NumberType::U128 => ScalarDomain::Full,
     }
 }
 
@@ -5683,7 +6879,7 @@ fn uninhabited_leaf_enums(shape: &AggShape, out: &mut Vec<String>) {
                 out.push(enum_name.clone());
             }
         }
-        AggShape::Scalar(..) => {}
+        AggShape::Scalar(..) | AggShape::Wide => {}
         AggShape::Array(elem, _) => uninhabited_leaf_enums(elem, out),
         AggShape::Struct(fields) => {
             for (_, field) in fields {
@@ -5846,28 +7042,53 @@ fn typed(term: &HTerm, width: HNumType, domain: &ScalarDomain) -> HAssert {
     )
 }
 
+/// What one existential leaf of an aggregate introduction must satisfy: the
+/// levels it occupies — one, or two for a 128-bit leaf — and one typing guard
+/// per level, which [`quantify_group`] keeps or drops for the leaf as a whole.
+struct LeafBound {
+    base_level: u32,
+    levels: u32,
+    typings: Vec<HAssert>,
+}
+
 /// Materializes an existential aggregate introduction: consecutive absolute
-/// binder levels starting at `*next_level`, one per scalar leaf, in
-/// enumeration order.
+/// binder levels starting at `*next_level`, one per scalar leaf and two per
+/// 128-bit leaf, in enumeration order.
 ///
-/// Each leaf's level, numeric class and declared value domain is appended to
-/// `bounds`, in allocation order, so the caller can wrap the binders with the
-/// typing and the bound each witness has to satisfy. The pairs travel rather than being re-derived from
-/// the level range because the caller must not have to reconstruct which leaf
+/// Each leaf's levels and the typing — class and declared value domain — its
+/// witnesses must satisfy are appended to `bounds`, in allocation order, so
+/// the caller can wrap the binders with the typing each witness has to
+/// satisfy. The bounds travel rather than being re-derived from the level
+/// range because the caller must not have to reconstruct which leaf
 /// of a mixed-type aggregate got which level — a bound attached to the wrong
 /// witness constrains the wrong variable and nothing about the emitted tree
 /// looks wrong.
 fn exist_agg_value(
     shape: &AggShape,
     next_level: &mut u32,
-    bounds: &mut Vec<(u32, HNumType, ScalarDomain)>,
+    bounds: &mut Vec<LeafBound>,
 ) -> AggValue {
     match shape {
         AggShape::Scalar(width, domain) => {
             let level = *next_level;
             *next_level += 1;
-            bounds.push((level, *width, domain.clone()));
+            bounds.push(LeafBound {
+                base_level: level,
+                levels: 1,
+                typings: vec![typed(&HTerm::LVar(level), *width, domain)],
+            });
             AggValue::Scalar(HTerm::LVar(level))
+        }
+        AggShape::Wide => {
+            let level = *next_level;
+            *next_level += 2;
+            let pair = (HTerm::LVar(level), HTerm::LVar(level + 1));
+            bounds.push(LeafBound {
+                base_level: level,
+                levels: 2,
+                typings: wide_typings(std::slice::from_ref(&pair)),
+            });
+            AggValue::Wide(HWideOperand::pair(pair.0, pair.1))
         }
         AggShape::Array(elem, len) => AggValue::Array(
             (0..*len)
@@ -5886,12 +7107,12 @@ fn exist_agg_value(
 /// A stored constant read back as the number its type names. An unsigned
 /// constant rides in the term language at its signed bit pattern, so reading it
 /// as the source spelled it undoes that reinterpretation.
-fn const_value(constant: HConst, unsigned: bool) -> i128 {
+fn const_value(constant: HConst, unsigned: bool) -> ConstInt {
     match (constant, unsigned) {
-        (HConst::I32(v), false) => i128::from(v),
-        (HConst::I32(v), true) => i128::from(v.cast_unsigned()),
-        (HConst::I64(v), false) => i128::from(v),
-        (HConst::I64(v), true) => i128::from(v.cast_unsigned()),
+        (HConst::I32(v), false) => ConstInt::from(v),
+        (HConst::I32(v), true) => ConstInt::from(v.cast_unsigned()),
+        (HConst::I64(v), false) => ConstInt::from(v),
+        (HConst::I64(v), true) => ConstInt::from(v.cast_unsigned()),
     }
 }
 
@@ -5921,11 +7142,63 @@ fn const_value(constant: HConst, unsigned: bool) -> i128 {
 /// inside it. [`HAssert::ex`]/[`HAssert::all`] collapse the resulting
 /// `∃x. ⊤`/`∀x. ⊤` away.
 fn quantify(quant: Binder, level: u32, definition: HAssert, body: HAssert) -> HAssert {
-    match (quant, assert_mentions_level(&body, level)) {
-        (Binder::Ex, true) => HAssert::ex(HAssert::and(definition, body)),
-        (Binder::Ex, false) => HAssert::ex(body),
-        (Binder::All, true) => HAssert::all(HAssert::imp(definition, body)),
-        (Binder::All, false) => HAssert::all(body),
+    quantify_group(quant, level, 1, Vec::new(), definition, body)
+}
+
+/// [`quantify`] for a group of `levels` consecutive binders from `base_level`
+/// that one definition constrains together, each level with the typing guard
+/// of the same index in `typings` (none for a scalar binder, whose definition
+/// carries its typing).
+///
+/// The vacuity rule is the group's, not each binder's: if the body reads any
+/// level of the group, the definition and *every* typing guard are kept;
+/// only when it reads none are they all dropped. A per-binder rule would
+/// drop the definition of `n / H` whenever the quotient's high half — the
+/// innermost level — goes unread, and with it the only thing tying the low
+/// half to `n`.
+///
+/// An existential group nests one binder per level, each typing guard
+/// inside its own binder, the definition after the last:
+/// `∃lo. (lo : i64 ∧ ∃hi. (hi : i64 ∧ (def ∧ body)))` — the shape the
+/// verifier's `wide_exists` opens. A universal group binds every level first
+/// and assumes the typings together:
+/// `∀lo. ∀hi. ((lo : i64 ∧ hi : i64 ∧ def) → body)`, the shape its
+/// `hdenote_wide` opens.
+fn quantify_group(
+    quant: Binder,
+    base_level: u32,
+    levels: u32,
+    typings: Vec<HAssert>,
+    definition: HAssert,
+    body: HAssert,
+) -> HAssert {
+    let read = (base_level..base_level + levels).any(|level| assert_mentions_level(&body, level));
+    match quant {
+        Binder::Ex => {
+            let mut typings: Vec<Option<HAssert>> = typings.into_iter().map(Some).collect();
+            let mut acc = if read {
+                HAssert::and(definition, body)
+            } else {
+                body
+            };
+            for index in (0..levels as usize).rev() {
+                let typing = if read {
+                    typings.get_mut(index).and_then(Option::take)
+                } else {
+                    None
+                };
+                acc = HAssert::ex(HAssert::and(typing.unwrap_or(HAssert::True), acc));
+            }
+            acc
+        }
+        Binder::All => {
+            let inner = if read {
+                HAssert::imp(HAssert::and(conjoin(typings), definition), body)
+            } else {
+                body
+            };
+            (0..levels).fold(inner, |acc, _| HAssert::all(acc))
+        }
     }
 }
 
@@ -5933,20 +7206,96 @@ fn quantify(quant: Binder, level: u32, definition: HAssert, body: HAssert) -> HA
 /// `base_level ..` in allocation order. Folding innermost-first puts the
 /// first-allocated binder outermost, so a later definition may name an earlier
 /// binder: `∃v₀. (def₀ ∧ ∃v₁. (def₁ ∧ … ∧ body))`, and it lets one dropped
-/// definition cascade outward. Each binder attaches through [`quantify`],
-/// which holds the polarity and vacuity rules.
+/// definition cascade outward. Each binder attaches through
+/// [`quantify_group`], which holds the polarity and vacuity rules, a 128-bit
+/// group as one unit.
 fn wrap_binders(body: HAssert, group: PendingGroup) -> HAssert {
     let PendingGroup {
         binders,
         base_level,
     } = group;
-    let mut level = base_level + level_count(binders.len());
+    let mut level = base_level + binder_levels(&binders);
     let mut acc = body;
     for binder in binders.into_iter().rev() {
-        level -= 1;
-        acc = quantify(binder.quant, level, binder.definition, acc);
+        level -= binder.levels;
+        acc = quantify_group(
+            binder.quant,
+            level,
+            binder.levels,
+            binder.typings,
+            binder.definition,
+            acc,
+        );
     }
     acc
+}
+
+/// The levels `binders` occupy together.
+fn binder_levels(binders: &[PendingBinder]) -> u32 {
+    binders.iter().map(|binder| binder.levels).sum()
+}
+
+/// The typing guards of 128-bit pairs, one per half in level order: both
+/// halves of every pair are `i64`. Load-bearing rather than hygiene: the
+/// verifier's division forms are undefined, and its remainder forms
+/// refutable, over a divisor whose halves are not `i64` values.
+fn wide_typings(pairs: &[HWidePair]) -> Vec<HAssert> {
+    pairs
+        .iter()
+        .flat_map(|(lo, hi)| {
+            [
+                HAssert::HasType(lo.clone(), HNumType::I64),
+                HAssert::HasType(hi.clone(), HNumType::I64),
+            ]
+        })
+        .collect()
+}
+
+/// Both halves of a 128-bit pair typed `i64`, as one hypothesis: what a
+/// universal introduction of one assumes.
+fn typed_pair(lo: &HTerm, hi: &HTerm) -> HAssert {
+    HAssert::and(
+        HAssert::HasType(lo.clone(), HNumType::I64),
+        HAssert::HasType(hi.clone(), HNumType::I64),
+    )
+}
+
+/// The two `i64` terms of a 128-bit operand, low half first, without a
+/// witness: a pair is its halves, a constant its two words, and an extension
+/// the extended term over the sign word — the sign bit of the `i64` term
+/// spread by `shr_s 63` for a signed extension, zero for an unsigned one.
+fn wide_halves(operand: &HWideOperand) -> (HTerm, HTerm) {
+    match operand {
+        HWideOperand::Pair(lo, hi) => ((**lo).clone(), (**hi).clone()),
+        HWideOperand::Const(bits) => (
+            HTerm::Const(HConst::I64(bits.lo().cast_signed())),
+            HTerm::Const(HConst::I64(bits.hi().cast_signed())),
+        ),
+        HWideOperand::Ext { signed, of } => extended_halves(*signed, (**of).clone()),
+        HWideOperand::Ext32 { signed, of } => {
+            let extend = if *signed {
+                HCvt::ExtendS
+            } else {
+                HCvt::ExtendU
+            };
+            extended_halves(*signed, HTerm::Cvt(extend, of.clone()))
+        }
+    }
+}
+
+/// The halves of the `i64` term `lo` extended to 128 bits.
+fn extended_halves(signed: bool, lo: HTerm) -> (HTerm, HTerm) {
+    let hi = if signed {
+        binop(
+            HNumType::I64,
+            HBinop::ShrS,
+            lo.clone(),
+            HTerm::Const(HConst::I64(63)),
+        )
+    } else {
+        HTerm::Const(HConst::I64(0))
+    };
+    (lo, hi)
 }
 
 /// Whether `assertion` reads the logical variable bound at absolute `level`.
@@ -5963,6 +7312,8 @@ fn assert_mentions_level(assertion: &HAssert, level: u32) -> bool {
         HAssert::TermEq(a, b) => term_mentions_level(a, level) || term_mentions_level(b, level),
         HAssert::HasType(t, _) | HAssert::Defined(t) => term_mentions_level(t, level),
         HAssert::AppOk(_, args) => args.iter().any(|t| term_mentions_level(t, level)),
+        HAssert::WideDef(def) => def.terms().any(|t| term_mentions_level(t, level)),
+        HAssert::WideDiv(form) => form.terms().any(|t| term_mentions_level(t, level)),
     }
 }
 
@@ -5975,6 +7326,10 @@ fn term_mentions_level(term: &HTerm, level: u32) -> bool {
             term_mentions_level(l, level) || term_mentions_level(r, level)
         }
         HTerm::Cvt(_, operand) => term_mentions_level(operand, level),
+        HTerm::WideRel(_, a, b) => a
+            .terms()
+            .chain(b.terms())
+            .any(|t| term_mentions_level(t, level)),
     }
 }
 
@@ -6010,6 +7365,10 @@ fn lower_assert(assertion: &HAssert, depth: u32) -> HAssert {
             f.clone(),
             args.iter().map(|t| lower_term(t, depth)).collect(),
         ),
+        HAssert::WideDef(def) => {
+            HAssert::WideDef(Box::new(def.map_terms(|t| lower_term(t, depth))))
+        }
+        HAssert::WideDiv(form) => HAssert::wide_div(form.map_terms(|t| lower_term(t, depth))),
     }
 }
 
@@ -6034,6 +7393,11 @@ fn lower_term(term: &HTerm, depth: u32) -> HTerm {
         HTerm::Binop(ty, op, l, r) => binop(*ty, *op, lower_term(l, depth), lower_term(r, depth)),
         HTerm::Relop(ty, op, l, r) => relop(*ty, *op, lower_term(l, depth), lower_term(r, depth)),
         HTerm::Cvt(op, operand) => HTerm::Cvt(*op, Box::new(lower_term(operand, depth))),
+        HTerm::WideRel(op, a, b) => HTerm::WideRel(
+            *op,
+            a.map_terms(|t| lower_term(t, depth)),
+            b.map_terms(|t| lower_term(t, depth)),
+        ),
     }
 }
 
@@ -6172,8 +7536,8 @@ mod tests {
     /// unnoticed.
     #[test]
     fn sub_word_signed_widths_are_read_at_i32_width() {
-        assert_eq!(number_const(NumberType::I8, "200"), HConst::I32(200));
-        assert_eq!(number_const(NumberType::I16, "40000"), HConst::I32(40000));
+        assert_eq!(number_const(NumberType::I8, "200"), Some(HConst::I32(200)));
+        assert_eq!(number_const(NumberType::I16, "40000"), Some(HConst::I32(40000)));
     }
 
     /// One literal has two readings, and the pair must not be confused:
@@ -6184,43 +7548,53 @@ mod tests {
     /// two readings differ without being `-1`.
     #[test]
     fn a_literal_reads_one_way_as_a_term_and_another_as_a_number() {
-        assert_eq!(number_const(NumberType::U32, "4294967295"), HConst::I32(-1));
-        assert_eq!(number_value(NumberType::U32, "4294967295"), 4_294_967_295);
+        assert_eq!(number_const(NumberType::U32, "4294967295"), Some(HConst::I32(-1)));
+        assert_eq!(
+            number_value(NumberType::U32, "4294967295").to_i128(),
+            Some(4_294_967_295)
+        );
         assert_eq!(
             number_const(NumberType::U32, "2147483648"),
-            HConst::I32(i32::MIN)
+            Some(HConst::I32(i32::MIN))
         );
-        assert_eq!(number_value(NumberType::U32, "2147483648"), 2_147_483_648);
+        assert_eq!(
+            number_value(NumberType::U32, "2147483648").to_i128(),
+            Some(2_147_483_648)
+        );
         assert_eq!(
             number_const(NumberType::U64, "18446744073709551615"),
-            HConst::I64(-1)
+            Some(HConst::I64(-1))
         );
         assert_eq!(
-            number_value(NumberType::U64, "18446744073709551615"),
-            i128::from(u64::MAX)
+            number_value(NumberType::U64, "18446744073709551615").to_i128(),
+            Some(i128::from(u64::MAX))
         );
         // Signed widths and the small unsigned widths read alike both ways.
         assert_eq!(
-            number_value(NumberType::I32, "-2147483648"),
-            i128::from(i32::MIN)
+            number_value(NumberType::I32, "-2147483648").to_i128(),
+            Some(i128::from(i32::MIN))
         );
         assert_eq!(
-            number_value(NumberType::I64, "-9223372036854775808"),
-            i128::from(i64::MIN)
+            number_value(NumberType::I64, "-9223372036854775808").to_i128(),
+            Some(i128::from(i64::MIN))
         );
-        assert_eq!(number_value(NumberType::U8, "255"), 255);
-        assert_eq!(number_value(NumberType::U16, "65535"), 65535);
+        assert_eq!(number_value(NumberType::U8, "255").to_i128(), Some(255));
+        assert_eq!(
+            number_value(NumberType::U16, "65535").to_i128(),
+            Some(65535)
+        );
     }
 
     /// The same reinterpretation in reverse, for a constant already stored as a
     /// term: it reads back at the signedness of the type that named it.
     #[test]
     fn a_stored_constant_reads_back_at_its_declared_signedness() {
-        assert_eq!(const_value(HConst::I32(-1), true), i128::from(u32::MAX));
-        assert_eq!(const_value(HConst::I32(-1), false), -1);
-        assert_eq!(const_value(HConst::I64(-1), true), i128::from(u64::MAX));
-        assert_eq!(const_value(HConst::I64(-1), false), -1);
-        assert_eq!(const_value(HConst::I32(255), true), 255);
+        let read = |constant, unsigned| const_value(constant, unsigned).to_i128();
+        assert_eq!(read(HConst::I32(-1), true), Some(i128::from(u32::MAX)));
+        assert_eq!(read(HConst::I32(-1), false), Some(-1));
+        assert_eq!(read(HConst::I64(-1), true), Some(i128::from(u64::MAX)));
+        assert_eq!(read(HConst::I64(-1), false), Some(-1));
+        assert_eq!(read(HConst::I32(255), true), Some(255));
     }
 
     /// Each width's parse is an invariant too: the literal-range rule accepted
@@ -6294,14 +7668,21 @@ mod tests {
             let name = number.as_str();
             assert!(width_names(*number, *range.start()), "`{name}` minimum");
             assert!(width_names(*number, *range.end()), "`{name}` maximum");
+            let one = ConstInt::from(1);
             assert!(
-                !width_names(*number, *range.start() - 1),
+                !width_names(*number, range.start().checked_sub(one).unwrap()),
                 "`{name}` below its minimum"
             );
-            assert!(
-                !width_names(*number, *range.end() + 1),
-                "`{name}` above its maximum"
-            );
+            match range.end().checked_add(one) {
+                Some(above) => {
+                    assert!(!width_names(*number, above), "`{name}` above its maximum");
+                }
+                None => assert_eq!(
+                    (*number, *range.end()),
+                    (NumberType::U128, ConstInt::MAX),
+                    "only `u128::MAX` is the largest value held, so nothing is above it"
+                ),
+            }
         }
     }
 }

@@ -208,6 +208,8 @@ Frame alignment is 16 bytes, matching the LLVM and Rust WASM convention. A funct
 
 Each array within the frame is aligned to its element type's natural alignment — the same convention used by LLVM, Rust, and BasicCABI. A `[bool; 3]` (1-byte elements) followed by a `[i32; 2]` (4-byte elements) gets 1 byte of padding inserted between them so the i32 array starts at a 4-byte-aligned offset. The padding bytes are automatically zeroed by `memory.fill` in the prologue. This makes the `MemArg` alignment hints in load/store instructions truthful, which allows runtimes to use optimized aligned load paths where available.
 
+Two staging regions follow every named slot, each only in a function that needs it, so every other frame is unchanged: one for a self-referential compound reassignment (`p = P { x: p.y, y: p.x }`), sized to the largest one, and a 16-byte region (32 in a function that divides) aligned to 8 (`FrameLayout::wide_ret_offset`) in a function that calls a function returning `u128` or `i128` or applies a 128-bit `*`, `/` or `%`. Such a callee has no WebAssembly result; it takes the region's address as a hidden leading result pointer and stores the low word at `+0` and the high word at `+8`, and the caller loads both words back at once, so one region serves every such call in the function. Calling one is therefore enough to give a function a frame. A 128-bit `*`, `/` or `%` uses the same region: it calls a routine the module synthesizes, which takes the region's address as its last argument and stores its result there — a product in 16 bytes, a quotient and a remainder in 32, so a function that divides gets a 32-byte region.
+
 The frame pointer is stored in a synthetic WASM local named `__frame_ptr`. This local is added during the local pre-scan phase alongside the user's declared locals.
 
 ## Function Prologue and Epilogue
@@ -337,6 +339,7 @@ The store instruction depends on the element type:
 | `i16`, `u16` | 2 | `i32.store16` | 1 (2^1 = 2) |
 | `i32`, `u32` | 4 | `i32.store` | 2 (2^2 = 4) |
 | `i64`, `u64` | 8 | `i64.store` | 3 (2^3 = 8) |
+| `i128`, `u128` | 16 | two `i64.store`: low word at offset 0, high word at offset 8 | 3 (2^3 = 8) |
 
 WASM encodes alignment as `log2(byte_alignment)`. A 4-byte `i32.store` with natural alignment encodes `align=2` because `2^2 = 4`.
 
@@ -437,6 +440,7 @@ The load instruction depends on the element type and its signedness:
 | `i16` | `i32.load16_s` | Sign-extending |
 | `i32`, `u32` | `i32.load` | Full width |
 | `i64`, `u64` | `i64.load` | Full width |
+| `i128`, `u128` | two `i64.load`, offsets 0 and 8 | Full width, low word first |
 
 Signed types use sign-extending loads (`load8_s`, `load16_s`) to correctly propagate the sign bit from the stored byte/halfword into the full i32 value. Unsigned types and `bool` use zero-extending loads (`load8_u`, `load16_u`).
 
@@ -767,7 +771,7 @@ What it buys is size and speed. Across the 18 corpus modules that index dynamica
 
 The choice is recorded in the artifact. A module built under `omit-proven` lists the functions that lost a guard in its `inference.bounds_elided` custom section; the static merge linker rewrites that list into a merged module, so a project that keeps every guard and links a library that did not still says so in the module it ships, and `infs` marks the list opaque after `[build.wasm-opt]` renumbers the functions it names. `tests/src/codegen/wasm/bounds_elision.rs` runs every corpus program under both policies side by side and compares results, traps and memory; that makes an analysis flaw less likely to reach an `omit-proven` build, but it checks only the programs it runs, and does not give back the guarantee the guard gives every program.
 
-Extending `ValidModule` with a blanket "no reachable trap" clause would not have worked, and it is worth saying why. `ValidModule` is structural well-formedness — WasmCert's `module_typing` — and reduces nothing. More decisively, `unreachable` is emitted from six sites in seven roles, and in two of them trapping is the *mechanism* rather than a defect: an ordinary executable `assert`, whose entire purpose is to trap when its condition is false, and every reachability filter in a retained specification body, which the judgment counts on to discard the choice vectors the specification rejects. A blanket clause would make `assert` unusable in Proof mode and falsify every reachability obligation at once. The bounds guard, the narrow signed-division overflow guard, an exported entry's `enum` tag guard and the overflow guard on a `+`, `-`, `*` or unary `-` are the opposite case — a conditional trap whose condition is a property worth proving — and a value-returning function's dead tail is neither, since analysis rule A007 is what keeps it unreached. Trap-freedom belongs where a programmer asks for it, per call, which is what `HA_app_ok` gives.
+Extending `ValidModule` with a blanket "no reachable trap" clause would not have worked, and it is worth saying why. `ValidModule` is structural well-formedness — WasmCert's `module_typing` — and reduces nothing. More decisively, `unreachable` is emitted from seven sites in eight roles, and in two of them trapping is the *mechanism* rather than a defect: an ordinary executable `assert`, whose entire purpose is to trap when its condition is false, and every reachability filter in a retained specification body, which the judgment counts on to discard the choice vectors the specification rejects. A blanket clause would make `assert` unusable in Proof mode and falsify every reachability obligation at once. The bounds guard, the narrow signed-division overflow guard, an exported entry's `enum` tag guard and the overflow guard on a `+`, `-`, `*` or unary `-` are the opposite case — a conditional trap whose condition is a property worth proving — and a value-returning function's dead tail is neither, since analysis rule A007 is what keeps it unreached. Trap-freedom belongs where a programmer asks for it, per call, which is what `HA_app_ok` gives.
 
 One shape is refused rather than obligated: a non-constant index inside an `exists`/`unique` body (diagnostic P016). Those bodies are the ones the reachability judgment reduces, and it fixes an arbitrary typed entry vector before the choices range — so an entry whose index trips the guard leaves an empty observation set and makes the theorem *false* rather than narrower. P016 folds the wider notion of constant, so `a[K]` passes it and is then guarded anyway by the narrower one; that guard is dead, because the same pass has already checked `K` against the array's declared length — the length the guard compares against.
 

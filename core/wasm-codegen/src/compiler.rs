@@ -69,8 +69,10 @@
 //! generation test pipelines can produce.
 
 use crate::choice::{ChoiceClass, ChoiceCursor, ChoicePlan, ChoiceRun, FrameContract};
-use crate::errors::CodegenError;
+use crate::errors::{CodegenError, WideIntegerSite};
 use crate::output::{AbiParam, AbiReturn, AbiType, ExportSignature};
+use crate::wide::{self, WideScratch};
+use crate::wide_runtime::{WideRoutine, WideRoutines};
 use crate::overflow_guard::{
     self, GuardKind, GuardScratchDemand, GuardScratchPool, ModeSource, guard_kind,
 };
@@ -117,6 +119,163 @@ use crate::memory::{
 pub(crate) enum FunctionOrigin {
     TopLevel,
     SpecInner(String),
+}
+
+/// How a scalar value is represented in WebAssembly: one `i32`, one `i64`, or
+/// the two `i64` words of a 128-bit integer (see [`crate::wide`]).
+///
+/// The one classification every lowering site that picks an instruction width
+/// asks. It is a three-way answer rather than an "is it 64 bits" test so that
+/// a site cannot reach a 128-bit value through the `else` of a narrower one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarRepr {
+    /// One `i32`: the integers narrower than 64 bits, `bool`, an enum tag, and
+    /// the address of a struct or an array.
+    I32,
+    /// One `i64`: `i64` and `u64`.
+    I64,
+    /// Two `i64` words, low word first: `i128` and `u128`.
+    Wide,
+}
+
+impl ScalarRepr {
+    /// The representation of a value of `number`.
+    pub(crate) fn of_number(number: NumberType) -> Self {
+        match number {
+            NumberType::I8
+            | NumberType::I16
+            | NumberType::I32
+            | NumberType::U8
+            | NumberType::U16
+            | NumberType::U32 => ScalarRepr::I32,
+            NumberType::I64 | NumberType::U64 => ScalarRepr::I64,
+            NumberType::I128 | NumberType::U128 => ScalarRepr::Wide,
+        }
+    }
+
+    /// The representation of a value of `kind`. Every kind that is not an
+    /// integer and lowers at all lowers to one `i32`.
+    pub(crate) fn of(kind: &TypeInfoKind) -> Self {
+        match kind {
+            TypeInfoKind::Number(number) => Self::of_number(*number),
+            TypeInfoKind::Unit
+            | TypeInfoKind::Bool
+            | TypeInfoKind::String
+            | TypeInfoKind::Custom(_)
+            | TypeInfoKind::Array(_, _)
+            | TypeInfoKind::Generic(_)
+            | TypeInfoKind::QualifiedName(_)
+            | TypeInfoKind::Qualified(_)
+            | TypeInfoKind::Function(_)
+            | TypeInfoKind::Struct(_, _)
+            | TypeInfoKind::Enum(_, _)
+            | TypeInfoKind::Spec(_) => ScalarRepr::I32,
+        }
+    }
+}
+
+/// The WebAssembly local, or the pair of them, a named binding or parameter
+/// lives in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalSlot {
+    /// A value of one WebAssembly value type.
+    One(u32, ValType),
+    /// A 128-bit integer: its low word in `lo` and its high word in `hi`, the
+    /// next local.
+    Wide { lo: u32, hi: u32 },
+}
+
+impl LocalSlot {
+    /// The slot of a binding of representation `repr` starting at `index`.
+    fn starting_at(index: u32, repr: ScalarRepr) -> Self {
+        match repr {
+            ScalarRepr::I32 => LocalSlot::One(index, ValType::I32),
+            ScalarRepr::I64 => LocalSlot::One(index, ValType::I64),
+            ScalarRepr::Wide => LocalSlot::Wide {
+                lo: index,
+                hi: index + 1,
+            },
+        }
+    }
+
+    /// The number of WebAssembly locals the slot occupies.
+    fn len(self) -> u32 {
+        match self {
+            LocalSlot::One(..) => 1,
+            LocalSlot::Wide { .. } => 2,
+        }
+    }
+
+    /// The locals the slot occupies, with their value types, in index order.
+    fn locals(self) -> impl Iterator<Item = (u32, ValType)> {
+        let (first, second) = match self {
+            LocalSlot::One(index, val_type) => ((index, val_type), None),
+            LocalSlot::Wide { lo, hi } => ((lo, ValType::I64), Some((hi, ValType::I64))),
+        };
+        std::iter::once(first).chain(second)
+    }
+
+    /// The one local a binding that is not a 128-bit integer lives in — an
+    /// address for every compound one.
+    ///
+    /// # Panics
+    ///
+    /// On a 128-bit slot. No site that asks for one local can reach one: a
+    /// 128-bit integer is a scalar, never a compound's address, never `self`,
+    /// and never the `sret` pointer.
+    fn single(self) -> u32 {
+        match self {
+            LocalSlot::One(index, _) => index,
+            LocalSlot::Wide { .. } => {
+                unreachable!("a 128-bit binding is two locals, never one address or tag")
+            }
+        }
+    }
+
+    /// The name-section entries of a binding called `name` in this slot: the
+    /// name itself, or `name.lo` and `name.hi` for the two words of a 128-bit
+    /// integer. A source name cannot contain a `.`, so neither collides with
+    /// another binding's entry.
+    fn name_entries(self, name: &str) -> Vec<(u32, String)> {
+        match self {
+            LocalSlot::One(index, _) => vec![(index, name.to_string())],
+            LocalSlot::Wide { lo, hi } => {
+                vec![(lo, format!("{name}.lo")), (hi, format!("{name}.hi"))]
+            }
+        }
+    }
+}
+
+/// The WebAssembly values a written type occupies as a parameter or a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WasmValues {
+    /// None: the unit type.
+    Empty,
+    /// One value of the given type.
+    One(ValType),
+    /// The two `i64` words of a 128-bit integer, low word first.
+    Wide,
+}
+
+impl WasmValues {
+    /// The number of WebAssembly values, which is the number of parameter
+    /// slots a parameter of this type takes.
+    pub(crate) fn len(self) -> u32 {
+        match self {
+            WasmValues::Empty => 0,
+            WasmValues::One(_) => 1,
+            WasmValues::Wide => 2,
+        }
+    }
+
+    /// The value types, in order: zero, one or two of them.
+    pub(crate) fn val_types(self) -> Vec<ValType> {
+        match self {
+            WasmValues::Empty => vec![],
+            WasmValues::One(val_type) => vec![val_type],
+            WasmValues::Wide => vec![ValType::I64, ValType::I64],
+        }
+    }
 }
 
 /// The triple yielded by [`Compiler::finish_and_take`]: the assembled WASM
@@ -241,6 +400,57 @@ struct ImportEntry {
     module: String,
     field: String,
     type_idx: u32,
+}
+
+/// How a function hands its result back to its caller.
+///
+/// The two pointer classes share the hidden leading `i32` parameter that
+/// addresses the caller's memory, and nothing else: a compound result is
+/// built in place in a destination slot the caller names, while a 128-bit
+/// result is a scalar the caller reads back from its staging region at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultClass {
+    /// No result: the empty result list.
+    None,
+    /// One WebAssembly result of this type.
+    One(ValType),
+    /// A 128-bit integer, stored through the result pointer: the low word at
+    /// `+0`, the high word at `+8`.
+    WideSret,
+    /// An array or a struct, built through the result pointer.
+    CompoundSret,
+}
+
+impl ResultClass {
+    /// Whether the function takes the hidden leading result pointer.
+    fn has_result_pointer(self) -> bool {
+        matches!(self, ResultClass::WideSret | ResultClass::CompoundSret)
+    }
+
+    /// Whether every path out of the function returns a value, so the body ends
+    /// in explicit `return`s rather than falling off its end.
+    fn returns_value(self) -> bool {
+        self != ResultClass::None
+    }
+
+    /// The function type's result list.
+    fn wasm_results(self) -> Vec<ValType> {
+        match self {
+            ResultClass::One(val_type) => vec![val_type],
+            ResultClass::None | ResultClass::WideSret | ResultClass::CompoundSret => vec![],
+        }
+    }
+}
+
+/// What a call to a 128-bit-returning function does with the two words its
+/// callee stored in the staging region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideResult {
+    /// Loads them onto the operand stack: the call stands for a value.
+    Load,
+    /// Leaves them there: the call is a statement of its own, and its value is
+    /// discarded.
+    Discard,
 }
 
 /// Metadata about a function that returns an array type.
@@ -401,6 +611,12 @@ pub(crate) struct Compiler {
     func_array_returns: FxHashMap<FnKey, ArrayReturnInfo>,
     /// Maps function keys to their struct return type metadata.
     func_struct_returns: FxHashMap<FnKey, StructReturnInfo>,
+    /// The functions returning a 128-bit integer, through a hidden result
+    /// pointer. A set of their own rather than a third compound map: the two
+    /// compound maps carry compound-only invariants (no standalone call, a
+    /// destination slot at every call), and a 128-bit result is a scalar a
+    /// call may stand anywhere for.
+    func_wide_returns: FxHashSet<FnKey>,
     /// Structured key for the function currently being compiled. Set to
     /// `Some(_)` while entering [`Self::visit_function_definition`] and used
     /// as the lookup key for sret return-emission so we don't have to
@@ -442,7 +658,7 @@ pub(crate) struct Compiler {
     /// compiled.
     uzumaki_draw_opcodes: u32,
     func: Option<Function>,
-    locals_map: FxHashMap<String, (u32, ValType)>,
+    locals_map: FxHashMap<String, LocalSlot>,
     frame_layout: Option<FrameLayout>,
     loop_ctx: LoopContext,
     parent_blocks_stack: Vec<BlockKind>,
@@ -557,6 +773,19 @@ pub(crate) struct Compiler {
     /// operators are all written inside a `wrapping(...)`, or that has none at
     /// all. Reset per function alongside the rest of the per-function state.
     overflow_guard_pool: GuardScratchPool,
+    /// The scratch locals this function's 128-bit sequences write, or `None`
+    /// in a function that lowers no 128-bit value.
+    ///
+    /// Reserved before the body is emitted, by the same reasoning as
+    /// [`Self::overflow_guard_pool`]: it holds `i64` locals. One is enough for
+    /// the whole function — see [`crate::wide`] for why the live ranges of two
+    /// 128-bit sequences never overlap. Reset per function alongside the rest
+    /// of the per-function state.
+    wide_scratch: Option<WideScratch>,
+    /// The synthesized 128-bit routines the module carries, and their function
+    /// indices once registration has placed them after every function derived
+    /// from the source.
+    wide_routines: WideRoutines,
     /// Names of the compound (array or struct) parameters of the function
     /// currently being compiled, including a `self` receiver.
     ///
@@ -627,12 +856,12 @@ pub(crate) struct Compiler {
     ///
     /// Reset per function alongside the rest of the per-function state.
     poisoned: Option<CodegenError>,
-    /// Whether the function being compiled leaves a value on the operand stack
-    /// when it returns — an sret pointer counts, a unit return does not. Read by
-    /// the `return` lowering to refuse a unit expression in a function that
-    /// declares a result, a shape the type checker reports as a type mismatch and
+    /// How the function being compiled hands back its result. Read by the
+    /// `return` lowering, which stores through the result pointer for the two
+    /// pointer classes, and which refuses a unit expression in a function that
+    /// returns a value — a shape the type checker reports as a type mismatch and
     /// which would otherwise emit `return` on an empty stack. Reset per function.
-    current_fn_returns_value: bool,
+    current_result: ResultClass,
     /// The `(slot, declared type)` of each parameter written `_: T` in the
     /// function being compiled, in declaration order.
     ///
@@ -831,6 +1060,7 @@ impl Compiler {
             has_memory: false,
             func_array_returns: FxHashMap::default(),
             func_struct_returns: FxHashMap::default(),
+            func_wide_returns: FxHashSet::default(),
             current_fn_key: None,
             current_spec: None,
             current_module_path: Vec::new(),
@@ -856,6 +1086,8 @@ impl Compiler {
             default_arith_mode: ArithMode::DEFAULT,
             arith_mode: Vec::new(),
             overflow_guard_pool: GuardScratchPool::default(),
+            wide_scratch: None,
+            wide_routines: WideRoutines::default(),
             compound_params: FxHashSet::default(),
             local_declarations: Vec::new(),
             emit_features: EmitFeatures::default(),
@@ -863,8 +1095,107 @@ impl Compiler {
             static_data: Vec::new(),
             region_emit: RegionEmit::new(0, EmitFeatures::default()),
             poisoned: None,
-            current_fn_returns_value: false,
+            current_result: ResultClass::None,
             unnamed_params: Vec::new(),
+        }
+    }
+
+    /// Records the refusal of `**`, written at `location`, at any width.
+    ///
+    /// There is no WebAssembly instruction for exponentiation and no expansion
+    /// of one either, so this operator has never had a lowering. The type
+    /// checker refuses every use of it (`PowOperatorNotSupported`) with a
+    /// source location, so this is a backstop.
+    fn refuse_pow_operator(&mut self, location: Location) {
+        cov_mark::hit!(wasm_codegen_pow_operator_rejected);
+        self.poison(CodegenError::UnsupportedConstruct {
+            construct: "the `**` operator".to_string(),
+            rule: "the type checker",
+            location: Some(location),
+        });
+    }
+
+    /// The scratch the function's 128-bit sequences write.
+    ///
+    /// # Panics
+    ///
+    /// When the function reserved none, which means the reservation scan and
+    /// the emitter disagree about whether the body lowers a 128-bit value.
+    fn wide_scratch(&self) -> WideScratch {
+        self.wide_scratch.expect(
+            "a 128-bit sequence is emitted only in a body the reservation scan saw lower a \
+             128-bit value",
+        )
+    }
+
+    /// `[addr, value] -> []`: stores a scalar of `kind` at `addr`, in one
+    /// instruction or, for a 128-bit integer, word by word.
+    fn emit_scalar_store(&mut self, kind: &TypeInfoKind) {
+        match ScalarRepr::of(kind) {
+            ScalarRepr::I32 | ScalarRepr::I64 => {
+                self.func().instruction(&memory::store_instruction(kind));
+            }
+            ScalarRepr::Wide => {
+                let scratch = self.wide_scratch();
+                wide::emit_store(self.func(), scratch);
+            }
+        }
+    }
+
+    /// `[addr] -> [value]`: loads a scalar of `kind` from `addr`, in one
+    /// instruction or, for a 128-bit integer, word by word.
+    fn emit_scalar_load(&mut self, kind: &TypeInfoKind) {
+        match ScalarRepr::of(kind) {
+            ScalarRepr::I32 | ScalarRepr::I64 => {
+                self.func().instruction(&memory::load_instruction(kind));
+            }
+            ScalarRepr::Wide => {
+                let scratch = self.wide_scratch();
+                wide::emit_load(self.func(), scratch);
+            }
+        }
+    }
+
+    /// `[value] -> []`: discards a value of `kind`, which is one operand-stack
+    /// entry or, for a 128-bit integer, two; a unit value is none.
+    fn emit_drop(&mut self, kind: &TypeInfoKind) {
+        if matches!(kind, TypeInfoKind::Unit) {
+            return;
+        }
+        match ScalarRepr::of(kind) {
+            ScalarRepr::I32 | ScalarRepr::I64 => {
+                self.func().instruction(&Instruction::Drop);
+            }
+            ScalarRepr::Wide => {
+                self.func().instruction(&Instruction::Drop);
+                self.func().instruction(&Instruction::Drop);
+            }
+        }
+    }
+
+    /// `[value] -> []`: writes a value into the binding `slot`.
+    fn emit_local_set(&mut self, slot: LocalSlot) {
+        match slot {
+            LocalSlot::One(index, _) => {
+                self.func().instruction(&Instruction::LocalSet(index));
+            }
+            LocalSlot::Wide { lo, hi } => {
+                self.func().instruction(&Instruction::LocalSet(hi));
+                self.func().instruction(&Instruction::LocalSet(lo));
+            }
+        }
+    }
+
+    /// `[] -> [value]`: reads the binding `slot`.
+    fn emit_local_get(&mut self, slot: LocalSlot) {
+        match slot {
+            LocalSlot::One(index, _) => {
+                self.func().instruction(&Instruction::LocalGet(index));
+            }
+            LocalSlot::Wide { lo, hi } => {
+                self.func().instruction(&Instruction::LocalGet(lo));
+                self.func().instruction(&Instruction::LocalGet(hi));
+            }
         }
     }
 
@@ -1216,12 +1547,14 @@ impl Compiler {
         self.func_name_to_idx.keys().cloned().collect()
     }
 
-    /// Registers sret metadata for a function that returns a compound type (array or struct).
+    /// Registers the result-pointer metadata of a function whose result travels
+    /// through a hidden leading pointer parameter.
     ///
     /// If the return type is an array, inserts into `func_array_returns`.
     /// If the return type is a custom (struct), computes the field layout and inserts
-    /// into `func_struct_returns`. Otherwise does nothing.
-    fn register_sret_if_compound(
+    /// into `func_struct_returns`. A 128-bit integer return joins
+    /// `func_wide_returns`, and every other return type does nothing.
+    fn register_pointer_return(
         &mut self,
         key: FnKey,
         return_ty_id: TypeId,
@@ -1278,9 +1611,51 @@ impl Compiler {
                     );
                 }
             }
+            // A 128-bit result is two words and WebAssembly 1.0 returns at
+            // most one value, so the callee stores both through a hidden
+            // result pointer, in the parameter slot a compound result uses.
+            TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => {
+                self.func_wide_returns.insert(key);
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    /// How the function registered as `key`, declaring the return type
+    /// `returns`, hands back its result.
+    ///
+    /// The two pointer classes are read from the registration its callers read
+    /// too, so a callee and its callers cannot disagree about whether a hidden
+    /// pointer comes first; every other result is the declared type's own
+    /// value list.
+    fn result_class(
+        &self,
+        key: &FnKey,
+        returns: Option<TypeId>,
+        arena: &AstArena,
+        ctx: &TypedContext,
+        module_path: &[String],
+    ) -> Result<ResultClass, CodegenError> {
+        if self.func_array_returns.contains_key(key) || self.func_struct_returns.contains_key(key) {
+            return Ok(ResultClass::CompoundSret);
+        }
+        if self.func_wide_returns.contains(key) {
+            return Ok(ResultClass::WideSret);
+        }
+        let Some(ty_id) = returns else {
+            return Ok(ResultClass::None);
+        };
+        let class = match Self::wasm_values_from_type_id(arena, ty_id, ctx, module_path)? {
+            WasmValues::Empty => ResultClass::None,
+            WasmValues::One(val_type) => ResultClass::One(val_type),
+            WasmValues::Wide => unreachable!(
+                "`{key}` returns a 128-bit integer but was not registered as returning one \
+                 through a result pointer; registration and body compilation key the function \
+                 differently"
+            ),
+        };
+        Ok(class)
     }
 
     /// Registers a function import for every `external fn` reachable from the
@@ -1332,9 +1707,9 @@ impl Compiler {
             let params = Self::import_param_types(arena, args, ctx, &entry.module_path)?;
             let results = match returns {
                 Some(ty_id) => {
-                    Self::val_type_from_type_id(arena, *ty_id, ctx, &entry.module_path)?
-                        .into_iter()
-                        .collect::<Vec<_>>()
+                    Self::refuse_wide_integer_in_extern(arena, *ty_id, ctx, &entry.module_path)?;
+                    Self::wasm_values_from_type_id(arena, *ty_id, ctx, &entry.module_path)?
+                        .val_types()
                 }
                 None => Vec::new(),
             };
@@ -1394,11 +1769,83 @@ impl Compiler {
                 // emits no receiver param for an import.
                 ArgKind::SelfRef { .. } => continue,
             };
-            if let Some(val) = Self::val_type_from_type_id(arena, ty, ctx, module_path)? {
-                params.push(val);
-            }
+            Self::refuse_wide_integer_in_extern(arena, ty, ctx, module_path)?;
+            params.extend(Self::wasm_values_from_type_id(arena, ty, ctx, module_path)?.val_types());
         }
         Ok(params)
+    }
+
+    /// Refuses an `external fn` parameter or result of type `ty_id` that holds
+    /// a 128-bit integer: as itself, as an array element at any depth, or as a
+    /// field of a struct passed by address.
+    ///
+    /// Such a value would cross as two `i64` words, or be read from memory by
+    /// a foreign body under a layout nobody has agreed with it on, and the
+    /// declaration has no way to state either. The refusal is positioned at
+    /// the array's innermost element, which is where the 128-bit type is
+    /// written in that case, and at the type itself otherwise.
+    fn refuse_wide_integer_in_extern(
+        arena: &AstArena,
+        ty_id: TypeId,
+        ctx: &TypedContext,
+        module_path: &[String],
+    ) -> Result<(), CodegenError> {
+        let element = Self::innermost_array_element(arena, ty_id);
+        let kind = TypeInfo::from_type_id(arena, element).kind;
+        match Self::wide_integer_held_by(&kind, ctx, module_path, &mut FxHashSet::default()) {
+            Some(number) => {
+                cov_mark::hit!(wasm_codegen_wide_extern_signature_rejected);
+                Err(CodegenError::WideIntegerNotLowered {
+                    ty: number.as_str(),
+                    site: WideIntegerSite::ExternSignature,
+                    location: arena[element].location,
+                })
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The 128-bit integer type a value of `kind` holds — as itself, as an
+    /// array element at any depth, or as a field, at any depth, of a struct
+    /// `ctx` resolves — or `None` when it holds none.
+    ///
+    /// `visited` holds the structs already entered, by their defining file and
+    /// name, so a layout cycle the type checker let through ends the walk
+    /// instead of recursing forever.
+    fn wide_integer_held_by(
+        kind: &TypeInfoKind,
+        ctx: &TypedContext,
+        module_path: &[String],
+        visited: &mut FxHashSet<String>,
+    ) -> Option<NumberType> {
+        match kind {
+            TypeInfoKind::Number(number) => {
+                (ScalarRepr::of_number(*number) == ScalarRepr::Wide).then_some(*number)
+            }
+            TypeInfoKind::Array(element, _) => {
+                Self::wide_integer_held_by(&element.kind, ctx, module_path, visited)
+            }
+            TypeInfoKind::Struct(_, _)
+            | TypeInfoKind::Custom(_)
+            | TypeInfoKind::Qualified(_)
+            | TypeInfoKind::QualifiedName(_) => {
+                let (info, defining_path) =
+                    memory::resolve_struct_with_defining_path(kind, ctx, module_path)?;
+                if !visited.insert(format!("{}::{}", defining_path.join("::"), info.name)) {
+                    return None;
+                }
+                info.fields.iter().find_map(|field| {
+                    Self::wide_integer_held_by(&field.type_info.kind, ctx, &defining_path, visited)
+                })
+            }
+            TypeInfoKind::Unit
+            | TypeInfoKind::Bool
+            | TypeInfoKind::String
+            | TypeInfoKind::Generic(_)
+            | TypeInfoKind::Function(_)
+            | TypeInfoKind::Enum(_, _)
+            | TypeInfoKind::Spec(_) => None,
+        }
     }
 
     /// Returns the index of `(params, results)` in [`Self::types`], appending a
@@ -1426,6 +1873,44 @@ impl Compiler {
     /// compiled.
     pub(crate) fn set_local_func_base(&mut self, base: u32) {
         self.func_idx = base;
+    }
+
+    /// Records the routines the module's bodies call and places them at
+    /// consecutive function indices from `first_index`, which follows every
+    /// function derived from the source. Called once, before any body is
+    /// compiled, so a call site can name its routine's index.
+    pub(crate) fn place_wide_routines(&mut self, mut routines: WideRoutines, first_index: u32) {
+        routines.place_at(first_index);
+        self.wide_routines = routines;
+    }
+
+    /// Appends the routines placed by [`Self::place_wide_routines`] to the
+    /// module, once every body derived from the source is compiled: their
+    /// types, their bodies and their names, nothing else. A routine has no
+    /// shadow-stack frame, no export and no source identity, so it appears in
+    /// none of the maps keyed by one, and it carries no overflow guard of its
+    /// own.
+    pub(crate) fn append_wide_routines(&mut self) {
+        for routine in self.wide_routines.iter() {
+            assert_eq!(
+                self.func_idx,
+                self.wide_routines.index(routine),
+                "`{}` lands at the index registration placed it at",
+                routine.name()
+            );
+            cov_mark::hit!(wasm_codegen_wide_routine_appended);
+            #[allow(clippy::cast_possible_truncation)]
+            let type_idx = self.types.len() as u32;
+            self.types.push((WideRoutine::params(), routine.results()));
+            self.functions.push(type_idx);
+            self.bodies.push(routine.body());
+            self.func_names.push((self.func_idx, routine.name().to_string()));
+            self.func_idx += 1;
+        }
+        if self.wide_routines.count() > 0 {
+            // A routine stores through its address parameter.
+            self.has_memory = true;
+        }
     }
 
     /// Builds the function name-to-WASM-index map from the source file's function definitions.
@@ -1460,7 +1945,7 @@ impl Compiler {
             if let Def::Function { returns, .. } = &arena[entry.def_id].kind
                 && let Some(return_ty_id) = returns
             {
-                self.register_sret_if_compound(
+                self.register_pointer_return(
                     key,
                     *return_ty_id,
                     arena,
@@ -1504,7 +1989,7 @@ impl Compiler {
             if let Def::Function { returns, .. } = &arena[entry.def_id].kind
                 && let Some(return_ty_id) = returns
             {
-                self.register_sret_if_compound(
+                self.register_pointer_return(
                     key,
                     *return_ty_id,
                     arena,
@@ -1522,7 +2007,8 @@ impl Compiler {
     /// 1. Computes a mangled name `"{struct_name}.{method_name}"` for each method
     /// 2. Inserts the mangled name into `func_name_to_idx` with the next available index
     /// 3. Records the `(struct_name, method_name) -> mangled_name` mapping
-    /// 4. Detects sret return types and populates `func_array_returns`/`func_struct_returns`
+    /// 4. Detects result-pointer return types and populates `func_array_returns`,
+    ///    `func_struct_returns` and `func_wide_returns`
     ///
     /// Must be called after `build_func_name_to_idx` so that method indices follow
     /// top-level function indices. Must be called before any body compilation so that
@@ -1554,7 +2040,7 @@ impl Compiler {
             if let Def::Function { returns, .. } = &arena[entry.def_id].kind
                 && let Some(return_ty_id) = returns
             {
-                self.register_sret_if_compound(
+                self.register_pointer_return(
                     key,
                     *return_ty_id,
                     arena,
@@ -1602,7 +2088,7 @@ impl Compiler {
             if let Def::Function { returns, .. } = &arena[entry.def_id].kind
                 && let Some(return_ty_id) = returns
             {
-                self.register_sret_if_compound(
+                self.register_pointer_return(
                     key,
                     *return_ty_id,
                     arena,
@@ -1637,13 +2123,17 @@ impl Compiler {
     /// closing that starts in the parser, which never lowers a `fn(…)` type's
     /// parameter list at all.
     ///
-    /// `Ok(None)` is the *empty* value type, and it means different things at the
-    /// two positions this is asked about. A unit **return** is the empty result
-    /// list, which is what a void function declares. A unit **parameter** has no
-    /// argument slot at all, and there is no such thing as a WebAssembly
-    /// parameter that occupies none — so the parameter loop turns `None` into a
-    /// refusal rather than skipping the slot, which would silently renumber every
-    /// later parameter.
+    /// [`WasmValues::Empty`] means different things at the two positions this
+    /// is asked about. A unit **return** is the empty result list, which is what
+    /// a void function declares. A unit **parameter** has no argument slot at
+    /// all, and there is no such thing as a WebAssembly parameter that occupies
+    /// none — so the parameter loop turns `Empty` into a refusal rather than
+    /// skipping the slot, which would silently renumber every later parameter.
+    ///
+    /// A 128-bit integer is [`WasmValues::Wide`]: two `i64` parameters, low word
+    /// first, so a parameter after one sits two Wasm parameters further on. As
+    /// a result it is not a result list at all: the function takes a hidden
+    /// result pointer instead, which [`Self::result_class`] decides.
     ///
     /// Struct and enum types are named the same two ways — by `TypeNode::Custom`
     /// or by a `::`-qualified path, each resolved against `TypedContext` — and
@@ -1653,14 +2143,14 @@ impl Compiler {
     /// range-checking the value it arrives as rather than by reading through it,
     /// and why [`Self::param_type_is_compound`] calls only the struct case
     /// compound.
-    pub(crate) fn val_type_from_type_id(
+    pub(crate) fn wasm_values_from_type_id(
         arena: &AstArena,
         ty_id: TypeId,
         ctx: &TypedContext,
         module_path: &[String],
-    ) -> Result<Option<ValType>, CodegenError> {
+    ) -> Result<WasmValues, CodegenError> {
         match &arena[ty_id].kind {
-            TypeNode::Simple(SimpleTypeKind::Unit) => Ok(None),
+            TypeNode::Simple(SimpleTypeKind::Unit) => Ok(WasmValues::Empty),
             TypeNode::Simple(
                 SimpleTypeKind::Bool
                 | SimpleTypeKind::I8
@@ -1669,7 +2159,7 @@ impl Compiler {
                 | SimpleTypeKind::U16
                 | SimpleTypeKind::I32
                 | SimpleTypeKind::U32,
-            ) => Ok(Some(ValType::I32)),
+            ) => Ok(WasmValues::One(ValType::I32)),
             // An array is an I32 pointer to its first element, but only when the
             // element it holds has a value type of its own. Asking the element
             // itself, rather than listing the kinds that have no layout, keeps
@@ -1682,21 +2172,24 @@ impl Compiler {
             // element spelled on its own.
             TypeNode::Array { .. } => {
                 let element = Self::innermost_array_element(arena, ty_id);
-                match Self::val_type_from_type_id(arena, element, ctx, module_path)? {
-                    Some(_) => Ok(Some(ValType::I32)),
-                    // A unit element is the one shape that answers `Ok(None)`
+                match Self::wasm_values_from_type_id(arena, element, ctx, module_path)? {
+                    WasmValues::One(_) | WasmValues::Wide => Ok(WasmValues::One(ValType::I32)),
+                    // A unit element is the one shape that answers `Empty`
                     // instead of an error: it is not a refusal on its own, since
                     // `-> ()` is how a function says it returns nothing. As an
                     // array element it occupies no bytes, leaving the array no
                     // element size to stride by.
-                    None => Err(CodegenError::UnsupportedConstruct {
+                    WasmValues::Empty => Err(CodegenError::UnsupportedConstruct {
                         construct: "an array whose element type is the unit type".to_string(),
                         rule: "A049",
                         location: Some(arena[element].location),
                     }),
                 }
             }
-            TypeNode::Simple(SimpleTypeKind::I64 | SimpleTypeKind::U64) => Ok(Some(ValType::I64)),
+            TypeNode::Simple(SimpleTypeKind::I64 | SimpleTypeKind::U64) => {
+                Ok(WasmValues::One(ValType::I64))
+            }
+            TypeNode::Simple(SimpleTypeKind::I128 | SimpleTypeKind::U128) => Ok(WasmValues::Wide),
             TypeNode::Generic { base, params } => {
                 Err(Self::refuse_type_application(arena, ty_id, *base, params))
             }
@@ -1721,7 +2214,7 @@ impl Compiler {
                 // the codegen boundary instead of emitting plausible WASM.
                 let path = arena[ty_id].kind.qualified_segments(arena).unwrap_or_default();
                 if ctx.qualified_type_is_nominal(&path, module_path) {
-                    Ok(Some(ValType::I32))
+                    Ok(WasmValues::One(ValType::I32))
                 } else {
                     Err(CodegenError::UnsupportedType {
                         rendered: path.join("::"),
@@ -1749,7 +2242,7 @@ impl Compiler {
                 if ctx.lookup_struct_in(name, module_path).is_some()
                     || ctx.lookup_enum_in(name, module_path).is_some()
                 {
-                    Ok(Some(ValType::I32))
+                    Ok(WasmValues::One(ValType::I32))
                 } else {
                     // A bare name reaches here three ways, and one of them is a
                     // program the whole pipeline accepts: a `spec` block's name
@@ -1786,13 +2279,13 @@ impl Compiler {
     /// The source-level signature of an exported function, or `None` when one of
     /// its parameters or its return type has no source-type description.
     ///
-    /// The `sret` pointer of a compound return is deliberately not a parameter
-    /// here: it is a lowering artifact, and the caller of an exported function
-    /// asks what the source declared. It is the return that records the
+    /// The `sret` pointer of a compound or 128-bit return is deliberately not a
+    /// parameter here: it is a lowering artifact, and the caller of an exported
+    /// function asks what the source declared. It is the return that records the
     /// convention, as [`AbiReturn::Sret`].
     ///
     /// Declining is the fail-closed answer. Every type that reaches this point
-    /// has already been lowered by [`Self::val_type_from_type_id`], so a type
+    /// has already been lowered by [`Self::wasm_values_from_type_id`], so a type
     /// with no description here means the two disagree about what lowers — and a
     /// consumer that finds no entry for an export has to treat that export as
     /// one it does not understand, which is the safe reading, rather than
@@ -1866,7 +2359,7 @@ impl Compiler {
 
     /// The source type an annotation names, as an exported signature records it.
     ///
-    /// The companion of [`Self::val_type_from_type_id`] and the reason the
+    /// The companion of [`Self::wasm_values_from_type_id`] and the reason the
     /// descriptor exists: that function answers `i32` for `bool`, for every
     /// integer narrower than 64 bits, for an enum tag, for a struct pointer and
     /// for an array pointer alike, and this one keeps the distinction those five
@@ -1910,6 +2403,8 @@ impl Compiler {
                 NumberType::U32 => AbiType::U32,
                 NumberType::I64 => AbiType::I64,
                 NumberType::U64 => AbiType::U64,
+                NumberType::I128 => AbiType::I128,
+                NumberType::U128 => AbiType::U128,
             }),
             TypeInfoKind::Array(element, len) => Some(AbiType::Array {
                 elem: Box::new(Self::abi_type_from_kind(&element.kind, ctx, module_path)?),
@@ -2088,7 +2583,7 @@ impl Compiler {
         self.nondet_block_opcodes = 0;
         self.uzumaki_draw_opcodes = 0;
         self.poisoned = None;
-        self.current_fn_returns_value = false;
+        self.current_result = ResultClass::None;
         self.unnamed_params.clear();
 
         // A function declared with type parameters has no code generation:
@@ -2152,20 +2647,9 @@ impl Compiler {
         let name_section_symbol = current_fn_key.name_section_symbol();
         self.current_fn_key = Some(current_fn_key.clone());
 
-        let is_array_return = self.func_array_returns.contains_key(&current_fn_key);
-        let is_struct_return = self.func_struct_returns.contains_key(&current_fn_key);
-        let is_sret = is_array_return || is_struct_return;
-
-        let results: Vec<ValType> = if is_sret {
-            vec![]
-        } else {
-            match returns {
-                Some(ty_id) => Self::val_type_from_type_id(arena, ty_id, ctx, module_path)?
-                    .into_iter()
-                    .collect(),
-                None => vec![],
-            }
-        };
+        let result = self.result_class(&current_fn_key, returns, arena, ctx, module_path)?;
+        let is_sret = result.has_result_pointer();
+        let results = result.wasm_results();
 
         let mut params: Vec<ValType> = vec![];
         self.locals_map.clear();
@@ -2176,7 +2660,7 @@ impl Compiler {
         if is_sret {
             params.push(ValType::I32);
             self.locals_map
-                .insert("sret".to_string(), (0, ValType::I32));
+                .insert("sret".to_string(), LocalSlot::One(0, ValType::I32));
             local_idx = 1;
         }
 
@@ -2186,18 +2670,25 @@ impl Compiler {
                 ArgKind::Named { name, ty, .. } => {
                     cov_mark::hit!(wasm_codegen_emit_function_params);
                     let arg_name = arena[*name].name.clone();
-                    let vt = Self::val_type_from_type_id(arena, *ty, ctx, module_path)
-                        .map_err(|e| Self::at(e, arg.location))?
-                        .ok_or_else(|| {
+                    let values = Self::wasm_values_from_type_id(arena, *ty, ctx, module_path)
+                        .map_err(|e| Self::at(e, arg.location))?;
+                    let slot = match values {
+                        WasmValues::Empty => {
                             cov_mark::hit!(wasm_codegen_unit_parameter_rejected);
-                            CodegenError::UnsupportedConstruct {
+                            return Err(CodegenError::UnsupportedConstruct {
                                 construct: format!("the unit-typed parameter `{arg_name}`"),
                                 rule: "A049",
                                 location: Some(arg.location),
-                            }
-                        })?;
-                    params.push(vt);
-                    let prev = self.locals_map.insert(arg_name.clone(), (local_idx, vt));
+                            });
+                        }
+                        WasmValues::One(val_type) => LocalSlot::One(local_idx, val_type),
+                        WasmValues::Wide => {
+                            cov_mark::hit!(wasm_codegen_emit_wide_param);
+                            LocalSlot::starting_at(local_idx, ScalarRepr::Wide)
+                        }
+                    };
+                    params.extend(slot.locals().map(|(_, val_type)| val_type));
+                    let prev = self.locals_map.insert(arg_name.clone(), slot);
                     assert!(
                         prev.is_none(),
                         "parameter `{arg_name}` collides with an existing entry in locals_map; \
@@ -2216,18 +2707,20 @@ impl Compiler {
                         &TypeInfo::from_type_id(arena, *ty).kind,
                         ctx,
                         module_path,
-                    )? {
+                    )
+                    .map_err(|e| Self::at(e, arg.location))?
+                    {
                         self.compound_params.insert(arg_name);
                         self.has_memory = true;
                     }
-                    local_idx += 1;
+                    local_idx += values.len();
                 }
                 ArgKind::SelfRef { .. } => {
                     cov_mark::hit!(wasm_codegen_emit_self_param);
                     params.push(ValType::I32);
                     let prev = self
                         .locals_map
-                        .insert("self".to_string(), (local_idx, ValType::I32));
+                        .insert("self".to_string(), LocalSlot::One(local_idx, ValType::I32));
                     assert!(
                         prev.is_none(),
                         "parameter `self` collides with an existing entry in locals_map; \
@@ -2265,19 +2758,19 @@ impl Compiler {
                 // parameter nothing loads from needs no memory.
                 ArgKind::Ignored { ty } => {
                     cov_mark::hit!(wasm_codegen_emit_unnamed_param);
-                    let vt = Self::val_type_from_type_id(arena, *ty, ctx, module_path)
-                        .map_err(|e| Self::at(e, arg.location))?
-                        .ok_or_else(|| {
-                            cov_mark::hit!(wasm_codegen_unit_ignored_parameter_rejected);
-                            CodegenError::UnsupportedConstruct {
-                                construct: "a unit-typed parameter written `_`".to_string(),
-                                rule: "A049",
-                                location: Some(arg.location),
-                            }
-                        })?;
-                    params.push(vt);
+                    let values = Self::wasm_values_from_type_id(arena, *ty, ctx, module_path)
+                        .map_err(|e| Self::at(e, arg.location))?;
+                    if values == WasmValues::Empty {
+                        cov_mark::hit!(wasm_codegen_unit_ignored_parameter_rejected);
+                        return Err(CodegenError::UnsupportedConstruct {
+                            construct: "a unit-typed parameter written `_`".to_string(),
+                            rule: "A049",
+                            location: Some(arg.location),
+                        });
+                    }
                     self.unnamed_params.push((local_idx, *ty));
-                    local_idx += 1;
+                    local_idx += values.len();
+                    params.extend(values.val_types());
                 }
                 // A parameter declared by its type alone binds no name and labels
                 // no argument, and `_: T` already says everything it says. A050
@@ -2352,8 +2845,8 @@ impl Compiler {
         }
 
         let param_count = local_idx;
-        let has_return_value = is_sret || !results.is_empty();
-        self.current_fn_returns_value = has_return_value;
+        let has_return_value = result.returns_value();
+        self.current_result = result;
 
         #[allow(clippy::cast_possible_truncation)]
         let type_idx = self.types.len() as u32;
@@ -2445,7 +2938,7 @@ impl Compiler {
             let mut sorted_locals: Vec<(u32, ValType)> = self
                 .locals_map
                 .values()
-                .copied()
+                .flat_map(|slot| slot.locals())
                 .filter(|(idx, _)| *idx >= param_count)
                 .collect();
             sorted_locals.sort_by_key(|(idx, _)| *idx);
@@ -2515,15 +3008,16 @@ impl Compiler {
             self.arith_mode.is_empty(),
             "a body's guard scratch is reserved outside every annotation"
         );
+        let guard_demand = self.body_guard_scratch_demand(arena, body_id, ctx);
         let guard_pool = GuardScratchPool::reserve(
-            self.body_guard_scratch_demand(arena, body_id, ctx),
+            guard_demand,
             local_idx
                 + u32::from(has_frame)
                 + u32::from(self.bounds_check_scratch_local.is_some())
                 + u32::from(self.narrow_div_scratch_local.is_some()),
         );
         local_declarations.extend(guard_pool.declarations());
-        if guard_pool.len() > 0 {
+        if guard_demand.guards_any() {
             self.guarded_func_indices.push(self.func_idx);
             if let Some(key) = &self.current_fn_key {
                 self.guarded_functions.insert(key.clone());
@@ -2531,19 +3025,35 @@ impl Compiler {
         }
         self.overflow_guard_pool = guard_pool;
 
+        // Reserve the 128-bit scratch iff the body lowers a 128-bit value: every
+        // sequence that writes it — a store, a load, an operator, a conversion
+        // to or from 128 bits — lowers an expression of a 128-bit type, so the
+        // scan asks exactly that of every expression. It sits after every other
+        // reservation, so a body that lowers none stays byte-identical. The
+        // guards of 128-bit arithmetic borrow it too; each guards an expression
+        // of a 128-bit type, so the first scan already answers yes for them,
+        // and asking the guard demand as well keeps the reservation tied to the
+        // classifier the guards are emitted by.
+        let wide_scratch_base = local_idx
+            + u32::from(has_frame)
+            + u32::from(self.bounds_check_scratch_local.is_some())
+            + u32::from(self.narrow_div_scratch_local.is_some())
+            + guard_pool.len();
+        let lowers_wide_value = guard_demand.borrows_wide_scratch()
+            || Self::body_lowers_wide_value(arena, body_id, ctx);
+        self.wide_scratch = lowers_wide_value.then(|| WideScratch::at(wide_scratch_base));
+        let wide_scratch_locals = self.wide_scratch.map_or(0, |_| {
+            local_declarations.extend(WideScratch::declarations());
+            WideScratch::LOCALS
+        });
+
         // The body is emitted into a function with an empty locals vector: the
         // region fill and copy lowerings allocate scratch locals on demand while
         // it is being built, so the complete declaration list is not known until
         // the body is finished. The declarations are re-attached at that point,
         // and a function that allocates nothing gets exactly the list built above.
-        self.region_emit = RegionEmit::new(
-            local_idx
-                + u32::from(has_frame)
-                + u32::from(self.bounds_check_scratch_local.is_some())
-                + u32::from(self.narrow_div_scratch_local.is_some())
-                + guard_pool.len(),
-            self.emit_features,
-        );
+        self.region_emit =
+            RegionEmit::new(wide_scratch_base + wide_scratch_locals, self.emit_features);
         self.local_declarations = local_declarations;
         self.func = Some(Function::new([]));
 
@@ -2558,12 +3068,16 @@ impl Compiler {
                 let (param_local, ty) = match &arg.kind {
                     ArgKind::Named { name, ty, .. } => {
                         let arg_name = &arena[*name].name;
-                        let param_local = self
+                        match self
                             .locals_map
                             .get(arg_name)
                             .expect("named parameter was inserted into locals_map above")
-                            .0;
-                        (param_local, *ty)
+                        {
+                            LocalSlot::One(param_local, _) => (*param_local, *ty),
+                            // Both words of a 128-bit integer are full-width,
+                            // so every pair a host passes is in its domain.
+                            LocalSlot::Wide { .. } => continue,
+                        }
                     }
                     // An unnamed parameter is canonicalized and tag-guarded
                     // exactly like a named one: the ABI contract is a property of
@@ -2615,7 +3129,7 @@ impl Compiler {
                                         .locals_map
                                         .get(&arg_name)
                                         .expect("Compound parameter must be in locals_map")
-                                        .0;
+                                        .single();
                                     emit_array_param_copy(
                                         func,
                                         layout,
@@ -2637,7 +3151,7 @@ impl Compiler {
                                         .locals_map
                                         .get(&arg_name)
                                         .expect("Compound parameter must be in locals_map")
-                                        .0;
+                                        .single();
                                     emit_struct_param_copy(func, layout, slot, param_local, region);
                                 }
                             }
@@ -2651,7 +3165,7 @@ impl Compiler {
                                 .locals_map
                                 .get("self")
                                 .expect("`self` parameter must be in locals_map")
-                                .0;
+                                .single();
                             emit_struct_param_copy(func, layout, slot, self_local, region);
                         }
                     }
@@ -2761,7 +3275,7 @@ impl Compiler {
         let mut local_name_entries: Vec<(u32, String)> = self
             .locals_map
             .iter()
-            .map(|(name, (idx, _))| (*idx, name.clone()))
+            .flat_map(|(name, slot)| slot.name_entries(name))
             .collect();
         if let Some(ref layout) = self.frame_layout {
             local_name_entries.push((layout.frame_ptr_local, "__frame_ptr".to_string()));
@@ -2786,6 +3300,7 @@ impl Compiler {
         self.narrow_div_scratch_local = None;
         self.arith_mode.clear();
         self.overflow_guard_pool = GuardScratchPool::default();
+        self.wide_scratch = None;
         self.compound_params.clear();
         self.unnamed_params.clear();
         self.loop_ctx = LoopContext::default();
@@ -2856,8 +3371,9 @@ impl Compiler {
     /// Pre-scans the function body to discover all local variable declarations.
     ///
     /// Each declaration is assigned the next monotonically increasing WASM local
-    /// index; the arms of an `if` do not reuse indices, so the pure enumeration
-    /// of [`Self::walk_statements`] reproduces the intended numbering directly.
+    /// index — the next two, `(lo, hi)`, for a 128-bit integer; the arms of an
+    /// `if` do not reuse indices, so the pure enumeration of
+    /// [`Self::walk_statements`] reproduces the intended numbering directly.
     ///
     /// In a choice-lowered body (`choice_plan` is `Some`), a `let x: T = @;`
     /// whose `@` the plan covers as a *scalar* binds `x` to its appended choice
@@ -2870,7 +3386,7 @@ impl Compiler {
         arena: &AstArena,
         block_id: BlockId,
         ctx: &TypedContext,
-        locals_map: &mut FxHashMap<String, (u32, ValType)>,
+        locals_map: &mut FxHashMap<String, LocalSlot>,
         local_idx: &mut u32,
         choice_plan: Option<&ChoicePlan>,
         choice_suffix_base: u32,
@@ -2880,43 +3396,37 @@ impl Compiler {
                 Stmt::ConstDef(const_def_id) => {
                     if let Def::Constant { name, .. } = &arena[*const_def_id].kind {
                         let const_name = arena[*name].name.clone();
-                        let val_type = match ctx
+                        let kind = ctx
                             .get_node_typeinfo(NodeId::Def(*const_def_id))
                             .expect("Constant definition must have a type info")
-                            .kind
-                        {
-                            TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => ValType::I64,
-                            // Explicit: enums are i32 tags; keep visible if the catch-all changes.
-                            _ => ValType::I32,
-                        };
-                        let prev = locals_map.insert(const_name.clone(), (*local_idx, val_type));
+                            .kind;
+                        let slot = LocalSlot::starting_at(*local_idx, ScalarRepr::of(&kind));
+                        let prev = locals_map.insert(const_name.clone(), slot);
                         assert!(
                             prev.is_none(),
                             "local `{const_name}` collides with an existing entry in locals_map; \
                              analysis rule A041 rejects duplicate function-local names before codegen \
                              (each name maps to exactly one WebAssembly local)",
                         );
-                        *local_idx += 1;
+                        *local_idx += slot.len();
                     }
                 }
                 Stmt::VarDef { name, value, .. } => {
                     let var_name = arena[*name].name.clone();
-                    let val_type = match ctx
+                    let kind = ctx
                         .get_node_typeinfo(NodeId::Stmt(stmt_id))
                         .expect("Variable definition must have type info")
-                        .kind
-                    {
-                        TypeInfoKind::Number(NumberType::I64 | NumberType::U64) => ValType::I64,
-                        // Explicit: enums are i32 tags; keep visible if the catch-all changes.
-                        _ => ValType::I32,
-                    };
+                        .kind;
+                    let repr = ScalarRepr::of(&kind);
                     // A named scalar choice aliases its appended choice
                     // parameter; no fresh local is allocated and the index
                     // counter does not advance. An aggregate `@` is excluded on
                     // its run *kind*, never on a count: its `let` binds a frame
-                    // pointer, which the `val_type` catch-all just above also
-                    // resolves to `ValType::I32`, so nothing else here would
-                    // tell a one-leaf aggregate from a scalar.
+                    // pointer, which `ScalarRepr::of` also classifies as one
+                    // `i32`, so nothing else here would tell a one-leaf
+                    // aggregate from a scalar. A 128-bit `@` is planned as a
+                    // two-parameter run, so it never takes this path either: it
+                    // binds a fresh pair of locals the run is read into.
                     if let Some(plan) = choice_plan
                         && let Some(value) = *value
                         && matches!(arena[value].kind, Expr::Uzumaki)
@@ -2924,7 +3434,14 @@ impl Compiler {
                     {
                         cov_mark::hit!(wasm_codegen_choice_named_binding);
                         let choice_local = choice_suffix_base + ordinal;
-                        let prev = locals_map.insert(var_name.clone(), (choice_local, val_type));
+                        let slot = LocalSlot::starting_at(choice_local, repr);
+                        assert_eq!(
+                            slot.len(),
+                            1,
+                            "a named choice is a scalar of one WebAssembly value; the planner \
+                             supplies no 128-bit integer as a choice",
+                        );
+                        let prev = locals_map.insert(var_name.clone(), slot);
                         assert!(
                             prev.is_none(),
                             "local `{var_name}` collides with an existing entry in locals_map; \
@@ -2933,14 +3450,15 @@ impl Compiler {
                         );
                         return;
                     }
-                    let prev = locals_map.insert(var_name.clone(), (*local_idx, val_type));
+                    let slot = LocalSlot::starting_at(*local_idx, repr);
+                    let prev = locals_map.insert(var_name.clone(), slot);
                     assert!(
                         prev.is_none(),
                         "local `{var_name}` collides with an existing entry in locals_map; \
                          analysis rule A041 rejects duplicate function-local names before codegen \
                          (each name maps to exactly one WebAssembly local)",
                     );
-                    *local_idx += 1;
+                    *local_idx += slot.len();
                 }
                 _ => {}
             }
@@ -3211,6 +3729,44 @@ impl Compiler {
                 Some(TypeInfoKind::Number(NumberType::I8 | NumberType::I16))
             )
         })
+    }
+
+    /// Whether any expression in the body has a 128-bit integer type — the
+    /// condition for reserving the function's [`WideScratch`].
+    fn body_lowers_wide_value(arena: &AstArena, block_id: BlockId, ctx: &TypedContext) -> bool {
+        Self::body_has_expr(arena, block_id, &mut |_, expr_id| {
+            ctx.get_node_typeinfo(NodeId::Expr(expr_id))
+                .is_some_and(|info| ScalarRepr::of(&info.kind) == ScalarRepr::Wide)
+        })
+    }
+
+    /// The bytes of the frame's 128-bit result staging region,
+    /// [`FrameLayout::wide_ret_offset`]: 16 in a body that calls a function
+    /// returning a 128-bit integer or multiplies two, 32 in one that divides
+    /// two or takes a remainder, and none in any other.
+    ///
+    /// A call has its callee's return type, so a call typed as a 128-bit
+    /// integer is exactly a call to such a function, whichever of the four
+    /// call shapes names it; a `*`, `/` or `%` calls the routine
+    /// [`WideRoutine::called_by`] names, which writes
+    /// [`WideRoutine::result_bytes`]. Analysis rule A036 charges the region by
+    /// the same questions, and its frame estimate stays an upper bound of this
+    /// frame only while the two agree.
+    fn body_wide_staging_bytes(arena: &AstArena, block_id: BlockId, ctx: &TypedContext) -> u32 {
+        let mut bytes = 0;
+        Self::visit_body_expressions(arena, block_id, &mut |arena, expr_id| {
+            let calls_wide_returning = matches!(arena[expr_id].kind, Expr::FunctionCall { .. })
+                && ctx
+                    .get_node_typeinfo(NodeId::Expr(expr_id))
+                    .is_some_and(|info| ScalarRepr::of(&info.kind) == ScalarRepr::Wide);
+            if calls_wide_returning {
+                bytes = bytes.max(wide::BYTES);
+            }
+            if let Some(routine) = WideRoutine::called_by(arena, ctx, expr_id) {
+                bytes = bytes.max(routine.result_bytes());
+            }
+        });
+        bytes
     }
 
     /// The overflow-guard scratch this body needs.
@@ -3661,7 +4217,8 @@ impl Compiler {
     /// Computes the stack frame layout for a function.
     ///
     /// Parameter slots are laid out first, from offset 0, then the body's own
-    /// compound bindings, then the self-referential staging region. A compound
+    /// compound bindings, then the self-referential staging region, then the
+    /// staging region of a call to a 128-bit-returning function. A compound
     /// parameter earns a slot exactly when it is *not* by reference — see
     /// [`Self::compound_param_is_by_reference`], which is evaluated here and
     /// nowhere else. Slot presence is therefore the single source of truth for
@@ -3846,6 +4403,20 @@ impl Compiler {
             None
         };
 
+        // The result staging region of a call to a 128-bit-returning function
+        // or to a 128-bit routine, appended last for the same reason: a body
+        // that makes no such call keeps every offset and its total size.
+        let staging_bytes = Self::body_wide_staging_bytes(arena, block_id, ctx);
+        let wide_ret_offset = if staging_bytes > 0 {
+            let aligned = align_to(current_offset, wide::ALIGN);
+            current_offset = aligned.checked_add(staging_bytes).expect(
+                "Frame offset overflow: 128-bit result staging exceeds u32::MAX",
+            );
+            Some(aligned)
+        } else {
+            None
+        };
+
         if current_offset == 0 {
             return Ok(None);
         }
@@ -3870,6 +4441,7 @@ impl Compiler {
             struct_offsets,
             frame_ptr_local: input.frame_ptr_local_idx,
             scratch_offset,
+            wide_ret_offset,
         }))
     }
 
@@ -4005,7 +4577,8 @@ impl Compiler {
                         struct_offsets,
                         current_offset,
                         module_path,
-                    )?;
+                    )
+                    .map_err(|error| Self::at(error, arena[stmt_id].location))?;
                 }
                 Stmt::ConstDef(const_def_id) => {
                     if let Def::Constant { name, .. } = &arena[*const_def_id].kind {
@@ -4021,7 +4594,8 @@ impl Compiler {
                             struct_offsets,
                             current_offset,
                             module_path,
-                        )?;
+                        )
+                        .map_err(|error| Self::at(error, arena[*const_def_id].location))?;
                     }
                 }
                 other => match Self::nested_blocks(other) {
@@ -4202,7 +4776,7 @@ impl Compiler {
             Stmt::Expr(expr_id) => {
                 // The type checker rejects standalone calls to compound-returning
                 // functions/methods, so these paths should be unreachable.
-                if let Expr::FunctionCall { function, .. } = &arena[expr_id].kind
+                if let Expr::FunctionCall { function, args, .. } = &arena[expr_id].kind
                     && let Some(resolved) = self.resolve_function_callee(arena, *function, ctx)
                 {
                     let name = resolved.display_name();
@@ -4211,13 +4785,18 @@ impl Compiler {
                         "standalone call to compound-returning function/method '{name}' \
                          should have been rejected by the type checker",
                     );
+                    // A discarded 128-bit result is left where the callee stored
+                    // it: there is nothing to load and then drop.
+                    if self.callee_returns_wide(&resolved, ctx) {
+                        cov_mark::hit!(wasm_codegen_discarded_wide_result_call);
+                        let args: Vec<_> = args.iter().map(|(l, e)| (*l, *e)).collect();
+                        self.lower_call(arena, expr_id, *function, &args, ctx, WideResult::Discard);
+                        return;
+                    }
                 }
                 self.lower_expression(arena, expr_id, ctx, None);
-                let expr_produces_value = ctx
-                    .get_node_typeinfo(NodeId::Expr(expr_id))
-                    .is_some_and(|ti| !matches!(ti.kind, TypeInfoKind::Unit));
-                if expr_produces_value {
-                    self.func().instruction(&Instruction::Drop);
+                if let Some(ti) = ctx.get_node_typeinfo(NodeId::Expr(expr_id)) {
+                    self.emit_drop(&ti.kind);
                 }
             }
             Stmt::Assign { left, right } => {
@@ -4229,7 +4808,7 @@ impl Compiler {
                 // operand stack — a malformed body rather than a diagnostic. The
                 // type checker reports the shape as a type mismatch; this is the
                 // defense for a caller that ignored it.
-                if self.current_fn_returns_value
+                if self.current_result.returns_value()
                     && matches!(
                         arena[arena.peel_transparent(expr)].kind,
                         Expr::UnitLiteral
@@ -4244,14 +4823,28 @@ impl Compiler {
                     });
                     return;
                 }
-                let sret_local = self.locals_map.get("sret").map(|(idx, _)| *idx);
-                if let Some(sret_idx) = sret_local {
-                    if let Err(e) = self.lower_sret_return(arena, expr, sret_idx, ctx, fn_name) {
-                        self.poison(e);
-                        return;
+                match self.current_result {
+                    ResultClass::CompoundSret => {
+                        let sret_idx = self.result_pointer_local();
+                        if let Err(e) = self.lower_sret_return(arena, expr, sret_idx, ctx, fn_name)
+                        {
+                            self.poison(e);
+                            return;
+                        }
                     }
-                } else {
-                    self.lower_expression(arena, expr, ctx, None);
+                    // Any 128-bit expression is returned the same way: both
+                    // words go through the result pointer, low word first.
+                    ResultClass::WideSret => {
+                        cov_mark::hit!(wasm_codegen_emit_wide_result_return);
+                        let sret_idx = self.result_pointer_local();
+                        self.func().instruction(&Instruction::LocalGet(sret_idx));
+                        self.lower_expression(arena, expr, ctx, None);
+                        let scratch = self.wide_scratch();
+                        wide::emit_store(self.func(), scratch);
+                    }
+                    ResultClass::None | ResultClass::One(_) => {
+                        self.lower_expression(arena, expr, ctx, None);
+                    }
                 }
                 if let (Some(layout), Some(func)) = (&self.frame_layout, &mut self.func) {
                     emit_stack_epilogue(func, layout);
@@ -4315,6 +4908,15 @@ impl Compiler {
         }
     }
 
+    /// The local holding the hidden result pointer of the function being
+    /// compiled, which only a function of a pointer result class has.
+    fn result_pointer_local(&self) -> u32 {
+        self.locals_map
+            .get("sret")
+            .expect("a function returning through a result pointer binds it as `sret`")
+            .single()
+    }
+
     /// Lowers the initializer of a `let`/`const` binding, dispatching among the
     /// sret, array-copy, struct-copy, and scalar/literal paths. Function-scoped
     /// `const` and the equivalent immutable `let` commit to byte-identical WASM
@@ -4328,11 +4930,10 @@ impl Compiler {
         stmt_id: StmtId,
         ctx: &TypedContext,
     ) {
-        let (local_idx, _) = self
+        let slot = *self
             .locals_map
             .get(name)
             .expect("Binding local not found in pre-scan");
-        let local_idx = *local_idx;
 
         cov_mark::hit!(wasm_codegen_const_typeinfo_lookup);
         let type_info = ctx.get_node_typeinfo(NodeId::Stmt(stmt_id));
@@ -4376,13 +4977,13 @@ impl Compiler {
         let is_struct_copy = is_struct_type && reads_a_place;
 
         if is_sret_call {
-            self.lower_sret_var_init(arena, value_expr_id, local_idx, name, ctx);
+            self.lower_sret_var_init(arena, value_expr_id, slot.single(), name, ctx);
         } else if is_array_copy {
             cov_mark::hit!(wasm_codegen_emit_array_copy);
-            self.lower_array_copy_var_init(arena, value_expr_id, local_idx, name, ctx);
+            self.lower_array_copy_var_init(arena, value_expr_id, slot.single(), name, ctx);
         } else if is_struct_copy {
             cov_mark::hit!(wasm_codegen_emit_struct_copy);
-            self.lower_struct_copy_var_init(arena, value_expr_id, local_idx, name, ctx);
+            self.lower_struct_copy_var_init(arena, value_expr_id, slot.single(), name, ctx);
         } else {
             // Elide syntactic-zero leaf stores only when this binding is not inside a loop.
             // The prologue zeroes the frame once per call, so a loop-scoped compound
@@ -4392,7 +4993,7 @@ impl Compiler {
             self.init_zero_elision = self.loop_ctx.loop_exit_depths.is_empty();
             self.lower_expression(arena, value_expr_id, ctx, Some(name));
             self.init_zero_elision = false;
-            self.func().instruction(&Instruction::LocalSet(local_idx));
+            self.emit_local_set(slot);
         }
     }
 
@@ -4560,24 +5161,30 @@ impl Compiler {
             self.func().instruction(&Instruction::I32Const(address));
         } else {
             cov_mark::hit!(wasm_codegen_module_const_scalar_read);
-            let instruction = Self::scalar_const_instruction(value);
-            self.func().instruction(&instruction);
+            for instruction in Self::scalar_const_instructions(value) {
+                self.func().instruction(&instruction);
+            }
         }
     }
 
-    /// The immediate a scalar constant value is emitted as: the low 32 or 64
+    /// The immediates a scalar constant value is emitted as: the low 32 or 64
     /// bits of its two's-complement representation, which is sign-extended for
     /// a signed sub-word type and zero-extended for an unsigned one because the
-    /// value is in its type's range.
+    /// value is in its type's range — or, for a 128-bit constant, its low and
+    /// then its high 64-bit word.
     #[allow(clippy::cast_possible_truncation)]
-    fn scalar_const_instruction(value: &ConstValue) -> Instruction<'static> {
+    fn scalar_const_instructions(value: &ConstValue) -> Vec<Instruction<'static>> {
         match value {
-            ConstValue::Int { value, number } => match number {
-                NumberType::I64 | NumberType::U64 => Instruction::I64Const(*value as i64),
-                _ => Instruction::I32Const(*value as i64 as i32),
-            },
-            ConstValue::Bool(value) => Instruction::I32Const(i32::from(*value)),
-            ConstValue::Enum { tag } => Instruction::I32Const(tag.cast_signed()),
+            ConstValue::Int { value, number } => {
+                let bits = value.twos_complement();
+                match ScalarRepr::of_number(*number) {
+                    ScalarRepr::I32 => vec![Instruction::I32Const((bits as u32).cast_signed())],
+                    ScalarRepr::I64 => vec![Instruction::I64Const((bits as u64).cast_signed())],
+                    ScalarRepr::Wide => wide::const_words(bits).to_vec(),
+                }
+            }
+            ConstValue::Bool(value) => vec![Instruction::I32Const(i32::from(*value))],
+            ConstValue::Enum { tag } => vec![Instruction::I32Const(tag.cast_signed())],
             ConstValue::Array(_) | ConstValue::Repeat { .. } | ConstValue::Struct(_) => {
                 unreachable!("a compound constant is read through its address")
             }
@@ -4813,57 +5420,7 @@ impl Compiler {
             }
             Expr::FunctionCall { function, args, .. } => {
                 let args: Vec<_> = args.iter().map(|(l, e)| (*l, *e)).collect();
-                match self.resolve_function_callee(arena, function, ctx) {
-                    Some(ResolvedCallee::InstanceMethod {
-                        receiver_expr_id,
-                        method_name_id,
-                        ..
-                    }) => {
-                        self.lower_instance_method_call(
-                            arena,
-                            receiver_expr_id,
-                            method_name_id,
-                            &args,
-                            ctx,
-                            None,
-                        );
-                    }
-                    Some(ResolvedCallee::AssociatedFunction { key, .. }) => {
-                        self.lower_associated_function_call(arena, &key, &args, ctx, None);
-                    }
-                    // Call lowering already reports its failures as typed errors,
-                    // each naming the type-checker guarantee it rests on, so the
-                    // error value itself is what gets recorded — folding them into
-                    // one message would lose the distinctions they draw.
-                    Some(ResolvedCallee::Function(ref name)) => {
-                        if let Err(e) = self.lower_function_call(arena, expr_id, name, &args, ctx) {
-                            self.poison(e);
-                        }
-                    }
-                    Some(ResolvedCallee::QualifiedFunction(ref key)) => {
-                        if let Err(e) = self.lower_qualified_function_call(arena, key, &args, ctx) {
-                            self.poison(e);
-                        }
-                    }
-                    None => {
-                        // The callee did not resolve to any known call form. The
-                        // only way to reach here is a call the type-checker should
-                        // have rejected — notably a qualified path to a proof-only
-                        // `spec`-inner function or `spec`-inner-struct associated
-                        // function, which has no executable index. Higher-order
-                        // calls are not a language feature, so this is never valid
-                        // input; refuse rather than emit a malformed module.
-                        cov_mark::hit!(wasm_codegen_unresolved_callee_rejected);
-                        self.poison(CodegenError::UnsupportedConstruct {
-                            construct: "a call whose callee resolves to no lowerable form (a \
-                                        qualified path to a proof-only specification function \
-                                        has no executable index)"
-                                .to_string(),
-                            rule: "the type checker",
-                            location: Some(arena[expr_id].location),
-                        });
-                    }
-                }
+                self.lower_call(arena, expr_id, function, &args, ctx, WideResult::Load);
             }
             Expr::StructLiteral { name: _, fields } => {
                 cov_mark::hit!(wasm_codegen_emit_struct_literal);
@@ -4976,9 +5533,8 @@ impl Compiler {
             }
             Expr::Identifier(ident_id) => {
                 let name = &arena[ident_id].name;
-                let (local_idx, _) = self.locals_map.get(name).expect("Variable not found");
-                let local_idx = *local_idx;
-                self.func().instruction(&Instruction::LocalGet(local_idx));
+                let slot = *self.locals_map.get(name).expect("Variable not found");
+                self.emit_local_get(slot);
             }
             // A type application (`Q i32'`) standing in expression position. No
             // type declaration in the language takes type arguments, so this
@@ -5061,6 +5617,17 @@ impl Compiler {
                         cov_mark::hit!(wasm_codegen_emit_uzumaki_i64);
                         self.emit_uzumaki(UZUMAKI_I64_OPCODE);
                     }
+                    // Two full-width draws, low word first: every pair of words
+                    // is a 128-bit value of either signedness, so neither needs
+                    // a domain constraint.
+                    // In a `forall` body the plan supplies the pair as a
+                    // two-parameter run, read through the cursor like the
+                    // leaves of an aggregate.
+                    TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => {
+                        cov_mark::hit!(wasm_codegen_emit_uzumaki_wide);
+                        self.emit_choice_or_draw(&mut cursor, UZUMAKI_I64_OPCODE);
+                        self.emit_choice_or_draw(&mut cursor, UZUMAKI_I64_OPCODE);
+                    }
                     TypeInfoKind::Array(elem_type, length) => {
                         cov_mark::hit!(wasm_codegen_emit_array_uzumaki);
                         let length = *length;
@@ -5137,6 +5704,114 @@ impl Compiler {
                 }
             }
         }
+    }
+
+    /// Lowers the call `call_expr_id`, whose callee expression is `function`.
+    ///
+    /// A callee returning a 128-bit integer takes the frame's staging region as
+    /// its hidden result pointer, pushed ahead of the receiver and the written
+    /// arguments, and the two words it stored there are loaded back onto the
+    /// operand stack straight after the call, unless `wide_result` discards
+    /// them. Loading at once is what lets one region serve every such call in
+    /// the body: no other call runs between the store and the load.
+    fn lower_call(
+        &mut self,
+        arena: &AstArena,
+        call_expr_id: ExprId,
+        function: ExprId,
+        args: &[(Option<IdentId>, ExprId)],
+        ctx: &TypedContext,
+        wide_result: WideResult,
+    ) {
+        let resolved = self.resolve_function_callee(arena, function, ctx);
+        let staging = resolved
+            .as_ref()
+            .is_some_and(|callee| self.callee_returns_wide(callee, ctx))
+            .then(|| self.wide_result_staging());
+        if let Some((frame_ptr_local, offset)) = staging {
+            cov_mark::hit!(wasm_codegen_emit_wide_result_call);
+            self.func().instruction(&Instruction::LocalGet(frame_ptr_local));
+            if offset > 0 {
+                #[allow(clippy::cast_possible_wrap)]
+                self.func().instruction(&Instruction::I32Const(offset as i32));
+                self.func().instruction(&Instruction::I32Add);
+            }
+        }
+        match resolved {
+            Some(ResolvedCallee::InstanceMethod {
+                receiver_expr_id,
+                method_name_id,
+                ..
+            }) => {
+                self.lower_instance_method_call(
+                    arena,
+                    receiver_expr_id,
+                    method_name_id,
+                    args,
+                    ctx,
+                    None,
+                );
+            }
+            Some(ResolvedCallee::AssociatedFunction { key, .. }) => {
+                self.lower_associated_function_call(arena, &key, args, ctx, None);
+            }
+            // Call lowering already reports its failures as typed errors,
+            // each naming the type-checker guarantee it rests on, so the
+            // error value itself is what gets recorded — folding them into
+            // one message would lose the distinctions they draw.
+            Some(ResolvedCallee::Function(ref name)) => {
+                if let Err(e) = self.lower_function_call(arena, call_expr_id, name, args, ctx) {
+                    self.poison(e);
+                }
+            }
+            Some(ResolvedCallee::QualifiedFunction(ref key)) => {
+                if let Err(e) = self.lower_qualified_function_call(arena, key, args, ctx) {
+                    self.poison(e);
+                }
+            }
+            None => {
+                // The callee did not resolve to any known call form. The
+                // only way to reach here is a call the type-checker should
+                // have rejected — notably a qualified path to a proof-only
+                // `spec`-inner function or `spec`-inner-struct associated
+                // function, which has no executable index. Higher-order
+                // calls are not a language feature, so this is never valid
+                // input; refuse rather than emit a malformed module.
+                cov_mark::hit!(wasm_codegen_unresolved_callee_rejected);
+                self.poison(CodegenError::UnsupportedConstruct {
+                    construct: "a call whose callee resolves to no lowerable form (a \
+                                qualified path to a proof-only specification function \
+                                has no executable index)"
+                        .to_string(),
+                    rule: "the type checker",
+                    location: Some(arena[call_expr_id].location),
+                });
+            }
+        }
+
+        if let (Some((frame_ptr_local, offset)), WideResult::Load) = (staging, wide_result) {
+            wide::emit_load_at(self.func(), frame_ptr_local, u64::from(offset));
+        }
+    }
+
+    /// The frame-pointer local and the frame offset of the staging region a
+    /// call to a 128-bit-returning function, or to a 128-bit routine, passes
+    /// as its result pointer.
+    ///
+    /// # Panics
+    ///
+    /// When the function has no such region, which means the frame scan and
+    /// call lowering disagree about whether the body makes such a call.
+    fn wide_result_staging(&self) -> (u32, u32) {
+        let layout = self.frame_layout.as_ref().expect(
+            "a body calling a 128-bit-returning function or routine has a frame for its result \
+             staging",
+        );
+        let offset = layout.wide_ret_offset.expect(
+            "the frame scan reserves result staging in every body calling a 128-bit-returning \
+             function or routine",
+        );
+        (layout.frame_ptr_local, offset)
     }
 
     /// Resolves the callee of a `FunctionCall` expression into a [`ResolvedCallee`].
@@ -5476,13 +6151,37 @@ impl Compiler {
         }
     }
 
-    /// Returns `true` if a [`ResolvedCallee`] resolves to an sret function.
+    /// Returns `true` if a [`ResolvedCallee`] resolves to a function with sret
+    /// (array or struct) return.
     fn callee_is_sret(&self, resolved: &ResolvedCallee) -> bool {
         match resolved {
             ResolvedCallee::Function(name) => self.is_sret_free(name),
             ResolvedCallee::QualifiedFunction(key)
             | ResolvedCallee::AssociatedFunction { key, .. }
             | ResolvedCallee::InstanceMethod { key, .. } => self.is_sret_by_key(key),
+        }
+    }
+
+    /// Whether a [`ResolvedCallee`] returns a 128-bit integer through a result
+    /// pointer.
+    ///
+    /// A bare name resolves the way [`Self::lower_function_call`] resolves it:
+    /// to the `external fn` it binds in this scope first — which never returns
+    /// one, since an `external fn` declaring a 128-bit result is refused at
+    /// registration — and to the free function otherwise.
+    fn callee_returns_wide(&self, resolved: &ResolvedCallee, ctx: &TypedContext) -> bool {
+        match resolved {
+            ResolvedCallee::Function(name) => {
+                self.extern_call_scope(ctx).import_target(name).is_none()
+                    && self.func_wide_returns.contains(&Self::free_callee_key_in(
+                        self.scope(),
+                        name,
+                        &|key| self.func_name_to_idx.contains_key(key),
+                    ))
+            }
+            ResolvedCallee::QualifiedFunction(key)
+            | ResolvedCallee::AssociatedFunction { key, .. }
+            | ResolvedCallee::InstanceMethod { key, .. } => self.func_wide_returns.contains(key),
         }
     }
 
@@ -5856,11 +6555,10 @@ impl Compiler {
             Expr::Identifier(ident_id) => {
                 cov_mark::hit!(wasm_codegen_emit_assign_identifier);
                 let name = &arena[*ident_id].name;
-                let (local_idx, _) = self
+                let slot = *self
                     .locals_map
                     .get(name)
                     .expect("Assignment target variable not found");
-                let local_idx = *local_idx;
                 let is_struct_literal = matches!(&arena[right].kind, Expr::StructLiteral { .. });
                 let is_struct_type = self
                     .frame_layout
@@ -5892,13 +6590,13 @@ impl Compiler {
                     self.lower_expression(arena, right, ctx, Some(name));
                     self.func().instruction(&Instruction::Drop);
                 } else if is_struct_literal {
-                    self.lower_self_ref_struct_reassign(arena, right, name, local_idx, ctx);
+                    self.lower_self_ref_struct_reassign(arena, right, name, slot.single(), ctx);
                 } else if is_struct_type {
                     let layout = self.frame_layout.as_ref().unwrap();
                     let dest_slot = &layout.struct_offsets[name];
                     let byte_size = dest_slot.total_size;
                     // dest = local (already points to frame slot)
-                    self.func().instruction(&Instruction::LocalGet(local_idx));
+                    self.func().instruction(&Instruction::LocalGet(slot.single()));
                     // src = RHS expression (struct pointer)
                     self.lower_expression(arena, right, ctx, None);
                     self.emit_memory_copy(byte_size);
@@ -5906,7 +6604,7 @@ impl Compiler {
                     self.lower_expression(arena, right, ctx, Some(name));
                     self.func().instruction(&Instruction::Drop);
                 } else if is_array_literal {
-                    self.lower_self_ref_array_reassign(arena, right, name, local_idx, ctx);
+                    self.lower_self_ref_array_reassign(arena, right, name, slot.single(), ctx);
                 } else if is_array_type {
                     let layout = self.frame_layout.as_ref().unwrap();
                     let dest_slot = &layout.array_offsets[name];
@@ -5915,13 +6613,13 @@ impl Compiler {
                         .checked_mul(dest_slot.length)
                         .expect("Array byte size overflow: elem_size * length exceeds u32::MAX");
                     // dest = local (already points to frame slot)
-                    self.func().instruction(&Instruction::LocalGet(local_idx));
+                    self.func().instruction(&Instruction::LocalGet(slot.single()));
                     // src = RHS expression (array pointer)
                     self.lower_expression(arena, right, ctx, None);
                     self.emit_memory_copy(byte_size);
                 } else {
                     self.lower_expression(arena, right, ctx, None);
-                    self.func().instruction(&Instruction::LocalSet(local_idx));
+                    self.emit_local_set(slot);
                 }
             }
             Expr::ArrayIndexAccess { array, index } => {
@@ -6145,11 +6843,11 @@ impl Compiler {
             }
             Expr::Identifier(ident_id) => {
                 let name = &arena[*ident_id].name;
-                let (source_local, _) = self
+                let source_local = self
                     .locals_map
                     .get(name)
-                    .expect("Return identifier not found in locals_map");
-                let source_local = *source_local;
+                    .expect("Return identifier not found in locals_map")
+                    .single();
                 let (func, region) = self.func_and_region();
                 emit_sret_copy(func, sret_idx, source_local, byte_size, region);
             }
@@ -6174,13 +6872,13 @@ impl Compiler {
                         false,
                     );
                 } else {
-                    let store_instr = memory::store_instruction(&return_info.elem_kind);
+                    let elem_kind = return_info.elem_kind.clone();
                     for (i, element_id) in elements.iter().enumerate() {
                         #[allow(clippy::cast_possible_truncation)]
                         let byte_offset = (i as u32) * elem_size;
                         emit_ptr_offset_addr(self.func(), sret_idx, byte_offset);
                         self.lower_expression(arena, *element_id, ctx, None);
-                        self.func().instruction(&store_instr);
+                        self.emit_scalar_store(&elem_kind);
                     }
                 }
             }
@@ -6230,11 +6928,11 @@ impl Compiler {
             }
             Expr::Identifier(ident_id) => {
                 let name = &arena[*ident_id].name;
-                let (source_local, _) = self
+                let source_local = self
                     .locals_map
                     .get(name)
-                    .expect("Return identifier not found in locals_map");
-                let source_local = *source_local;
+                    .expect("Return identifier not found in locals_map")
+                    .single();
                 let (func, region) = self.func_and_region();
                 emit_sret_copy(func, sret_idx, source_local, return_info.total_size, region);
             }
@@ -6357,13 +7055,11 @@ impl Compiler {
             self.lower_expression(arena, right_expr_id, ctx, None);
             self.emit_memory_copy(elem_sz);
         } else {
-            let store_instr = memory::store_instruction(&elem_type_info.kind);
-
             self.lower_expression(arena, array_expr_id, ctx, None);
             self.emit_index_offset(arena, aiae_expr_id, index_expr_id, elem_sz, array_len, ctx);
             self.lower_expression(arena, right_expr_id, ctx, None);
 
-            self.func().instruction(&store_instr);
+            self.emit_scalar_store(&elem_type_info.kind);
         }
     }
 
@@ -6482,15 +7178,12 @@ impl Compiler {
         matches!(
             kind,
             TypeInfoKind::Number(
-                NumberType::U8 | NumberType::U16 | NumberType::U32 | NumberType::U64
+                NumberType::U8
+                    | NumberType::U16
+                    | NumberType::U32
+                    | NumberType::U64
+                    | NumberType::U128
             )
-        )
-    }
-
-    pub(crate) fn is_i64_type(kind: &TypeInfoKind) -> bool {
-        matches!(
-            kind,
-            TypeInfoKind::Number(NumberType::I64 | NumberType::U64)
         )
     }
 
@@ -6532,8 +7225,7 @@ impl Compiler {
         self.emit_index_offset(arena, aiae_expr_id, index_expr_id, elem_sz, array_len, ctx);
 
         if !is_compound_element {
-            let load_instr = memory::load_instruction(&elem_type_info.kind);
-            self.func().instruction(&load_instr);
+            self.emit_scalar_load(&elem_type_info.kind);
         }
     }
 
@@ -6773,10 +7465,13 @@ impl Compiler {
     /// Emits the overflow guard for one effectively-checked operator.
     ///
     /// The scratch comes from the function's pool, reserved before the body by
-    /// the same classifier that chose this guard. A pool without slots for this
-    /// guard's width class is therefore not a program to keep compiling but a
+    /// the same classifier that chose this guard; a 128-bit row is lent the
+    /// function's 128-bit scratch by the pool, which lends it only when that
+    /// scan demanded a 128-bit row. A pool with no scratch for this guard's
+    /// width class is therefore not a program to keep compiling but a
     /// contradiction between the two, and it would show up as a guard writing a
-    /// local belonging to something else.
+    /// local belonging to something else, or as a guarded function missing
+    /// from `inference.checked`.
     ///
     /// The block depth travels in and out by value because the guard needs the
     /// function and the depth at once: the sequences balance every `if` they
@@ -6796,10 +7491,13 @@ impl Compiler {
         // guard it does not carry, which is the one outcome this phase exists to
         // prevent. A caller downstream would then read that claim and let a
         // reachability specification through over a body that wraps.
-        let scratch = self.overflow_guard_pool.scratch(kind).expect(
-            "overflow-guard scratch must be reserved: body_guard_scratch_demand asks the same \
-             classifier that chose this guard",
-        );
+        let scratch = self
+            .overflow_guard_pool
+            .scratch(kind, self.wide_scratch)
+            .expect(
+                "overflow-guard scratch must be reserved: body_guard_scratch_demand asks the \
+                 same classifier that chose this guard",
+            );
         let mut depth = self.loop_ctx.wasm_block_depth;
         overflow_guard::emit(self.func(), &mut depth, kind, scratch);
         self.loop_ctx.wasm_block_depth = depth;
@@ -6915,12 +7613,6 @@ impl Compiler {
 
         let leaf_kind = leaf_scalar_type(&elem_type.kind);
         let leaf_size = self.array_index_elem_size(leaf_kind, ctx)?;
-        let uzumaki_opcode = if Self::is_i64_type(leaf_kind) {
-            UZUMAKI_I64_OPCODE
-        } else {
-            UZUMAKI_I32_OPCODE
-        };
-        let store_instr = memory::store_instruction(leaf_kind);
 
         self.emit_array_uzumaki_recursive(
             &elem_type.kind,
@@ -6928,8 +7620,6 @@ impl Compiler {
             frame_ptr_local,
             slot_offset,
             leaf_size,
-            uzumaki_opcode,
-            &store_instr,
             ctx,
             cursor,
         );
@@ -6959,8 +7649,6 @@ impl Compiler {
         frame_ptr_local: u32,
         base_offset: u32,
         leaf_size: u32,
-        uzumaki_opcode: u8,
-        store_instr: &Instruction<'_>,
         ctx: &TypedContext,
         cursor: &mut Option<ChoiceCursor>,
     ) {
@@ -6984,8 +7672,6 @@ impl Compiler {
                         frame_ptr_local,
                         sub_offset,
                         leaf_size,
-                        uzumaki_opcode,
-                        store_instr,
                         ctx,
                         cursor,
                     );
@@ -7001,16 +7687,50 @@ impl Compiler {
                         )
                         .expect("base + leaf offset overflow in recursive uzumaki")
                         as i32;
+                    self.emit_leaf_draw(frame_ptr_local, byte_offset, kind, ctx, cursor);
+                }
+            }
+        }
+    }
+
+    /// Fills the scalar leaf of type `kind` at `frame_ptr_local + byte_offset`
+    /// with a draw, or with the planned choice parameter that replaces it.
+    ///
+    /// A 128-bit leaf takes two full-width `i64` draws, low word first, each
+    /// stored at its own word: its address is pushed once per word, so the
+    /// sequence needs no scratch. A plan reserves two `i64` parameters for
+    /// one, low word first, so each word is a choice or a draw like any leaf.
+    fn emit_leaf_draw(
+        &mut self,
+        frame_ptr_local: u32,
+        byte_offset: i32,
+        kind: &TypeInfoKind,
+        ctx: &TypedContext,
+        cursor: &mut Option<ChoiceCursor>,
+    ) {
+        let opcode = match ScalarRepr::of(kind) {
+            ScalarRepr::I32 => UZUMAKI_I32_OPCODE,
+            ScalarRepr::I64 => UZUMAKI_I64_OPCODE,
+            ScalarRepr::Wide => {
+                cov_mark::hit!(wasm_codegen_emit_wide_leaf_uzumaki);
+                for high in [false, true] {
                     self.func()
                         .instruction(&Instruction::LocalGet(frame_ptr_local));
                     self.func().instruction(&Instruction::I32Const(byte_offset));
                     self.func().instruction(&Instruction::I32Add);
-                    self.emit_choice_or_draw(cursor, uzumaki_opcode);
-                    self.emit_compound_uzumaki_domain_constraint(kind, ctx);
-                    self.func().instruction(store_instr);
+                    self.emit_choice_or_draw(cursor, UZUMAKI_I64_OPCODE);
+                    wide::emit_store_word(self.func(), high);
                 }
+                return;
             }
-        }
+        };
+        self.func()
+            .instruction(&Instruction::LocalGet(frame_ptr_local));
+        self.func().instruction(&Instruction::I32Const(byte_offset));
+        self.func().instruction(&Instruction::I32Add);
+        self.emit_choice_or_draw(cursor, opcode);
+        self.emit_compound_uzumaki_domain_constraint(kind, ctx);
+        self.func().instruction(&memory::store_instruction(kind));
     }
 
     /// Lowers a struct-typed uzumaki expression to field-wise non-deterministic stores.
@@ -7102,26 +7822,12 @@ impl Compiler {
 
         match field.layout {
             CompoundFieldLayout::Scalar => {
-                let uzumaki_opcode = if Self::is_i64_type(&field.type_kind) {
-                    UZUMAKI_I64_OPCODE
-                } else {
-                    UZUMAKI_I32_OPCODE
-                };
-                let store_instr = memory::store_instruction(&field.type_kind);
-
                 #[allow(clippy::cast_possible_wrap)]
                 let byte_offset = struct_base_offset
                     .checked_add(field.offset)
                     .expect("byte offset overflow in struct field uzumaki")
                     as i32;
-
-                self.func()
-                    .instruction(&Instruction::LocalGet(frame_ptr_local));
-                self.func().instruction(&Instruction::I32Const(byte_offset));
-                self.func().instruction(&Instruction::I32Add);
-                self.emit_choice_or_draw(cursor, uzumaki_opcode);
-                self.emit_compound_uzumaki_domain_constraint(&field.type_kind, ctx);
-                self.func().instruction(&store_instr);
+                self.emit_leaf_draw(frame_ptr_local, byte_offset, &field.type_kind, ctx, cursor);
             }
             CompoundFieldLayout::NestedArray {
                 ref elem_kind,
@@ -7129,12 +7835,6 @@ impl Compiler {
                 length,
                 ..
             } => {
-                let uzumaki_opcode = if Self::is_i64_type(elem_kind) {
-                    UZUMAKI_I64_OPCODE
-                } else {
-                    UZUMAKI_I32_OPCODE
-                };
-                let store_instr = memory::store_instruction(elem_kind);
                 for i in 0..length {
                     #[allow(clippy::cast_possible_wrap)]
                     let byte_offset = struct_base_offset
@@ -7142,13 +7842,7 @@ impl Compiler {
                         .and_then(|v| i.checked_mul(elem_size).and_then(|ie| v.checked_add(ie)))
                         .expect("byte offset overflow in struct field array uzumaki")
                         as i32;
-                    self.func()
-                        .instruction(&Instruction::LocalGet(frame_ptr_local));
-                    self.func().instruction(&Instruction::I32Const(byte_offset));
-                    self.func().instruction(&Instruction::I32Add);
-                    self.emit_choice_or_draw(cursor, uzumaki_opcode);
-                    self.emit_compound_uzumaki_domain_constraint(elem_kind, ctx);
-                    self.func().instruction(&store_instr);
+                    self.emit_leaf_draw(frame_ptr_local, byte_offset, elem_kind, ctx, cursor);
                 }
             }
             // A draw fills one leaf per store, and a field that is itself a
@@ -7265,14 +7959,41 @@ impl Compiler {
             return;
         }
 
+        let (Some(left_type_info), Some(right_type_info)) = (
+            ctx.get_node_typeinfo(NodeId::Expr(left)),
+            ctx.get_node_typeinfo(NodeId::Expr(right)),
+        ) else {
+            // An operand the type checker assigned no type is one it accepted
+            // without understanding, such as a call whose callee is a literal.
+            // Lowering the operands lets the one at fault record its own
+            // refusal, which is the more specific of the two; the refusal
+            // below stands when neither does.
+            cov_mark::hit!(wasm_codegen_untyped_binary_operand_rejected);
+            self.lower_expression(arena, left, ctx, None);
+            self.lower_expression(arena, right, ctx, None);
+            self.poison(CodegenError::UnsupportedConstruct {
+                construct: "a binary operator over an operand that has no type".to_string(),
+                rule: "the type checker",
+                location: Some(arena[expr_id].location),
+            });
+            return;
+        };
+        let right_kind = right_type_info.kind;
+        // The left operand's width picks the instruction; a 128-bit operand on
+        // either side takes the two-word path, so no word of one is ever read
+        // by a single-word instruction.
+        let is_i64 = match (ScalarRepr::of(&left_type_info.kind), ScalarRepr::of(&right_kind)) {
+            (ScalarRepr::I32, ScalarRepr::I32 | ScalarRepr::I64) => false,
+            (ScalarRepr::I64, ScalarRepr::I32 | ScalarRepr::I64) => true,
+            (ScalarRepr::Wide, _) | (_, ScalarRepr::Wide) => {
+                self.lower_wide_binary(arena, expr_id, left, right, &op, ctx);
+                return;
+            }
+        };
+        let is_unsigned = Self::is_unsigned_type(&left_type_info.kind);
+
         self.lower_expression(arena, left, ctx, None);
         self.lower_expression(arena, right, ctx, None);
-
-        let left_type_info = ctx
-            .get_node_typeinfo(NodeId::Expr(left))
-            .expect("Binary expression left operand must have type info");
-        let is_i64 = Self::is_i64_type(&left_type_info.kind);
-        let is_unsigned = Self::is_unsigned_type(&left_type_info.kind);
 
         // A shift count is taken modulo the operand type's bit width. Wasm's own
         // shift already masks the count modulo 32/64, so only narrow types (which
@@ -7400,17 +8121,8 @@ impl Compiler {
                 (false, true) => Instruction::I32ShrU,
                 (false, false) => Instruction::I32ShrS,
             },
-            // There is no WebAssembly instruction for exponentiation and no
-            // expansion of one either, so this operator has never had a
-            // lowering. The type checker refuses every use of it
-            // (`PowOperatorNotSupported`) with a source location.
             OperatorKind::Pow => {
-                cov_mark::hit!(wasm_codegen_pow_operator_rejected);
-                self.poison(CodegenError::UnsupportedConstruct {
-                    construct: "the `**` operator".to_string(),
-                    rule: "the type checker",
-                    location: Some(arena[expr_id].location),
-                });
+                self.refuse_pow_operator(arena[expr_id].location);
                 return;
             }
         };
@@ -7458,6 +8170,228 @@ impl Compiler {
         {
             memory::emit_sub_i32_narrowing(self.func(), &left_type_info.kind);
         }
+    }
+
+    /// The 128-bit integer type `kind` is, or `None` for every other kind.
+    fn wide_number(kind: &TypeInfoKind) -> Option<NumberType> {
+        match kind {
+            TypeInfoKind::Number(number) => {
+                (ScalarRepr::of_number(*number) == ScalarRepr::Wide).then_some(*number)
+            }
+            _ => None,
+        }
+    }
+
+    /// Lowers a binary expression with a 128-bit operand: a comparison, which
+    /// leaves an `i32` truth value, or an arithmetic, shift or bitwise
+    /// operator, which leaves the two words of its result.
+    ///
+    /// A sum and a difference are governed like their narrower kin: in checked
+    /// mode the overflow guard emits the two-word operation itself, with its
+    /// test, and in wrapping mode the bare sequence is the operator. A product,
+    /// a quotient and a remainder call a routine the module synthesizes
+    /// ([`crate::wide_runtime`]); a product is governed by the overflow flag its
+    /// routine returns. A shift is governed by neither mode, and takes its
+    /// count modulo 128.
+    ///
+    /// An operator whose other operand is not of the same 128-bit type, which
+    /// the type checker does not let through, is refused before either operand
+    /// is lowered.
+    fn lower_wide_binary(
+        &mut self,
+        arena: &AstArena,
+        expr_id: ExprId,
+        left: ExprId,
+        right: ExprId,
+        op: &OperatorKind,
+        ctx: &TypedContext,
+    ) {
+        let kind_of = |expr: ExprId| {
+            ctx.get_node_typeinfo(NodeId::Expr(expr))
+                .expect("Binary expression operand must have type info")
+                .kind
+        };
+        let (left_kind, right_kind) = (kind_of(left), kind_of(right));
+        let location = arena[expr_id].location;
+        match op {
+            OperatorKind::Pow => {
+                self.refuse_pow_operator(location);
+                return;
+            }
+            OperatorKind::And | OperatorKind::Or => {
+                unreachable!("`&&`/`||` lower via the short-circuit path")
+            }
+            OperatorKind::Add
+            | OperatorKind::Sub
+            | OperatorKind::Mul
+            | OperatorKind::Div
+            | OperatorKind::Mod
+            | OperatorKind::Shl
+            | OperatorKind::Shr
+            | OperatorKind::Eq
+            | OperatorKind::Ne
+            | OperatorKind::Lt
+            | OperatorKind::Le
+            | OperatorKind::Gt
+            | OperatorKind::Ge
+            | OperatorKind::BitAnd
+            | OperatorKind::BitOr
+            | OperatorKind::BitXor => {}
+        }
+        if left_kind != right_kind {
+            self.poison(CodegenError::UnsupportedConstruct {
+                construct: format!("a binary operator between `{left_kind}` and `{right_kind}`"),
+                rule: "the type checker",
+                location: Some(location),
+            });
+            return;
+        }
+
+        self.lower_expression(arena, left, ctx, None);
+        self.lower_expression(arena, right, ctx, None);
+        let scratch = self.wide_scratch();
+        let signed = !Self::is_unsigned_type(&left_kind);
+        // The question the demand scan and the frame scan asked of this node.
+        if let Some(routine) = WideRoutine::called_by(arena, ctx, expr_id) {
+            if matches!(op, OperatorKind::Mul) {
+                self.lower_wide_mul(ctx, expr_id, routine);
+            } else {
+                let remainder = matches!(op, OperatorKind::Mod);
+                self.lower_wide_divmod(routine, signed && !remainder, remainder);
+            }
+            return;
+        }
+        if matches!(op, OperatorKind::Add | OperatorKind::Sub) {
+            cov_mark::hit!(wasm_codegen_wide_add_sub);
+            // A guard emits the sequence it checks, so a guarded operator has
+            // nothing left to emit; at 128 bits every row of these two does.
+            match Self::node_guard_kind(ctx, expr_id, self.effective_arith_mode()) {
+                Some(kind) if kind.replaces_the_operation() => self.emit_overflow_guard(kind),
+                Some(kind) => unreachable!("{kind:?} does not emit the operation it checks"),
+                None if matches!(op, OperatorKind::Add) => wide::emit_add(self.func(), scratch),
+                None => wide::emit_sub(self.func(), scratch),
+            }
+            return;
+        }
+        let func = self.func();
+        match op {
+            OperatorKind::Eq => wide::emit_equality(func, scratch, false),
+            OperatorKind::Ne => wide::emit_equality(func, scratch, true),
+            OperatorKind::Lt => wide::emit_ordering(func, scratch, wide::Comparison::Lt, signed),
+            OperatorKind::Le => wide::emit_ordering(func, scratch, wide::Comparison::Le, signed),
+            OperatorKind::Gt => wide::emit_ordering(func, scratch, wide::Comparison::Gt, signed),
+            OperatorKind::Ge => wide::emit_ordering(func, scratch, wide::Comparison::Ge, signed),
+            OperatorKind::BitAnd => wide::emit_bitwise(func, scratch, wide::Bitwise::And),
+            OperatorKind::BitOr => wide::emit_bitwise(func, scratch, wide::Bitwise::Or),
+            OperatorKind::BitXor => wide::emit_bitwise(func, scratch, wide::Bitwise::Xor),
+            OperatorKind::Shl => {
+                cov_mark::hit!(wasm_codegen_wide_shift);
+                wide::emit_shift(func, scratch, wide::Shift::Left);
+            }
+            OperatorKind::Shr => {
+                cov_mark::hit!(wasm_codegen_wide_shift);
+                let shift = if signed {
+                    wide::Shift::RightArithmetic
+                } else {
+                    wide::Shift::RightLogical
+                };
+                wide::emit_shift(func, scratch, shift);
+            }
+            OperatorKind::Add
+            | OperatorKind::Sub
+            | OperatorKind::Mul
+            | OperatorKind::Div
+            | OperatorKind::Mod
+            | OperatorKind::Pow
+            | OperatorKind::And
+            | OperatorKind::Or => unreachable!("refused or dispatched above"),
+        }
+    }
+
+    /// `[a.lo, a.hi, b.lo, b.hi] -> [r.lo, r.hi]`: the 128-bit product `a * b`,
+    /// computed by `routine`.
+    ///
+    /// The routine stores the wrapped product in the frame's staging region
+    /// and returns whether the exact product overflowed. Under checked
+    /// arithmetic that flag is the operator's overflow guard, trapping at this
+    /// site; under wrapping arithmetic it is dropped. The two words are loaded
+    /// back at once: nothing that could run another call, and so write the
+    /// region again, comes between the call and the load. The operands were
+    /// finished before the result address is pushed, so an operand that itself
+    /// multiplies or calls is done with the region before this call writes it.
+    ///
+    /// ```wat
+    /// ;; [a.lo, a.hi, b.lo, b.hi]
+    /// local.get $frame_ptr  i32.const <staging>  i32.add
+    /// call $__inf_mul128_u           ;; [overflowed]
+    /// if unreachable end             ;; checked; `drop` when wrapping
+    /// local.get $frame_ptr  i64.load offset=<staging>
+    /// local.get $frame_ptr  i64.load offset=<staging + 8>
+    /// ```
+    fn lower_wide_mul(&mut self, ctx: &TypedContext, expr_id: ExprId, routine: WideRoutine) {
+        cov_mark::hit!(wasm_codegen_wide_mul_call);
+        let (frame_ptr_local, offset) = self.wide_result_staging();
+        self.emit_wide_routine_call(routine, frame_ptr_local, offset);
+        match Self::node_guard_kind(ctx, expr_id, self.effective_arith_mode()) {
+            Some(kind) => self.emit_overflow_guard(kind),
+            None => {
+                self.func().instruction(&Instruction::Drop);
+            }
+        }
+        wide::emit_load_at(self.func(), frame_ptr_local, u64::from(offset));
+    }
+
+    /// `[n.lo, n.hi, d.lo, d.hi] -> [r.lo, r.hi]`: the 128-bit quotient
+    /// `n / d`, or the remainder `n % d` when `remainder` is set, computed by
+    /// `routine`.
+    ///
+    /// Division is governed by neither arithmetic mode, so its checks are made
+    /// under both, before the call and at this site, as `if unreachable end`:
+    /// a zero divisor, and for a signed quotient (`overflow_check`) the one
+    /// pair whose quotient leaves the type, `i128::MIN / -1`. The signed
+    /// remainder of that pair is `0`, as at every narrower width, and is not
+    /// checked. The routine stores the quotient at the staging region and the
+    /// remainder after it; the operator's word pair is loaded back at once, as
+    /// a product's is.
+    fn lower_wide_divmod(&mut self, routine: WideRoutine, overflow_check: bool, remainder: bool) {
+        cov_mark::hit!(wasm_codegen_wide_divmod_call);
+        let scratch = self.wide_scratch();
+        cov_mark::hit!(wasm_codegen_wide_zero_divisor_check);
+        wide::emit_zero_divisor_test(self.func(), scratch);
+        self.emit_wide_site_trap();
+        if overflow_check {
+            cov_mark::hit!(wasm_codegen_wide_min_over_minus_one_check);
+            wide::emit_min_over_minus_one_test(self.func(), scratch);
+            self.emit_wide_site_trap();
+        }
+        let (frame_ptr_local, offset) = self.wide_result_staging();
+        self.emit_wide_routine_call(routine, frame_ptr_local, offset);
+        let result_offset = if remainder { offset + wide::BYTES } else { offset };
+        wide::emit_load_at(self.func(), frame_ptr_local, u64::from(result_offset));
+    }
+
+    /// `[operands] -> [results]`: pushes the staging region's address as
+    /// `routine`'s last argument and calls it.
+    fn emit_wide_routine_call(&mut self, routine: WideRoutine, frame_ptr_local: u32, offset: u32) {
+        let index = self.wide_routines.index(routine);
+        let func = self.func();
+        func.instruction(&Instruction::LocalGet(frame_ptr_local));
+        if offset > 0 {
+            #[allow(clippy::cast_possible_wrap)]
+            func.instruction(&Instruction::I32Const(offset as i32));
+            func.instruction(&Instruction::I32Add);
+        }
+        func.instruction(&Instruction::Call(index));
+    }
+
+    /// `[cond] -> []`: traps when the 0/1 `i32` on top of the stack is set,
+    /// leaving whatever lies under it in place.
+    fn emit_wide_site_trap(&mut self) {
+        self.func().instruction(&Instruction::If(WasmBlockType::Empty));
+        self.loop_ctx.wasm_block_depth += 1;
+        self.func().instruction(&Instruction::Unreachable);
+        self.loop_ctx.wasm_block_depth -= 1;
+        self.func().instruction(&Instruction::End);
     }
 
     /// Lowers `&&`/`||` with short-circuit evaluation.
@@ -7526,17 +8460,21 @@ impl Compiler {
 
     /// Lowers the conversion `operand as T` at `expr_id`.
     ///
-    /// A value lives in its type's machine width, canonical there: a 64-bit
-    /// type in an i64, and every other type in an i32 holding its mathematical
-    /// value — a narrow signed type sign-extended, a narrow unsigned one
-    /// zero-extended. A conversion moves the operand between those
-    /// representations, and the instruction depends only on the two width
-    /// classes and the source's signedness:
+    /// A value lives in its type's machine width, canonical there: a 128-bit
+    /// type in two i64 words, a 64-bit type in an i64, and every other type in
+    /// an i32 holding its mathematical value — a narrow signed type
+    /// sign-extended, a narrow unsigned one zero-extended. A conversion moves
+    /// the operand between those representations, and the instructions depend
+    /// only on the two width classes and the source's signedness:
     ///
-    /// | source | target | instruction |
+    /// | source | target | instructions |
     /// |---|---|---|
     /// | 32 bits or fewer | 64 bits | `i64.extend_i32_s` if signed, else `i64.extend_i32_u` |
     /// | 64 bits | 32 bits or fewer | `i32.wrap_i64` |
+    /// | 32 bits or fewer | 128 bits | the `i64` extension above, then the 64-bit row |
+    /// | 64 bits | 128 bits | a high word of `i64.shr_s 63` if signed, else of `0` |
+    /// | 128 bits | 64 bits | the high word dropped |
+    /// | 128 bits | 32 bits or fewer | the high word dropped, then `i32.wrap_i64` |
     /// | same class | same class | none: the bits already are the result's |
     ///
     /// A narrow target is then re-narrowed when the value may not be canonical
@@ -7568,7 +8506,7 @@ impl Compiler {
             ),
         };
         let (from, to) = (number_at(operand), number_at(expr_id));
-        let (from_kind, to_kind) = (TypeInfoKind::Number(from), TypeInfoKind::Number(to));
+        let to_kind = TypeInfoKind::Number(to);
 
         self.lower_expression(arena, operand, ctx, None);
         // The guard reads the operand at its own width and leaves it, so it
@@ -7577,20 +8515,43 @@ impl Compiler {
         if let Some(row) = guard {
             self.emit_overflow_guard(row);
         }
-        match (Self::is_i64_type(&from_kind), Self::is_i64_type(&to_kind)) {
-            (false, true) => {
+        let extend_i32 = if from.is_signed() {
+            Instruction::I64ExtendI32S
+        } else {
+            Instruction::I64ExtendI32U
+        };
+        match (ScalarRepr::of_number(from), ScalarRepr::of_number(to)) {
+            (ScalarRepr::I32, ScalarRepr::I64) => {
                 cov_mark::hit!(wasm_codegen_cast_extend);
-                self.func().instruction(&if from.is_signed() {
-                    Instruction::I64ExtendI32S
-                } else {
-                    Instruction::I64ExtendI32U
-                });
+                self.func().instruction(&extend_i32);
             }
-            (true, false) => {
+            (ScalarRepr::I64, ScalarRepr::I32) => {
                 cov_mark::hit!(wasm_codegen_cast_wrap);
                 self.func().instruction(&Instruction::I32WrapI64);
             }
-            (false, false) | (true, true) => {}
+            (ScalarRepr::I32, ScalarRepr::Wide) => {
+                cov_mark::hit!(wasm_codegen_cast_extend_to_wide);
+                self.func().instruction(&extend_i32);
+                let scratch = self.wide_scratch();
+                wide::emit_extend(self.func(), scratch, from.is_signed());
+            }
+            (ScalarRepr::I64, ScalarRepr::Wide) => {
+                cov_mark::hit!(wasm_codegen_cast_extend_to_wide);
+                let scratch = self.wide_scratch();
+                wide::emit_extend(self.func(), scratch, from.is_signed());
+            }
+            (ScalarRepr::Wide, ScalarRepr::I64) => {
+                cov_mark::hit!(wasm_codegen_cast_truncate_wide);
+                wide::emit_truncate(self.func());
+            }
+            (ScalarRepr::Wide, ScalarRepr::I32) => {
+                cov_mark::hit!(wasm_codegen_cast_truncate_wide);
+                wide::emit_truncate(self.func());
+                self.func().instruction(&Instruction::I32WrapI64);
+            }
+            (ScalarRepr::I32, ScalarRepr::I32)
+            | (ScalarRepr::I64, ScalarRepr::I64)
+            | (ScalarRepr::Wide, ScalarRepr::Wide) => {}
         }
         if kind == CastKind::Narrowing
             && guard.is_none()
@@ -7615,8 +8576,15 @@ impl Compiler {
         let type_info = ctx
             .get_node_typeinfo(NodeId::Expr(pue_expr_id))
             .expect("Prefix unary expression must have type info");
-        let is_i64 = Self::is_i64_type(&type_info.kind);
         let kind = type_info.kind.clone();
+        let is_i64 = match ScalarRepr::of(&kind) {
+            ScalarRepr::I32 => false,
+            ScalarRepr::I64 => true,
+            ScalarRepr::Wide => {
+                self.lower_wide_prefix_unary(arena, pue_expr_id, inner_expr_id, &op, &kind, ctx);
+                return;
+            }
+        };
 
         match op {
             UnaryOperatorKind::Neg => {
@@ -7665,6 +8633,48 @@ impl Compiler {
                     self.func().instruction(&Instruction::I32Xor);
                     memory::emit_sub_i32_narrowing(self.func(), &kind);
                 }
+            }
+        }
+    }
+
+    /// Lowers a prefix unary operator on a 128-bit operand of type `kind`: `~`
+    /// complements each word, and `-` subtracts from zero across both words,
+    /// followed in checked mode by its guard, a post-check like the narrower
+    /// negations'.
+    fn lower_wide_prefix_unary(
+        &mut self,
+        arena: &AstArena,
+        pue_expr_id: ExprId,
+        inner_expr_id: ExprId,
+        op: &UnaryOperatorKind,
+        kind: &TypeInfoKind,
+        ctx: &TypedContext,
+    ) {
+        let number = Self::wide_number(kind).expect("the caller dispatches only a 128-bit type");
+        match op {
+            UnaryOperatorKind::Neg => {
+                cov_mark::hit!(wasm_codegen_wide_negation);
+                let guard = Self::node_guard_kind(ctx, pue_expr_id, self.effective_arith_mode());
+                self.lower_expression(arena, inner_expr_id, ctx, None);
+                let scratch = self.wide_scratch();
+                wide::emit_negate(self.func(), scratch);
+                if let Some(row) = guard {
+                    self.emit_overflow_guard(row);
+                }
+            }
+            UnaryOperatorKind::BitNot => {
+                cov_mark::hit!(wasm_codegen_emit_unary_bitnot);
+                self.lower_expression(arena, inner_expr_id, ctx, None);
+                let scratch = self.wide_scratch();
+                wide::emit_complement(self.func(), scratch);
+            }
+            // `!` produces a `bool`, never a 128-bit value.
+            UnaryOperatorKind::Not => {
+                self.poison(CodegenError::UnsupportedConstruct {
+                    construct: format!("the operator `!` on `{}`", number.as_str()),
+                    rule: "the type checker",
+                    location: Some(arena[pue_expr_id].location),
+                });
             }
         }
     }
@@ -7754,6 +8764,19 @@ impl Compiler {
                 };
                 self.func()
                     .instruction(&Instruction::I64Const(val.cast_signed()));
+            }
+            // A 128-bit literal is its low and then its high 64-bit word.
+            TypeInfoKind::Number(NumberType::I128) => {
+                let Some(val) = parse_at_width!(i128, "signed 128-bit width") else {
+                    return;
+                };
+                wide::emit_const(self.func(), val.cast_unsigned());
+            }
+            TypeInfoKind::Number(NumberType::U128) => {
+                let Some(val) = parse_at_width!(u128, "unsigned 128-bit width") else {
+                    return;
+                };
+                wide::emit_const(self.func(), val);
             }
             ref other => {
                 cov_mark::hit!(wasm_codegen_number_literal_rejected);
@@ -8207,8 +9230,7 @@ impl Compiler {
                     self.func().instruction(&Instruction::I32Const(off as i32));
                     self.func().instruction(&Instruction::I32Add);
                     self.lower_expression(arena, element_id, ctx, None);
-                    self.func()
-                        .instruction(&memory::store_instruction(scalar_kind));
+                    self.emit_scalar_store(scalar_kind);
                 }
             }
         }
@@ -8444,10 +9466,9 @@ impl Compiler {
                 }
                 memory::CompoundFieldLayout::Scalar => {
                     if !(skip_zero_stores && Self::is_syntactic_zero(arena, field_value_expr_id)) {
-                        let store_instr = memory::store_instruction(&field_slot.type_kind);
                         emit_ptr_offset_addr(self.func(), base_ptr_local, offset);
                         self.lower_expression(arena, field_value_expr_id, ctx, None);
-                        self.func().instruction(&store_instr);
+                        self.emit_scalar_store(&field_slot.type_kind);
                     }
                 }
             }
@@ -8525,7 +9546,6 @@ impl Compiler {
                 // which differs from the unconditional sequence emitted by
                 // `store_array_literal_elements`, so scalar fields are not routed
                 // through it.
-                let store_instr = memory::store_instruction(elem_kind);
                 for (i, &element_id) in elements.iter().enumerate() {
                     if skip_zero_stores && Self::is_syntactic_zero(arena, element_id) {
                         continue;
@@ -8534,7 +9554,7 @@ impl Compiler {
                     let elem_byte_offset = offset + (i as u32) * elem_size;
                     emit_ptr_offset_addr(self.func(), base_ptr_local, elem_byte_offset);
                     self.lower_expression(arena, element_id, ctx, None);
-                    self.func().instruction(&store_instr);
+                    self.emit_scalar_store(elem_kind);
                 }
             }
         } else {
@@ -8598,8 +9618,7 @@ impl Compiler {
         }
 
         if !field.layout.is_compound() {
-            let load_instr = memory::load_instruction(&field.type_kind);
-            self.func().instruction(&load_instr);
+            self.emit_scalar_load(&field.type_kind);
         }
     }
 
@@ -8651,8 +9670,6 @@ impl Compiler {
             self.lower_expression(arena, right_expr_id, ctx, None);
             self.emit_memory_copy(compound_size);
         } else {
-            let store_instr = memory::store_instruction(&field.type_kind);
-
             self.lower_expression(arena, struct_expr_id, ctx, None);
 
             if field.offset > 0 {
@@ -8664,7 +9681,7 @@ impl Compiler {
 
             self.lower_expression(arena, right_expr_id, ctx, None);
 
-            self.func().instruction(&store_instr);
+            self.emit_scalar_store(&field.type_kind);
         }
     }
 
@@ -10515,6 +11532,7 @@ fn subject(mut g: Holder, mut arr: [i32; 4], mut n: i32) -> i32 {{
                 struct_offsets,
                 frame_ptr_local: 0,
                 scratch_offset: None,
+                wide_ret_offset: None,
             };
             staged_with_layout(Some(layout)).assert_assign_target_has_slot(&arena, left);
         }
@@ -11847,5 +12865,110 @@ fn f(p: S, q: S) -> i32 {{
             .exports
             .push(("orphan".to_string(), ExportKind::Func, 0));
         drop(compiler.export_signatures());
+    }
+
+    /// The export description describes every integer, alone and as an array
+    /// element, by its own width and signedness — a 128-bit one included, as
+    /// the type the two `i64` words it lowers to stand for (#559).
+    #[test]
+    fn abi_type_from_kind_describes_every_integer() {
+        let (ctx, _) = typed_body_of_f("fn f() {}");
+        for &number in NumberType::ALL {
+            let kind = TypeInfoKind::Number(number);
+            let element = TypeInfo {
+                kind: kind.clone(),
+                type_params: vec![],
+            };
+            let array = TypeInfoKind::Array(Box::new(element), 2);
+            let want = match number {
+                NumberType::I8 => AbiType::I8,
+                NumberType::U8 => AbiType::U8,
+                NumberType::I16 => AbiType::I16,
+                NumberType::U16 => AbiType::U16,
+                NumberType::I32 => AbiType::I32,
+                NumberType::U32 => AbiType::U32,
+                NumberType::I64 => AbiType::I64,
+                NumberType::U64 => AbiType::U64,
+                NumberType::I128 => AbiType::I128,
+                NumberType::U128 => AbiType::U128,
+            };
+            assert_eq!(
+                Compiler::abi_type_from_kind(&kind, &ctx, &[]),
+                Some(want.clone()),
+                "{number:?}"
+            );
+            assert_eq!(
+                Compiler::abi_type_from_kind(&array, &ctx, &[]),
+                Some(AbiType::Array {
+                    elem: Box::new(want),
+                    len: 2
+                }),
+                "[{number:?}; 2]"
+            );
+        }
+    }
+
+    /// A binding of a 128-bit type takes two `i64` locals, low word first;
+    /// every other integer takes one at its machine width.
+    #[test]
+    fn a_binding_of_a_wide_integer_takes_two_locals() {
+        for &number in NumberType::ALL {
+            let slot = LocalSlot::starting_at(7, ScalarRepr::of(&TypeInfoKind::Number(number)));
+            let want = match number.bits() {
+                128 => LocalSlot::Wide { lo: 7, hi: 8 },
+                64 => LocalSlot::One(7, ValType::I64),
+                _ => LocalSlot::One(7, ValType::I32),
+            };
+            assert_eq!(slot, want, "{number:?}");
+            assert_eq!(
+                slot.locals().collect::<Vec<_>>().len(),
+                slot.len() as usize,
+                "{number:?}"
+            );
+        }
+        assert_eq!(
+            LocalSlot::Wide { lo: 7, hi: 8 }.name_entries("x"),
+            vec![(7, "x.lo".to_string()), (8, "x.hi".to_string())]
+        );
+    }
+
+    /// A scalar module constant of a 128-bit type is its low and then its high
+    /// word, at both ends of its range and at a value whose words differ.
+    #[test]
+    fn a_wide_scalar_constant_is_two_words_low_first() {
+        use inference_type_checker::ConstInt;
+        // `Instruction` has no equality; every immediate here is an `i64.const`.
+        let i64_immediates = |instructions: Vec<Instruction<'static>>| {
+            instructions
+                .into_iter()
+                .map(|instruction| match instruction {
+                    Instruction::I64Const(value) => value,
+                    other => panic!("expected an i64.const, found {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows: [(NumberType, ConstInt, i64, i64); 5] = [
+            (NumberType::I128, *NumberType::I128.range().start(), 0, i64::MIN),
+            (NumberType::I128, *NumberType::I128.range().end(), -1, i64::MAX),
+            (NumberType::I128, ConstInt::from(-2i64), -2, -1),
+            (NumberType::U128, *NumberType::U128.range().end(), -1, -1),
+            (NumberType::U128, ConstInt::from(u64::MAX), -1, 0),
+        ];
+        for (number, value, low, high) in rows {
+            let constant = ConstValue::Int { value, number };
+            assert_eq!(
+                i64_immediates(Compiler::scalar_const_instructions(&constant)),
+                vec![low, high],
+                "{value} at {number:?}"
+            );
+        }
+        let narrow = ConstValue::Int {
+            value: u64::MAX.into(),
+            number: NumberType::U64,
+        };
+        assert_eq!(
+            i64_immediates(Compiler::scalar_const_instructions(&narrow)),
+            vec![-1]
+        );
     }
 }

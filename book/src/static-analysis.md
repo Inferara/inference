@@ -484,6 +484,11 @@ plain local is narrowed by a condition; an index read from a field or an
 element is proven by its type alone, so the fix is to bind it to a local and
 guard that.
 
+The analysis does not track `u128` or `i128` values, so a condition on one
+proves nothing about an index. Convert to a 32-bit local first and guard that
+local; a checked `x as u32` traps on a value the target cannot hold, but leaves
+the local anywhere in `u32`, so the guard is still needed.
+
 An `assert` proves nothing for A056: it establishes its condition only by
 halting when the condition is false, which is the outcome the rule exists to
 rule out. A057 closes the matching path on the other side of a guard — an
@@ -625,8 +630,8 @@ exemption leaves open is tracked in issue #420.
 A055 measures a program against the runtime it is built for rather than
 stating a property of the source alone — as A036 does against the shadow stack
 the build emits — and it is the one rule that reads the build target. SpaceWasm's interpreter counts a function's parameters in four-byte
-words — two for an `i64` or `u64`, one for any other type, a struct or an array
-being passed as its address — and keeps the count in a single byte, so it
+words — two for an `i64` or `u64`, four for an `i128` or `u128`, one for any
+other type, a struct or an array being passed as its address — and keeps the count in a single byte, so it
 refuses to load a module whose function declares more than 255. The build's
 post-link conformance check (see
 [Compilation Targets](compilation_targets.md#conformance)) has always refused
@@ -634,9 +639,9 @@ such a module, but it can only name the finished module's function and a
 number. The rule asks the same question of the source, underlines the
 declaration's parameter list, and itemizes where the words went: so many for
 so many parameters of each type, one for a `self` receiver, and one for the
-hidden pointer a struct or array result is written through — the word the
-parameter list does not show. The count is the signature code generation
-emits, held to it by a differential test over the corpus against the
+hidden pointer a struct, array or 128-bit integer result is written through —
+the word the parameter list does not show. The count is the signature code
+generation emits, held to it by a differential test over the corpus against the
 conformance checker's own reading of each module. A build for any other target
 is not measured, and neither is a `spec`, which a compile-mode build strips, or
 an `external fn`, which is an import. A function a linked module brings in is
@@ -691,6 +696,11 @@ note: the constant data is 4000 bytes for `TABLE`, 96 bytes for `lib::LUT` and 4
 help: raise the memory to 2 pages: `pages = 2` under `[memory]`, or `--memory-pages 2`
 help: or lower the stack to at most 61424 bytes, which still holds the deepest call chain's 1024: `stack-size = 61424` under `[memory]`, or `--stack-size 61424`
 ```
+
+A function that calls a function returning a `u128` or `i128`, or applies a
+128-bit `*`, `/` or `%`, has a result staging region in its frame — 16 bytes,
+32 when it divides — and A036 counts it, so such a function has a frame even
+when it declares no array or struct.
 
 The suggested layout is computed by `MemoryLayout` itself, so it is never one
 the build would refuse, and following it clears the finding. A036's frame

@@ -361,31 +361,87 @@ pub const ROCQ_CONTRACT_NAMES: &[(&str, &[&str])] = &[
             "reachability_spec",
         ],
     ),
+    (
+        "WasmVerifier.Wide",
+        &[
+            "WB_add",
+            "WB_and",
+            "WB_mul",
+            "WB_or",
+            "WB_sub",
+            "WB_xor",
+            "WR_eq",
+            "WR_ges",
+            "WR_geu",
+            "WR_gts",
+            "WR_gtu",
+            "WR_les",
+            "WR_leu",
+            "WR_lts",
+            "WR_ltu",
+            "WR_ne",
+            "W_const",
+            "W_def",
+            "W_div_s",
+            "W_div_u",
+            "W_ext",
+            "W_ext32",
+            "W_false",
+            "W_rel",
+            "W_rem_s",
+            "W_rem_u",
+            "W_true",
+            "wbinop",
+            "wrelop",
+            "wterm",
+        ],
+    ),
+
 ];
 
-/// The one library in [`ROCQ_CONTRACT_NAMES`] a generated `.v` does not always
-/// import: a generated `.v` imports it only when its module carries a
-/// reachability obligation. Every other library is imported by every `.v`.
-const REACHABILITY_CONTRACT_LIBRARY: &str = "WasmVerifier.Exists";
+/// The libraries in [`ROCQ_CONTRACT_NAMES`] a generated `.v` does not always
+/// import, each with the condition under which it does, worded to complete
+/// "the generated Rocq file imports whenever …". Every other library is
+/// imported by every `.v`.
+const CONDITIONALLY_IMPORTED_LIBRARIES: &[(&str, &str)] = &[
+    (
+        "WasmVerifier.Exists",
+        "the module carries a reachability obligation",
+    ),
+    (
+        "WasmVerifier.Wide",
+        "an obligation of the module uses a 128-bit integer",
+    ),
+];
 
 impl ReservedNameOwner {
-    /// Whether a generated `.v` imports this owner's name only when its module
-    /// carries a reachability (`exists` or `unique`) obligation, rather than in
-    /// every file.
+    /// When a generated `.v` imports this owner's name, if not in every file:
+    /// for a name `WasmVerifier.Exists` declares, when the module carries a
+    /// reachability (`exists` or `unique`) obligation; for a name
+    /// `WasmVerifier.Wide` declares, when an obligation uses a 128-bit integer.
     ///
-    /// True exactly for a name `WasmVerifier.Exists` declares. Every other
-    /// contract library is imported by every generated `.v`, and every
-    /// generated `.v` also defines the preamble helpers and binds the host
-    /// binder, so no other owner is conditional either. The name is reserved
-    /// either way, so that adding a reachability obligation never turns a valid
-    /// file name into a rejected one; only the explanation differs, because the
-    /// file being rejected may not import the library.
+    /// `None` for everything else. Every other contract library is imported by
+    /// every generated `.v`, and every generated `.v` also defines the preamble
+    /// helpers and binds the host binder, so no other owner is conditional
+    /// either. The name is reserved either way, so that adding an obligation
+    /// never turns a valid file name into a rejected one; only the explanation
+    /// differs, because the file being rejected may not import the library.
+    #[must_use = "the answer decides how a diagnostic words the import"]
+    pub fn import_condition(self) -> Option<&'static str> {
+        let Self::Contract { library } = self else {
+            return None;
+        };
+        CONDITIONALLY_IMPORTED_LIBRARIES
+            .iter()
+            .find(|&&(conditional, _)| conditional == library)
+            .map(|&(_, condition)| condition)
+    }
+
+    /// Whether a generated `.v` imports this owner's name only under
+    /// [`Self::import_condition`], rather than in every file.
     #[must_use = "the answer decides how a diagnostic words the import"]
     pub fn is_imported_conditionally(self) -> bool {
-        matches!(
-            self,
-            Self::Contract { library } if library == REACHABILITY_CONTRACT_LIBRARY
-        )
+        self.import_condition().is_some()
     }
 }
 
@@ -562,10 +618,10 @@ pub fn validate_rocq_identifier(name: &str) -> Result<(), WasmToVError> {
 /// - **the contract's vocabulary**: the file imports [`ROCQ_CONTRACT_NAMES`],
 ///   so the record would shadow the imported name for every later line, and
 ///   for a proof that imports the `.v` after the library
-///   ([`ReservedNameOwner::Contract`]). A name
-///   [`REACHABILITY_CONTRACT_LIBRARY`] declares is rejected even in a file
-///   that does not import that library, so that adding a reachability
-///   obligation never turns a valid file name into a rejected one;
+///   ([`ReservedNameOwner::Contract`]). A name a library in
+///   [`CONDITIONALLY_IMPORTED_LIBRARIES`] declares is rejected even in a file
+///   that does not import that library, so that adding an obligation never
+///   turns a valid file name into a rejected one;
 /// - **the binder its own validity theorem is stated under**: inside
 ///   `Section Host`, [`HOST_INSTANCE_BINDER`] means the host instance, so the
 ///   theorems would read the module name as the host instance rather than as
@@ -1286,18 +1342,29 @@ mod tests {
         }
     }
 
-    /// Only a name `WasmVerifier.Exists` declares is imported conditionally,
-    /// spelled out here so the constant the answer reads is pinned too.
+    /// Only a name `WasmVerifier.Exists` or `WasmVerifier.Wide` declares is
+    /// imported conditionally, each under its own condition, spelled out here
+    /// so the constant the answer reads is pinned too.
     #[test]
-    fn only_an_exists_name_is_imported_conditionally() {
+    fn only_exists_and_wide_names_are_imported_conditionally() {
         for (name, owner) in reserved_module_names() {
-            let expected = matches!(
-                owner,
-                ReservedNameOwner::Contract { library } if library == "WasmVerifier.Exists"
+            let expected = match owner {
+                ReservedNameOwner::Contract {
+                    library: "WasmVerifier.Exists",
+                } => Some("the module carries a reachability obligation"),
+                ReservedNameOwner::Contract {
+                    library: "WasmVerifier.Wide",
+                } => Some("an obligation of the module uses a 128-bit integer"),
+                _ => None,
+            };
+            assert_eq!(
+                owner.import_condition(),
+                expected,
+                "`{name}`, held by {owner:?}",
             );
             assert_eq!(
                 owner.is_imported_conditionally(),
-                expected,
+                expected.is_some(),
                 "`{name}`, held by {owner:?}",
             );
         }
@@ -1333,6 +1400,13 @@ mod tests {
              proof-contract library the generated Rocq file imports whenever the module carries \
              a reachability obligation (the name is reserved either way), so the module record \
              would shadow the library's `reach_func`; rename the module to `reach_func_module`",
+        );
+        assert_eq!(
+            description("W_def"),
+            "the output module name `W_def` is declared by `WasmVerifier.Wide`, a proof-contract \
+             library the generated Rocq file imports whenever an obligation of the module uses a \
+             128-bit integer (the name is reserved either way), so the module record would \
+             shadow the library's `W_def`; rename the module to `W_def_module`",
         );
         assert_eq!(
             description("ho"),

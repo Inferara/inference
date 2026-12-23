@@ -135,10 +135,12 @@ pub enum SimpleTypeKind {
     I16,
     I32,
     I64,
+    I128,
     U8,
     U16,
     U32,
     U64,
+    U128,
 }
 
 impl SimpleTypeKind {
@@ -153,10 +155,12 @@ impl SimpleTypeKind {
             SimpleTypeKind::I16 => "i16",
             SimpleTypeKind::I32 => "i32",
             SimpleTypeKind::I64 => "i64",
+            SimpleTypeKind::I128 => "i128",
             SimpleTypeKind::U8 => "u8",
             SimpleTypeKind::U16 => "u16",
             SimpleTypeKind::U32 => "u32",
             SimpleTypeKind::U64 => "u64",
+            SimpleTypeKind::U128 => "u128",
         }
     }
 }

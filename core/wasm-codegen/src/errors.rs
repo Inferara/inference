@@ -416,6 +416,64 @@ pub(crate) enum CodegenError {
     /// `[file:]line:col: error[P00x]: message` shape analysis diagnostics use.
     #[error("{0}")]
     UntranslatableSpec(String),
+
+    /// A value of `i128` or `u128` reached one of the uses of it that code
+    /// generation does not lower yet.
+    ///
+    /// Unlike [`Self::UnsupportedConstruct`] this names no rule: the program
+    /// is well-typed and passes analysis, so the refusal here is the
+    /// diagnostic its author sees. A 128-bit value is lowered as two `i64`
+    /// words everywhere a value can be — a local, a parameter, a result, a
+    /// field or element, a constant, an `@` — and under every operator the
+    /// language has for it, and [`WideIntegerSite`] names the uses that are
+    /// still refused.
+    #[error(
+        "{}:{}: {}",
+        .location.start_line,
+        .location.start_column,
+        .site.refusal(ty)
+    )]
+    WideIntegerNotLowered {
+        ty: &'static str,
+        site: WideIntegerSite,
+        location: Location,
+    },
+
+    /// A function of the program is named with the prefix of the routines code
+    /// generation synthesizes (`__inf_mul128_u`, …), so the two could share a
+    /// name in the `name` section, which a proof reads functions by.
+    ///
+    /// Refused whether or not the module carries any routine, so that whether
+    /// a program builds does not depend on whether it multiplies.
+    #[error(
+        "{}:{}: the function `{name}` is named with the prefix `{prefix}`, which is reserved \
+         for the routines the compiler generates; rename the function",
+        .location.start_line,
+        .location.start_column,
+        prefix = crate::wide_runtime::RESERVED_PREFIX
+    )]
+    ReservedFunctionName { name: String, location: Location },
+}
+
+/// A use of a 128-bit integer that code generation refuses, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WideIntegerSite {
+    /// An `external fn` parameter or result holding one, directly or as an
+    /// array element or a struct field.
+    ExternSignature,
+}
+
+impl WideIntegerSite {
+    /// The refusal of `ty` at this site, after its position.
+    fn refusal(self, ty: &str) -> String {
+        match self {
+            WideIntegerSite::ExternSignature => format!(
+                "`{ty}` cannot appear in an `external fn` signature yet, directly or inside an \
+                 array or a struct: how its two 64-bit words cross the boundary is not settled \
+                 — tracked under issue #565, a follow-up of #559"
+            ),
+        }
+    }
 }
 
 /// The boxed payload of [`CodegenError::SpecNameReservesSeparator`]. Boxed so the

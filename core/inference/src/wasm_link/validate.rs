@@ -112,6 +112,10 @@ pub enum LowerSignatureError {
     /// A type form this lowering does not map to a scalar value type
     /// (e.g. a generic or function type) appeared in the signature.
     UnsupportedType { rendered: String },
+    /// A 128-bit integer appeared in the signature. It has no WebAssembly
+    /// value type, and an `external fn` declaration has no way to say how its
+    /// two 64-bit halves are laid out across the boundary.
+    WideInteger { ty: &'static str },
 }
 
 impl std::fmt::Display for LowerSignatureError {
@@ -127,6 +131,17 @@ impl std::fmt::Display for LowerSignatureError {
             LowerSignatureError::UnsupportedType { rendered } => {
                 write!(f, "unsupported type in external function signature: {rendered}")
             }
+            LowerSignatureError::WideInteger { ty } => {
+                let article = if ty.starts_with('i') { "an" } else { "a" };
+                write!(
+                    f,
+                    "{article} `{ty}` parameter or result cannot appear in an `external fn` \
+                     signature: WebAssembly has no 128-bit value type, so the value would cross \
+                     the boundary as two `i64` words, and the declaration cannot state which \
+                     half comes first (#565); pass it as two 64-bit halves and combine them with \
+                     `as` on the Inference side"
+                )
+            }
         }
     }
 }
@@ -134,7 +149,7 @@ impl std::fmt::Display for LowerSignatureError {
 impl std::error::Error for LowerSignatureError {}
 
 /// Lowers an Inference type to its WASM value type, mirroring
-/// `wasm-codegen`'s `val_type_from_type_id`. The unit type `()` lowers to
+/// `wasm-codegen`'s `wasm_values_from_type_id`. The unit type `()` lowers to
 /// `None` (no value); a struct or enum lowers to an `i32`, whether it is named
 /// bare or by a `::`-qualified path. `module_path` is the declaring file's, the
 /// scope a qualified path is resolved from, as it is for codegen. The mirror is
@@ -162,6 +177,9 @@ fn lower_value_type(
         // `i32`, matching codegen.
         | TypeNode::Custom(_) => Ok(Some(WasmValType::I32)),
         TypeNode::Simple(SimpleTypeKind::I64 | SimpleTypeKind::U64) => Ok(Some(WasmValType::I64)),
+        TypeNode::Simple(kind @ (SimpleTypeKind::I128 | SimpleTypeKind::U128)) => {
+            Err(LowerSignatureError::WideInteger { ty: kind.as_str() })
+        }
         // A `::`-qualified struct or enum is an `i32` exactly as its bare
         // spelling is. The path is resolved rather than lowered on sight, by the
         // query codegen asks and from the file codegen asks it from, so the two
@@ -757,6 +775,54 @@ mod tests {
             }
             other => panic!("expected UnsupportedExportType, got {other:?}"),
         }
+    }
+
+    /// A 128-bit integer is refused in an `external fn` signature, as a
+    /// parameter in any position and as a result, naming the type (#559).
+    #[test]
+    fn a_128_bit_integer_is_refused_in_an_extern_signature() {
+        for ty in ["u128", "i128"] {
+            for source in [
+                format!("external fn f(a: {ty}) -> i32;"),
+                format!("external fn f(a: i32, b: {ty}, c: u64) -> i32;"),
+                format!("external fn f(a: i32) -> {ty};"),
+                format!("external fn f(a: {ty}) -> {ty};"),
+            ] {
+                let err = lower_first_extern(&source).expect_err("a 128-bit integer is refused");
+                let expected = if ty == "u128" { "u128" } else { "i128" };
+                assert_eq!(err, LowerSignatureError::WideInteger { ty: expected }, "{source}");
+            }
+        }
+    }
+
+    /// The refusal's text, pinned once per type: the article agrees with the
+    /// type's name, and the message says how to pass such a value instead.
+    #[test]
+    fn the_128_bit_extern_refusal_names_the_type_and_the_way_around_it() {
+        let tail = "parameter or result cannot appear in an `external fn` signature: \
+                    WebAssembly has no 128-bit value type, so the value would cross the \
+                    boundary as two `i64` words, and the declaration cannot state which half \
+                    comes first (#565); pass it as two 64-bit halves and combine them with \
+                    `as` on the Inference side";
+        assert_eq!(
+            LowerSignatureError::WideInteger { ty: "u128" }.to_string(),
+            format!("a `u128` {tail}")
+        );
+        assert_eq!(
+            LowerSignatureError::WideInteger { ty: "i128" }.to_string(),
+            format!("an `i128` {tail}")
+        );
+    }
+
+    /// An array of 128-bit integers is an address here, an `i32`, the same as
+    /// every array: this lowering reads only the value that crosses the
+    /// boundary. Code generation is what refuses the element, before a module
+    /// reaches the linker; the pipeline tests pin that refusal.
+    #[test]
+    fn an_array_of_128_bit_integers_lowers_as_its_address() {
+        let sig = lower_first_extern("external fn f(a: [u128; 2], b: [i128; 1]) -> i32;")
+            .expect("an array is an address");
+        assert_eq!(sig.params, vec![WasmValType::I32, WasmValType::I32]);
     }
 
     #[test]

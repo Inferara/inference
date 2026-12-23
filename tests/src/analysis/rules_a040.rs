@@ -540,4 +540,29 @@ mod analysis_rules_tests {
             errors.errors()
         );
     }
+
+    /// The rule ids of every error the analysis reports for `source`.
+    fn wide_rule_ids(source: &str) -> Vec<&'static str> {
+        match analyze(source) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors.errors().iter().map(AnalysisDiagnostic::rule_id).collect(),
+        }
+    }
+
+    /// A 128-bit `@` element of an array literal is a scalar element, not a
+    /// compound one, so it is not A040 (#559); an array of structs holding one
+    /// is the control.
+    #[test]
+    fn a040_a_128_bit_draw_element_is_a_scalar_element() {
+        for ty in ["u128", "i128"] {
+            let scalar = format!(
+                "fn main() -> i32 {{ forall {{ let a: [{ty}; 3] = [@, 5, @]; }} return 0; }}"
+            );
+            assert!(!has_a040(&scalar), "`{ty}`: {:?}", wide_rule_ids(&scalar));
+            let compound = format!(
+                "struct S {{ w: {ty}; }} fn main() -> i32 {{ forall {{ let a: [S; 2] = [@, @]; }} return 0; }}"
+            );
+            assert!(has_a040(&compound), "control `{ty}`: {:?}", wide_rule_ids(&compound));
+        }
+    }
 }

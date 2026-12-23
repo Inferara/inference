@@ -255,11 +255,12 @@ mod analysis_rules_tests {
         );
     }
 
-    /// A literal index too large to fit in `i128` cannot be a valid index for
-    /// any array; the rule mirrors `literal_out_of_range` and treats the
-    /// parse failure as out of bounds.
+    /// A literal index past the 128-bit range the analysis reads (here about
+    /// `10^39`, beyond `u128::MAX`) cannot be a valid index for any array; the
+    /// rule mirrors `literal_out_of_range` and treats the parse failure as out
+    /// of bounds.
     #[test]
-    fn a037_index_overflowing_i128_rejected() {
+    fn a037_index_past_the_128_bit_range_rejected() {
         let source = r#"
             fn test() -> i32 {
                 let arr: [i32; 3] = [1, 2, 3];
@@ -268,7 +269,7 @@ mod analysis_rules_tests {
         "#;
         assert!(
             has_const_oob(source),
-            "expected A037 for an index literal that overflows i128"
+            "expected A037 for an index literal past the 128-bit range"
         );
     }
 

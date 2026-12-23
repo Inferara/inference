@@ -1,0 +1,6 @@
+// A 128-bit division inside a universal `assume`. A compile build strips the
+// specification, so it runs to a module; a proof build refuses the division
+// with P002, since its pinned quotient in the assumption could rule the
+// trapping input out, and the sweep runs both.
+spec S { fn f(n: u128, d: u128) forall { assume { assert(n % d < d); } assert(d != 0); } }
+pub fn g() -> i32 { return 0; }

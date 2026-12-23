@@ -95,10 +95,12 @@ const EXPR_END: TokenSet = TokenSet::new(&[
     SyntaxKind::I16Kw,
     SyntaxKind::I32Kw,
     SyntaxKind::I64Kw,
+    SyntaxKind::I128Kw,
     SyntaxKind::U8Kw,
     SyntaxKind::U16Kw,
     SyntaxKind::U32Kw,
     SyntaxKind::U64Kw,
+    SyntaxKind::U128Kw,
     SyntaxKind::BoolKw,
     SyntaxKind::RParen,
     SyntaxKind::RBracket,
@@ -553,7 +555,7 @@ mod tests {
     #[test]
     fn type_keywords() {
         assert_eq!(
-            kinds("i8 i16 i32 i64 u8 u16 u32 u64 bool"),
+            kinds("i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 bool"),
             [
                 SyntaxKind::I8Kw,
                 SyntaxKind::Whitespace,
@@ -563,6 +565,8 @@ mod tests {
                 SyntaxKind::Whitespace,
                 SyntaxKind::I64Kw,
                 SyntaxKind::Whitespace,
+                SyntaxKind::I128Kw,
+                SyntaxKind::Whitespace,
                 SyntaxKind::U8Kw,
                 SyntaxKind::Whitespace,
                 SyntaxKind::U16Kw,
@@ -571,7 +575,37 @@ mod tests {
                 SyntaxKind::Whitespace,
                 SyntaxKind::U64Kw,
                 SyntaxKind::Whitespace,
+                SyntaxKind::U128Kw,
+                SyntaxKind::Whitespace,
                 SyntaxKind::BoolKw,
+                SyntaxKind::Eof,
+            ]
+        );
+    }
+
+    /// The 128-bit type names are whole-word keywords like the narrower ones:
+    /// a longer name that starts with one, or a neighbouring width that is no
+    /// type, stays an identifier.
+    #[test]
+    fn the_128_bit_type_names_are_keywords_only_as_whole_words() {
+        assert_eq!(
+            kinds("u128 i128 u1280 i128x u128_ x_u128 i256 u12"),
+            [
+                SyntaxKind::U128Kw,
+                SyntaxKind::Whitespace,
+                SyntaxKind::I128Kw,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Ident,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Ident,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Ident,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Ident,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Ident,
+                SyntaxKind::Whitespace,
+                SyntaxKind::Ident,
                 SyntaxKind::Eof,
             ]
         );
@@ -742,10 +776,12 @@ mod tests {
             ("i16-1", SyntaxKind::I16Kw),
             ("i32-1", SyntaxKind::I32Kw),
             ("i64-1", SyntaxKind::I64Kw),
+            ("i128-1", SyntaxKind::I128Kw),
             ("u8-1", SyntaxKind::U8Kw),
             ("u16-1", SyntaxKind::U16Kw),
             ("u32-1", SyntaxKind::U32Kw),
             ("u64-1", SyntaxKind::U64Kw),
+            ("u128-1", SyntaxKind::U128Kw),
             ("bool-1", SyntaxKind::BoolKw),
             (")-1", SyntaxKind::RParen),
             ("]-1", SyntaxKind::RBracket),

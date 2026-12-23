@@ -21,6 +21,7 @@ pub enum HTerm {
     Binop(HNumType, HBinop, Box<HTerm>, Box<HTerm>),
     Relop(HNumType, HRelop, Box<HTerm>, Box<HTerm>),
     Cvt(HCvt, Box<HTerm>),
+    WideRel(HWideRel, HWideOperand, HWideOperand),
 }
 
 pub enum HCvt { WrapI64, ExtendS, ExtendU }
@@ -33,6 +34,8 @@ pub enum HAssert {
     TermEq(HTerm, HTerm), HasType(HTerm, HNumType), Defined(HTerm),
     AppOk(HFnRef, Vec<HTerm>),
     All(Box<HAssert>),
+    WideDef(Box<HWideDef>),
+    WideDiv(Box<HWideDiv>),
 }
 ```
 
@@ -49,6 +52,25 @@ pub struct HSpecEntry { pub fn_symbol: HFnRef, pub hassert: HAssert, pub kind: S
 ```
 
 The metadata rides only on the reachability kinds — a `Forall` entry *cannot* carry stray reachability fields, keeping the ill-formed combination unrepresentable. `entry_arity` is the source parameter count of the retained function (the hidden choice suffix begins after it) and `visible_locs` the producer-declared source-visible frame slots `ValidUniqueSpec` compares exits through; both are carried on the wire rather than re-derived downstream, and `wasm-to-v` cross-checks them against the located function.
+
+### 128-bit values
+
+A `u128` or `i128` value is two `i64` words, and the three appended variants state facts about it in wasm-verifier's 128-bit vocabulary (`theories/Wide.v`), which is built from `term` and `hassert` rather than added to them:
+
+```rust
+pub enum HWideOperand {
+    Pair(Box<HTerm>, Box<HTerm>),          // (lo, hi)
+    Const(HWideBits),                      // W_const
+    Ext { signed: bool, of: Box<HTerm> },  // W_ext SX_S|SX_U, an i64 term
+    Ext32 { signed: bool, of: Box<HTerm> },// W_ext32, an i32 term
+}
+pub struct HWideDef { pub op: HWideOp, pub a: HWideOperand, pub b: HWideOperand, pub out: HWidePair }
+pub enum HWideDiv {
+    DivU { n, d, q }, RemU { n, d, q, r }, DivS { n, d, q }, RemS { n, d, m, r },
+}
+```
+
+`WideRel` is `W_rel`, an `i32` truth term; `HAssert::wide_holds` and `wide_fails` wrap it in the `nz`/`eqz` shapes the printer writes as `W_true`/`W_false`, which are those shapes by definition. `WideDef` is `W_def`: the `out` pair is the operator's result. `WideDiv`'s four forms are `W_div_u`, `W_rem_u`, `W_div_s` and `W_rem_s`, and a signed remainder takes `m`, the quotient's unsigned magnitude, where the others take the quotient. An operand is never an arithmetic term — every 128-bit result is a pair pinned by a `WideDef` or a `WideDiv` — so the IR has no node for the library's pair arithmetic. `HWideBits` stores a constant as two `u64` words because a `u128` field would raise `HTerm`'s alignment, and every recursive frame with it.
 
 ### Deliberate deviations
 

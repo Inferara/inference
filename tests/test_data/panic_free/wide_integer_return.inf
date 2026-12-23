@@ -1,0 +1,3 @@
+// An `i128` result: WebAssembly 1.0 returns at most one value, so the two
+// words of a 128-bit result leave through a hidden result pointer.
+pub fn f() -> i128 { return 7; }

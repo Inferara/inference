@@ -9,7 +9,7 @@ that consumes the generated `.v` files.
 
 The consumer is wasm-verifier (a private Inferara repository; this
 document is the authoritative, in-repo statement of the contract —
-verified against wasm-verifier commit `2b7d50d`, and the vendored
+verified against wasm-verifier commit `e090e82`, and the vendored
 signature stub in `rocq-stub/` type-checks the emittable subset of it
 locally), built on **vanilla WasmCert-Coq v2.2.0** at commit `0fd83fa`
 — not the `WasmCert-Coq-Essence` fork this crate previously targeted.
@@ -80,10 +80,15 @@ collapsed:
    other raw byte may be spliced into or rewritten in the proof companion.
 
 Inference pins the independent companions, manifest, discharger, and Docker
-adapters at wasm-verifier B (`2b7d50ded99e3b74bba7fc288bd6e05ab0c367aa`), which
-certifies all nine cases: twenty-one proved endpoints and the false fixture's
-refuted one. `unique-blocks` and `unique-reach` reached that state through a
-fourth A -> B -> C round, the same one `linked-extern` and `overflow` took
+adapters at wasm-verifier `e090e8240485308db62d808d66161de9a9925c5d`. That
+revision adds [the 128-bit vocabulary](#the-128-bit-vocabulary), its
+discharge lemmas and the specifications of the four synthesized 128-bit
+routines on top of verifier B, an earlier pin, which certified all nine cases:
+twenty-one proved endpoints and the false fixture's refuted one. Between the
+two revisions the discharge companions and adapters change only in the
+Inference revision they name and in the count of compiled library objects
+the runner expects; no case was re-proved for the bump. `unique-blocks` and
+`unique-reach` reached B's state through a fourth A -> B -> C round, the same one `linked-extern` and `overflow` took
 before them: this repository published the artifacts first (A), B proved them
 against those exact bytes and admitted them to its manifest, and the pin bump
 to B is the C that lets the configured lane require the nine-case marker and
@@ -247,7 +252,18 @@ reachability predicates live in wasm-verifier's `theories/Exists.v` and
 a forall-only module names nothing from it. (Coq's standard `List` also
 exports an inductive named `Exists`; the two occupy separate namespaces
 — one is a module, the other a term — and no emitted term spells bare
-`Exists`, so the combination is unambiguous.) And a module carrying at
+`Exists`, so the combination is unambiguous.) The same import gains a
+trailing ` Wide`, after ` Exists` when both apply —
+
+```coq
+From WasmVerifier Require Import Assertions Verifier Exists Wide.
+```
+
+— exactly when some obligation of the module states a fact about a
+`u128` or `i128` value, because the 128-bit vocabulary (see "The 128-bit
+vocabulary" below) lives in wasm-verifier's `theories/Wide.v` and the
+files it re-exports, and an obligation over 64-bit and narrower values
+names nothing from it. And a module carrying at
 least one data segment also emits
 
 ```coq
@@ -394,6 +410,117 @@ index-oriented `ValidSpec` should look for `ValidSpecFI` instead.
 `.v` imports no mathcomp and spells the payload types `list hassert` and
 `list reachability_spec` directly — definitionally identical,
 syntactically plain standard-library `list`.
+
+### The 128-bit vocabulary
+
+A `u128` or `i128` value occupies two `i64` words in a frame, and an
+obligation states facts about it through wasm-verifier's 128-bit
+vocabulary: definitions over the existing `term` and `hassert`, so the
+`hassert` grammar and every judgment above are unchanged. The library
+splits the vocabulary across `theories/WideWords.v`, `WideTerms.v`,
+`WideDivision.v` and `Wide.v`, each re-exporting the one before;
+`Require Import Wide` brings all of it into scope, and that import is
+the one the preamble adds.
+
+A 128-bit value is a `wterm`, the pair of its low and its high half in
+that order, `Definition wterm : Type := (term * term)%type`. The emitter
+writes a pair with the `( , )` notation, `(lo, hi)`, and every pair it
+writes is a pair of `i64` terms: a value read from a frame is its two
+slots, and a value an obligation quantifies is two logical variables,
+each under its own `HA_has_type … T_i64` guard. The names an obligation
+can spell, with their arities:
+
+| Name | Type | What it is |
+| --- | --- | --- |
+| `wterm` | `Type` | `(term * term)`, low half first |
+| `wbinop` | inductive: `WB_add`, `WB_sub`, `WB_mul`, `WB_and`, `WB_or`, `WB_xor` | an operator a `W_def` defines a result by |
+| `wrelop` | inductive: `WR_eq`, `WR_ne`, `WR_ltu`, `WR_leu`, `WR_gtu`, `WR_geu`, `WR_lts`, `WR_les`, `WR_gts`, `WR_ges` | a comparison |
+| `W_const` | `Z -> wterm` | a constant, its value modulo 2^128 |
+| `W_ext` | `sx -> term -> wterm` | an `i64` term zero- (`SX_U`) or sign-extended (`SX_S`) |
+| `W_ext32` | `sx -> term -> wterm` | the same for an `i32` term |
+| `W_rel` | `wrelop -> wterm -> wterm -> term` | a comparison as an `i32` truth term |
+| `W_true`, `W_false` | `term -> hassert` | that truth term is non-zero, zero |
+| `W_def` | `wbinop -> wterm -> wterm -> wterm -> hassert` | the last pair is the operator's result |
+| `W_div_u`, `W_div_s` | `wterm -> wterm -> wterm -> hassert` | `n d q`: `q` is the quotient |
+| `W_rem_u` | `wterm -> wterm -> wterm -> wterm -> hassert` | `n d q r`: `r` is the remainder, `q` the quotient |
+| `W_rem_s` | `wterm -> wterm -> wterm -> wterm -> hassert` | `n d m r`: `r` is the remainder, `m` the quotient's unsigned magnitude |
+
+`W_const` is printed with the unsigned value of the constant's bits, so
+`-1 : i128` is `W_const 340282366920938463463374607431768211455`: the
+library reduces the argument modulo 2^128 either way, and an unsigned
+numeral reads the same in both halves. `W_true t` is by definition
+`HA_not (term_eq t i32z)` and `W_false t` is `term_eq t i32z`; the
+emitter writes them by name around a `W_rel`, because the library's
+automation recognizes the names.
+
+An operand of a comparison, a `W_def` or a division form is a pair, a
+`W_const`, a `W_ext` or a `W_ext32` — never the pair arithmetic `W_add`
+and its siblings that the library also defines. Every arithmetic result
+is a fresh pair pinned to its operands by a `W_def` or a division form,
+so the obligation names the operation once and every later use reads
+the pair.
+
+How the translator reaches that shape, in a `forall`-bodied spec
+function (the only kind that admits a 128-bit value):
+
+- **Introduction.** A 128-bit parameter or `let x: u128 = @` takes two
+  slots, low half first, assumed together as
+  `HA_and (HA_has_type (T_local lo) T_i64) (HA_has_type (T_local hi) T_i64)`
+  in the claim's antecedent — a top-level 128-bit parameter is two
+  `T_local` slots under an `Himpl` typing guard, the same encoding a
+  narrow parameter has; in a nested `forall` block it is
+  `Hall (Hall (Himpl (HA_and (HA_has_type (T_lvar 1) T_i64) (HA_has_type (T_lvar 0) T_i64)) …))`,
+  and in an existential position
+  `HA_ex (HA_and (HA_has_type (T_lvar 0) T_i64) (HA_ex (HA_and (HA_has_type (T_lvar 0) T_i64) …)))`.
+  A 128-bit field or element of an aggregate introduction is two leaves
+  the same way, and counts as two toward the leaf budget.
+- **Witness pairs.** A pinned result is an existential pair typed
+  exactly as an existential introduction is, its definition the first
+  conjunct inside the inner binder:
+  `HA_ex (HA_and (HA_has_type (T_lvar 0) T_i64) (HA_ex (HA_and (HA_has_type (T_lvar 0) T_i64) (HA_and (W_def WB_add a b (T_lvar 1, T_lvar 0)) …))))`.
+  A remainder takes two pairs, four binders, the co-witness pair first.
+  The definition and every typing guard of a pair are kept as soon as
+  the claim reads either half, and dropped together otherwise; a
+  definition the right operand of `&&`/`||` introduces moves into the
+  arm that evaluates it, its typing guards staying at the binders.
+- **Operators.** `+ - * & | ^` are `W_def WB_*`; `-x` is
+  `W_def WB_sub (W_const 0) x`, `~x` is `W_def WB_xor x (W_const 2^128 - 1)`,
+  and both fold over a constant. `/` is `W_div_u`/`W_div_s`, `%` is
+  `W_rem_u`/`W_rem_s`, by the type's signedness. All wrap modulo 2^128.
+- **Comparisons.** `W_true (W_rel WR_* a b)` in a claim and in term
+  position, `W_false` where a comparison is negated or an `if`'s `else`
+  arm is guarded; the signed relations for `i128`, the unsigned ones
+  for `u128`. An `==` in a pinning position (an existential `@`'s
+  witness, an `assume`) is instead `term_eq` of each half, as a one-word
+  `==` there is `term_eq` — unless an operand reads a term that can fail
+  to denote (an extension of a division, an application): two conjuncts
+  are refuted as soon as one is, so there it stays the one `W_rel WR_eq`
+  atom, which keeps the failure inside it.
+- **Conversions.** To 128 bits, `W_ext` of an `i64`-class operand or
+  `W_ext32` of an `i32`-class one, `SX_S` or `SX_U` by the operand's
+  signedness; between `u128` and `i128`, the same pair. From 128 bits,
+  the low half of the operand's pair, then the 64-bit source's
+  conversion.
+- **Calls.** A 128-bit argument of a `T_app` or `HA_app_ok` is two
+  terms, low half first, so the application's arity is the callee's
+  WebAssembly arity; a constant or an extension is spelled as its two
+  closed terms. A call whose result is 128-bit is refused (`P005`): the
+  callee returns it through a result pointer no application names.
+- **Refused.** A 128-bit `<<` or `>>` (`P002`: no shift in the
+  vocabulary); any 128-bit value in an `exists`/`unique`-bodied spec
+  function (`P004`, once per body: the frame a run reaches holds it as
+  two locals reachability translation does not represent); a 128-bit
+  value in a one-word position (`P004`); and the two negative positions.
+  A witness pair is `HA_ex w. (def ∧ rest)`, sound in an antecedent only
+  when `def` denotes on every typed input: where it does not, a `rest`
+  false of every witness refutes the group, and the antecedent rules
+  the input out instead of being undefined there. So inside a universal
+  `assume` a 128-bit `/` or `%`, and any 128-bit operator over an
+  operand that can fail to denote (a division, an application), is
+  refused (`P002`); a total `W_def` and a comparison, which pins
+  nothing, are not. A `unique` block is read a second time as the
+  premise every rival satisfies, and any 128-bit expression in one is
+  refused (`P004`, once per block).
 
 ### mathcomp consumers
 
@@ -1619,10 +1746,10 @@ where a specification claimed it.
 
 ### `BI_unreachable` is overloaded
 
-Code generation emits it from six sites carrying seven roles (the
+Code generation emits it from seven sites carrying eight roles (the
 `assert` lowering serves two, one executable and one specificational);
-five of the sites are in `core/wasm-codegen/src/compiler.rs` and the
-sixth in `core/wasm-codegen/src/overflow_guard.rs`:
+six of the sites are in `core/wasm-codegen/src/compiler.rs` and the
+seventh in `core/wasm-codegen/src/overflow_guard.rs`:
 
 | Emitter | Role | When it is reached |
 | --- | --- | --- |
@@ -1631,8 +1758,9 @@ sixth in `core/wasm-codegen/src/overflow_guard.rs`:
 | `lower_assert_statement` inside a retained `exists`/`unique` body | A reachability filter: the body's `assert`s and those of its `assume` blocks compile to trap-on-false, and the judgment counts only choice vectors that reduce normally | On exactly the choice vectors the specification filters out — the mechanism its obligation is built on |
 | `emit_bounds_check_guard` | `index >=u length`, before a dynamic array element's offset multiply. Emitted in **both** modes; a build under the `omit-proven` bounds-check policy omits it, in both, at an access analysis proved in bounds | Only on an out-of-range index |
 | `emit_narrow_div_overflow_guard` | Signed `i8`/`i16` division at the one quotient the narrow width cannot hold. Emitted in **both** modes, and never was mode-gated | Only at `MIN / -1` |
+| `lower_wide_divmod`, through `emit_wide_site_trap` | A `u128`/`i128` `/` or `%`, which no WebAssembly instruction traps for: a zero divisor, and for a signed `/` the one quotient the type cannot hold. Checked before the call to the divide routine, which itself never traps. Emitted in **both** modes and governed by neither arithmetic mode | Only at a zero divisor or at `i128::MIN / -1` |
 | `emit_entry_enum_tag_guard` | An exported entry's `enum` parameter carrying a tag outside the declared variant range — a host may pass any `i32` | Only on an out-of-range host argument; on *every* call for a variantless enum, which is uninhabited |
-| `overflow_guard::emit` | A source-level `+`, `-`, `*` or unary `-` at a result the operand type cannot hold — every one of them the source did not write inside a `wrapping(...)`. Emitted in **both** modes | Only on an operand pair whose true result leaves the type |
+| `overflow_guard::emit` | A source-level `+`, `-`, `*` or unary `-` at a result the operand type cannot hold, or an `as` conversion at a value the target type cannot hold — every one of them the source did not write inside a `wrapping(...)`. Emitted in **both** modes | Only on operands whose true result leaves the type |
 
 A blanket "no reachable `BI_unreachable`" component on a module-level
 judgment would therefore be **false by construction** for programs the
@@ -1641,7 +1769,7 @@ way of stating a runtime precondition — unusable in proof mode, and it
 would falsify every reachability obligation at once, since a retained
 body traps on precisely the vectors its filters reject.
 
-The last four rows are the opposite case: a *conditional* trap whose
+The last five rows are the opposite case: a *conditional* trap whose
 condition is a property worth proving. Those are what an obligation can
 usefully range over — but only an obligation that reduces the body, and
 only at the arguments some specification actually named.
@@ -2029,6 +2157,53 @@ that ships, which is the exact failure `verified = deployed` exists to
 prevent. Rejecting at code generation is also the only place the shape
 can be caught, since the `coqc` gate type-checks admitted skeletons and
 therefore establishes type-checking, never truth.
+
+## Synthesized 128-bit routines
+
+A module that applies `*`, `/` or `%` to a `u128` or `i128` carries the routine
+that implements it, after every function derived from the source:
+`__inf_mul128_u`, `__inf_mul128_s`, `__inf_divmod128_u`, `__inf_divmod128_s`,
+in that order, each only when used. In the `.v` they are ordinary
+`module_func` definitions named `f_inf_mul128_u` and so on, listed last in
+`mod_funcs`.
+
+A routine's locals and instructions are the same in every module: it uses its
+own locals only, and holds no call, no global access and no function index.
+Only its `modfunc_type` index varies, with the module's type section. That is
+what lets a proof about a routine be written once.
+
+For the two multiply routines that proof is wasm-verifier's
+`theories/WideMul.v`, stated over the bodies in `theories/WideMulRoutines.v`.
+The specification:
+given 16 accessible bytes at the `out` address, the routine does not trap,
+stores the product wrapped to 128 bits at `out` (low word at `+0`), returns `1`
+exactly when the mathematical product is outside the type's range, and leaves
+every other byte and every global unchanged. The bodies those statements read
+are committed here as `tests/test_data/rocq/wide_mul_routines.v`, and
+`the_multiply_routines_print_the_bodies_their_specifications_read`
+(`tests/src/codegen/wasm/wide_runtime.rs`) fails when either routine prints
+anything else. The other half of the link is
+`routine_bodies_match_wasm_verifier_at_the_pinned_revision`
+(`tests/src/rocq_stub_drift.rs`), which compares the committed bodies with
+the wasm-verifier definitions at the revision `wasm-verifier-pin.txt` names,
+wherever a checkout exists. A change to a multiply routine is therefore a
+change to this contract: the committed bodies, the wasm-verifier definitions
+and the pin move with it.
+
+The two divide routines have the same arrangement: wasm-verifier's
+`theories/WideDiv.v`, stated over the bodies in `theories/WideDivRoutines.v`.
+The specification: given 32
+accessible bytes at the `out` address, the routine does not trap for any
+operands, a zero divisor included, and leaves every byte outside those 32 and
+every global unchanged; when the divisor is not zero it stores the quotient at
+`out` and the remainder at `out + 16`, truncating toward zero for the signed
+routine, whose `MIN / -1` quotient is the wrapped `MIN` with remainder `0`.
+Nothing is stated about the stored words when the divisor is zero. The
+statements take the two remainder locals at zero, as a call leaves every
+declared local: both bodies read them before writing them. The bodies are
+committed as `tests/test_data/rocq/wide_div_routines.v` and checked by
+`the_divide_routines_print_the_bodies_their_specifications_read`, and the
+same drift test holds them to the wasm-verifier definitions.
 
 ## Custom WASM sections
 

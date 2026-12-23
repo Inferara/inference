@@ -19,12 +19,13 @@
 //! expected of the whole shift is what fixes the width (`let x: i64 = 1 << 64;`
 //! is out of range, `1 << 40` is not). Reading the width from the recorded
 //! operand type — rather than assuming 32 — is what makes that automatic.
-//! Unparseable or out-of-`i128`-range literals are left to A022, which owns that
-//! diagnostic; this rule skips them to avoid double-reporting.
+//! This rule skips only the literals it cannot read, unparseable ones and those
+//! beyond the 128-bit range; A022 owns those.
 
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{ExprId, NodeId};
 use inference_ast::nodes::{Expr, OperatorKind, UnaryOperatorKind};
+use inference_type_checker::ConstInt;
 use inference_type_checker::type_info::{NumberType, TypeInfoKind};
 use inference_type_checker::typed_context::TypedContext;
 
@@ -78,7 +79,7 @@ fn check_shift_count(
         return;
     };
     let (type_name, width) = name_and_bit_width(*number_type);
-    if count < 0 || count >= i128::from(width) {
+    if count.is_negative() || count >= ConstInt::from(width) {
         errors.push(LabeledDiagnostic::new(
             module_path.to_vec(),
             AnalysisDiagnostic::ShiftCountOutOfRange {
@@ -96,15 +97,15 @@ fn check_shift_count(
 /// Strips any number of parenthesization layers, then accepts a bare number
 /// literal (a non-negative count) or a `Neg`-prefixed number literal (a negative
 /// count). Returns `None` for dynamic counts and for literals that do not parse
-/// as `i128` (A022 owns those).
-fn literal_shift_count(arena: &AstArena, right: ExprId) -> Option<i128> {
+/// as a [`ConstInt`] (A022 owns those).
+fn literal_shift_count(arena: &AstArena, right: ExprId) -> Option<ConstInt> {
     match &arena[arena.peel_transparent(right)].kind {
-        Expr::NumberLiteral { value } => value.parse::<i128>().ok(),
+        Expr::NumberLiteral { value } => ConstInt::parse(value),
         Expr::PrefixUnary {
             expr,
             op: UnaryOperatorKind::Neg,
         } => match &arena[arena.peel_transparent(*expr)].kind {
-            Expr::NumberLiteral { value } => value.parse::<i128>().ok().map(|v| -v),
+            Expr::NumberLiteral { value } => ConstInt::parse(value).map(|v| -v),
             _ => None,
         },
         _ => None,
@@ -121,5 +122,7 @@ fn name_and_bit_width(number_type: NumberType) -> (&'static str, u32) {
         NumberType::U32 => ("u32", 32),
         NumberType::I64 => ("i64", 64),
         NumberType::U64 => ("u64", 64),
+        NumberType::I128 => ("i128", 128),
+        NumberType::U128 => ("u128", 128),
     }
 }

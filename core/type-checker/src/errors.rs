@@ -90,6 +90,7 @@ use std::fmt::{self, Display, Formatter};
 use inference_ast::nodes::{ArithMode, Location, OperatorKind, UnaryOperatorKind};
 use thiserror::Error;
 
+use crate::const_int::ConstInt;
 use crate::type_info::{CastKind, NumberType, TypeInfo, TypeInfoKind};
 
 /// The note a [`TypeCheckError::InvalidCast`] carries, with its leading line
@@ -449,10 +450,11 @@ pub enum ConstEvalFailure {
     /// A literal whose value does not fit the type it is written at.
     LiteralOutOfRange { literal: String, number: NumberType },
     /// A checked `+`, `-`, `*` or unary `-` whose exact result does not fit its
-    /// type. `op` is the operator as written.
+    /// type. `op` is the operator as written; `exact` is `None` when the exact
+    /// result is beyond the 128-bit range.
     Overflow {
         op: &'static str,
-        exact: i128,
+        exact: Option<ConstInt>,
         number: NumberType,
     },
     /// A `/` or `%` whose divisor is zero.
@@ -463,14 +465,14 @@ pub enum ConstEvalFailure {
     /// A `<<` or `>>` whose count is not below the operand's bit width.
     ShiftCountOutOfRange {
         op: &'static str,
-        count: i128,
+        count: ConstInt,
         number: NumberType,
     },
     /// An index past the end of the constant array it reads.
-    IndexOutOfBounds { index: i128, length: u32 },
+    IndexOutOfBounds { index: ConstInt, length: u32 },
     /// A checked narrowing `as` whose operand's value does not fit the target
     /// type `to`.
-    CastOutOfRange { value: i128, to: NumberType },
+    CastOutOfRange { value: ConstInt, to: NumberType },
 }
 
 impl Display for ConstEvalFailure {
@@ -488,6 +490,10 @@ impl Display for ConstEvalFailure {
             }
             ConstEvalFailure::Overflow { op, exact, number } => {
                 let range = number.range();
+                let exact = match exact {
+                    Some(exact) => exact.to_string(),
+                    None => String::from("a value beyond the 128-bit range"),
+                };
                 write!(
                     f,
                     "`{op}` produces {exact}, which does not fit `{}` ({}..={}); write \
@@ -524,7 +530,7 @@ impl Display for ConstEvalFailure {
                     range.start(),
                     range.end(),
                     to.bits(),
-                    to.wrap(*value),
+                    value.wrap_into(*to),
                     ty = to.as_str()
                 )
             }
@@ -706,7 +712,8 @@ pub enum TypeCheckError {
     /// one, names what to write instead (see [`invalid_cast_note`]).
     #[error(
         "{location}: cannot convert `{from}` to `{to}` with `as`; `as` converts only between the \
-         integer types (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`){note}",
+         integer types (`i8`, `i16`, `i32`, `i64`, `i128`, `u8`, `u16`, `u32`, `u64`, \
+         `u128`){note}",
         note = invalid_cast_note(.from, .to)
     )]
     InvalidCast {
@@ -2068,24 +2075,57 @@ mod tests {
         );
     }
 
+    /// The pairs that had no common type until `i128` existed: one signed and
+    /// one 64-bit unsigned operand now meet at `i128`.
     #[test]
-    fn display_binary_operand_type_mismatch_with_no_common_type() {
+    fn display_binary_operand_type_mismatch_with_i128_as_the_common_type() {
         assert_eq!(
             mismatch(number(NumberType::I64), number(NumberType::U64)),
             "1:5: cannot apply operator `Mul` to operands of different types: `i64` and `u64`\n\
-             note: Inference has no implicit widening, and no integer type holds every value of \
-             both `i64` and `u64`; decide which type the operation belongs to and convert the \
-             other operand with `as`, which traps if the value does not fit (write \
-             `wrapping(... as T)` to keep the low bits instead)"
+             note: Inference has no implicit widening, and neither `i64` nor `u64` holds every \
+             value of the other; convert both operands with `as i128`, which holds every value \
+             of both"
         );
         assert_eq!(
             mismatch(number(NumberType::U64), number(NumberType::I8)),
             "1:5: cannot apply operator `Mul` to operands of different types: `u64` and `i8`\n\
-             note: Inference has no implicit widening, and no integer type holds every value of \
-             both `u64` and `i8`; decide which type the operation belongs to and convert the \
-             other operand with `as`, which traps if the value does not fit (write \
-             `wrapping(... as T)` to keep the low bits instead)"
+             note: Inference has no implicit widening, and neither `u64` nor `i8` holds every \
+             value of the other; convert both operands with `as i128`, which holds every value \
+             of both"
         );
+    }
+
+    /// `u128` and any signed type have no common type: nothing holds both
+    /// `u128::MAX` and a negative value.
+    #[test]
+    fn display_binary_operand_type_mismatch_with_no_common_type() {
+        let note = |a: &str, b: &str| {
+            format!(
+                "note: Inference has no implicit widening, and no integer type holds every value \
+                 of both `{a}` and `{b}`; decide which type the operation belongs to and convert \
+                 the other operand with `as`, which traps if the value does not fit (write \
+                 `wrapping(... as T)` to keep the low bits instead)"
+            )
+        };
+        for signed in [NumberType::I8, NumberType::I64, NumberType::I128] {
+            let s = signed.as_str();
+            assert_eq!(
+                mismatch(number(NumberType::U128), number(signed)),
+                format!(
+                    "1:5: cannot apply operator `Mul` to operands of different types: `u128` and \
+                     `{s}`\n{}",
+                    note("u128", s)
+                )
+            );
+            assert_eq!(
+                mismatch(number(signed), number(NumberType::U128)),
+                format!(
+                    "1:5: cannot apply operator `Mul` to operands of different types: `{s}` and \
+                     `u128`\n{}",
+                    note(s, "u128")
+                )
+            );
+        }
     }
 
     #[test]
@@ -2114,7 +2154,8 @@ mod tests {
     }
 
     const INVALID_CAST_HEAD: &str = "`as` converts only between the integer types (`i8`, \
-                                     `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`)";
+                                     `i16`, `i32`, `i64`, `i128`, `u8`, `u16`, `u32`, `u64`, \
+                                     `u128`)";
 
     #[test]
     fn display_invalid_cast_of_a_bool_operand() {
@@ -2247,7 +2288,7 @@ mod tests {
                  mean",
             ),
         ] {
-            let failure = ConstEvalFailure::CastOutOfRange { value, to };
+            let failure = ConstEvalFailure::CastOutOfRange { value: value.into(), to };
             assert_eq!(failure.to_string(), expected);
             let err = TypeCheckError::ConstEvaluationFailed {
                 name: String::from("B"),
@@ -2257,6 +2298,43 @@ mod tests {
             assert_eq!(
                 err.to_string(),
                 format!("1:5: `const B` cannot be computed: {expected}")
+            );
+        }
+    }
+
+    /// An overflow whose exact result has a figure quotes it; one whose exact
+    /// result is beyond the 128-bit range says so instead of quoting a number.
+    /// No width the language has today reaches the second arm, so its wording
+    /// is pinned here.
+    #[test]
+    fn display_const_evaluation_overflow_with_and_without_an_exact_result() {
+        for (exact, expected) in [
+            (
+                Some(ConstInt::from(256)),
+                "`+` produces 256, which does not fit `u8` (0..=255); write `wrapping(...)` \
+                 around it if the two's-complement wrap is the value you mean",
+            ),
+            (
+                None,
+                "`+` produces a value beyond the 128-bit range, which does not fit `u8` \
+                 (0..=255); write `wrapping(...)` around it if the two's-complement wrap is the \
+                 value you mean",
+            ),
+        ] {
+            let failure = ConstEvalFailure::Overflow {
+                op: "+",
+                exact,
+                number: NumberType::U8,
+            };
+            assert_eq!(failure.to_string(), expected);
+            let err = TypeCheckError::ConstEvaluationFailed {
+                name: String::from("C"),
+                reason: failure,
+                location: test_location(),
+            };
+            assert_eq!(
+                err.to_string(),
+                format!("1:5: `const C` cannot be computed: {expected}")
             );
         }
     }

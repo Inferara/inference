@@ -1,0 +1,3 @@
+// A `u128` quotient by the literal `0`: the type checker reports the division by
+// zero before analysis or code generation run.
+pub fn f(x: u128) -> u128 { return x / 0; }

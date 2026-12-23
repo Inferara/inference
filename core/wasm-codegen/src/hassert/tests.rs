@@ -12,8 +12,8 @@
 use inference_ast::arena::AstArena;
 use inference_ast::nodes::ArithMode;
 use inference_hassert::{
-    HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HSpecMap, HTerm, ReachMeta,
-    SpecKind,
+    HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HSpecMap, HTerm, HWideOperand,
+    HWideRel, ReachMeta, SpecKind,
 };
 use inference_type_checker::TypeCheckerBuilder;
 use inference_type_checker::typed_context::TypedContext;
@@ -177,6 +177,16 @@ fn applied_symbols(a: &HAssert) -> Vec<String> {
                     walk_term(arg, acc);
                 }
             }
+            HAssert::WideDef(def) => {
+                for t in def.terms() {
+                    walk_term(t, acc);
+                }
+            }
+            HAssert::WideDiv(form) => {
+                for t in form.terms() {
+                    walk_term(t, acc);
+                }
+            }
         }
     }
     fn walk_term(t: &HTerm, acc: &mut Vec<String>) {
@@ -193,6 +203,11 @@ fn applied_symbols(a: &HAssert) -> Vec<String> {
                 walk_term(r, acc);
             }
             HTerm::Cvt(_, operand) => walk_term(operand, acc),
+            HTerm::WideRel(_, a, b) => {
+                for t in a.terms().chain(b.terms()) {
+                    walk_term(t, acc);
+                }
+            }
         }
     }
     let mut acc = Vec::new();
@@ -2033,6 +2048,16 @@ fn unguarded_reads(assertion: &HAssert, guarded: &[u32], out: &mut Vec<u32>) {
                 unguarded_term_reads(arg, guarded, out);
             }
         }
+        HAssert::WideDef(def) => {
+            for t in def.terms() {
+                unguarded_term_reads(t, guarded, out);
+            }
+        }
+        HAssert::WideDiv(form) => {
+            for t in form.terms() {
+                unguarded_term_reads(t, guarded, out);
+            }
+        }
     }
 }
 
@@ -2050,6 +2075,11 @@ fn unguarded_term_reads(term: &HTerm, guarded: &[u32], out: &mut Vec<u32>) {
             unguarded_term_reads(r, guarded, out);
         }
         HTerm::Cvt(_, operand) => unguarded_term_reads(operand, guarded, out),
+        HTerm::WideRel(_, a, b) => {
+            for t in a.terms().chain(b.terms()) {
+                unguarded_term_reads(t, guarded, out);
+            }
+        }
     }
 }
 
@@ -3100,7 +3130,9 @@ fn assert_no_typing_guards(h: &HAssert) {
         | HAssert::False
         | HAssert::TermEq(_, _)
         | HAssert::AppOk(_, _)
-        | HAssert::Defined(_) => {}
+        | HAssert::Defined(_)
+        | HAssert::WideDef(_)
+        | HAssert::WideDiv(_) => {}
         HAssert::HasType(t, ty) => {
             panic!(
                 "a reachability payload must carry no typing guard, found HasType({t:?}, {ty:?})"
@@ -5646,7 +5678,9 @@ fn binder_counts(a: &HAssert) -> (usize, usize) {
         | HAssert::TermEq(..)
         | HAssert::HasType(..)
         | HAssert::Defined(..)
-        | HAssert::AppOk(..) => (0, 0),
+        | HAssert::AppOk(..)
+        | HAssert::WideDef(..)
+        | HAssert::WideDiv(..) => (0, 0),
         HAssert::Not(x) => binder_counts(x),
         HAssert::Ex(x) => {
             let (e, u) = binder_counts(x);
@@ -7631,7 +7665,7 @@ fn no_reachability_fixture_reaches_an_overflow_guard() {
          failure rather than a narrowing"
     );
     assert_eq!(
-        examined, 52,
+        examined, 55,
         "the corpus this sweep examines is pinned; a fixture added to it belongs in this count"
     );
     assert_eq!(
@@ -7754,7 +7788,9 @@ fn p017_on_a_conversion_under_checked_names_the_annotation() {
 
 // ----- 21. `as` conversions -------------------------------------------------
 
-/// The eight integer types a conversion is written between.
+/// The eight one-word integer types a conversion here is written between; a
+/// conversion with a 128-bit side is a `W_ext`/`W_ext32` operand or the low
+/// half of a pair, and is exercised in the `wide` module.
 const INTEGER_TYPES: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
 
 /// The values `ty` holds, as an inclusive range of mathematical integers.
@@ -8176,7 +8212,53 @@ fn eval_term(term: &HTerm, slot0: Word) -> Word {
             (HCvt::ExtendU, Word::I32(v)) => Word::I64(i64::from(v as u32)),
             (op, word) => panic!("ill-typed conversion {op:?} of {word:?}"),
         },
+        HTerm::WideRel(op, a, b) => {
+            let (a, b) = (eval_wide_operand(a, slot0), eval_wide_operand(b, slot0));
+            let (signed, unsigned) = (a.cast_signed().cmp(&b.cast_signed()), a.cmp(&b));
+            Word::I32(i32::from(match op {
+                HWideRel::Eq => unsigned.is_eq(),
+                HWideRel::Ne => unsigned.is_ne(),
+                HWideRel::LtU => unsigned.is_lt(),
+                HWideRel::LeU => unsigned.is_le(),
+                HWideRel::GtU => unsigned.is_gt(),
+                HWideRel::GeU => unsigned.is_ge(),
+                HWideRel::LtS => signed.is_lt(),
+                HWideRel::LeS => signed.is_le(),
+                HWideRel::GtS => signed.is_gt(),
+                HWideRel::GeS => signed.is_ge(),
+            }))
+        }
         other => panic!("the evaluator has no {other:?}"),
+    }
+}
+
+/// The bits of a 128-bit operand at the verifier's `wden` reading: both halves
+/// of a pair must be `i64` words, as `HA_has_type … T_i64` guards them; an
+/// extension reads its operand at the class `W_ext` / `W_ext32` takes.
+fn eval_wide_operand(operand: &HWideOperand, slot0: Word) -> u128 {
+    let extend = |signed: bool, value: i64, unsigned: u64| {
+        if signed {
+            i128::from(value).cast_unsigned()
+        } else {
+            u128::from(unsigned)
+        }
+    };
+    match operand {
+        HWideOperand::Pair(lo, hi) => match (eval_term(lo, slot0), eval_term(hi, slot0)) {
+            (Word::I64(lo), Word::I64(hi)) => {
+                (u128::from(hi.cast_unsigned()) << 64) | u128::from(lo.cast_unsigned())
+            }
+            (lo, hi) => panic!("ill-typed 128-bit pair ({lo:?}, {hi:?})"),
+        },
+        HWideOperand::Const(bits) => bits.get(),
+        HWideOperand::Ext { signed, of } => match eval_term(of, slot0) {
+            Word::I64(v) => extend(*signed, v, v.cast_unsigned()),
+            word @ Word::I32(_) => panic!("`W_ext` of a non-i64 word {word:?}"),
+        },
+        HWideOperand::Ext32 { signed, of } => match eval_term(of, slot0) {
+            Word::I32(v) => extend(*signed, i64::from(v), u64::from(v.cast_unsigned())),
+            word @ Word::I64(_) => panic!("`W_ext32` of a non-i32 word {word:?}"),
+        },
     }
 }
 
@@ -8668,3 +8750,163 @@ fn p017_accepts_a_wrapping_conversion_without_changing_its_obligation() {
         }
     }
 }
+
+/// The diagnostics of `source`, which must have some.
+fn diagnostics_of(source: &str) -> Vec<String> {
+    let ctx = type_check(source);
+    let (_, diagnostics) = translate(&ctx);
+    assert!(!diagnostics.is_empty(), "expected diagnostics for: {source}");
+    diagnostics
+}
+
+/// The P004 refusal of a 128-bit value in an `exists`/`unique` body.
+fn wide_in_reach_refusal(ty: &str, article: &str, kind: &str) -> String {
+    format!(
+        "error[P004]: type `{ty}` cannot appear in {article} `{kind}`-quantified spec function \
+         yet: its obligation is checked against the frame a real run reaches, and a 128-bit \
+         value there is two machine words that reachability translation does not represent — \
+         tracked under issue #567; state the property in a `forall`-bodied spec function, where \
+         a 128-bit value is two quantified 64-bit leaves, or use 64-bit values in this body"
+    )
+}
+
+/// The P005 refusal of a call to `name`, whose result is the 128-bit `ty`.
+fn wide_result_call_refusal(name: &str, ty: &str) -> String {
+    format!(
+        "error[P005]: call to `{name}` cannot be used in a specification (it returns `{ty}` \
+         through a hidden result pointer, so no application can name its result — tracked under \
+         issue #568); write the callee's expression inline, or split the callee into two \
+         functions that return the low and high 64-bit halves and call those"
+    )
+}
+
+/// The P002 refusal of the 128-bit shift `op` at `ty`.
+fn wide_shift_refusal(op: &str, ty: &str) -> String {
+    format!(
+        "error[P002]: `{op}` on `{ty}` has no encoding in a specification term yet: a 128-bit \
+         shift moves bits across two machine words under a count masked to 0..=127, and the \
+         proof vocabulary has no shift for that pair — tracked under issue #568; for a constant \
+         count `k`, multiply by the literal 2^k instead of `<< k`, divide an unsigned value by \
+         2^k instead of `>> k`, or keep the low bits with `&` and a mask; for a variable count, \
+         move the shift into an executable function that returns a 64-bit result and call it"
+    )
+}
+
+/// Every position a `forall` body admits a 128-bit value in translates:
+/// parameters, draws, struct fields, array elements, constants, literals,
+/// conversions both ways, every non-shift operator, call arguments and the
+/// nested blocks.
+#[test]
+fn a_forall_body_translates_128_bit_values_in_every_position() {
+    for ty in ["u128", "i128"] {
+        let _ = ok(&format!(
+            "const K: {ty} = 5;\n\
+             const L: [{ty}; 2] = [1, 2];\n\
+             struct P {{ a: {ty}; b: i32; }}\n\
+             fn g(a: {ty}, b: i32) -> i32 {{ return b; }}\n\
+             spec S {{ fn f(x: {ty}, p: P, v: [{ty}; 2], y: i32) forall {{\n\
+               let d: {ty} = @;\n\
+               let w: [{ty}; 2] = @;\n\
+               assert(x + d - x * d == ((x & d) | (x ^ d)));\n\
+               assert(0 - x == ~x + 1);\n\
+               assert(p.a < v[1] || L[0] <= K || w[1] >= 0);\n\
+               assert(((x as i64) as {ty}) != (y as {ty}));\n\
+               assert(g(x, y) == g(@, y) && g(5, y) > g(K, y));\n\
+               if d != 0 {{ assert(x / d * d + x % d == x); }}\n\
+               exists {{ let e: {ty} = @; assert(e == x + 1); }}\n\
+               forall {{ let e: {ty} = @; assert(e - e == 0); }}\n\
+             }} }}"
+        ));
+    }
+}
+
+/// A value of a 128-bit type anywhere in an `exists`/`unique` body — a
+/// parameter, a draw, a conversion, a literal — is refused once, at the first
+/// occurrence, parameters before the body.
+#[test]
+fn p004_refuses_a_128_bit_value_in_a_reachability_body_once() {
+    let cases = [
+        ("spec S { fn f(x: u128) exists { assert(x == x); } }", "1:15", "u128", "exists"),
+        (
+            "spec S { fn f(x: i64) unique { let v: i128 = @; assert(v == (x as i128)); } }",
+            "1:46",
+            "i128",
+            "unique",
+        ),
+        (
+            "spec S { fn f(x: u64) exists { assert((x as u128) == 5); } }",
+            "1:39",
+            "u128",
+            "exists",
+        ),
+        (
+            "struct P { a: i128; }\nspec S { fn f(p: P) exists { assert(1 == 1); } }",
+            "2:15",
+            "i128",
+            "exists",
+        ),
+    ];
+    for (source, at, ty, kind) in cases {
+        let article = if kind == "exists" { "an" } else { "a" };
+        assert_eq!(
+            diagnostics_of(source),
+            [format!("{at}: {}", wide_in_reach_refusal(ty, article, kind))],
+            "{source}"
+        );
+    }
+}
+
+/// A 128-bit shift is refused with the rewrites that avoid it, at the shift,
+/// in either direction and at either signedness; its operands are not
+/// translated, so the refusal is the only diagnostic.
+#[test]
+fn p002_refuses_a_128_bit_shift() {
+    for (op, ty) in [("<<", "u128"), (">>", "i128")] {
+        let body = format!("spec S {{ fn f(x: {ty}) forall {{ assert((x {op} 3) == x); }} }}");
+        let at = body.find(&format!("x {op}")).expect("the shift") + 1;
+        assert_eq!(
+            diagnostics_of(&body),
+            [format!("1:{at}: {}", wide_shift_refusal(op, ty))],
+            "{body}"
+        );
+    }
+}
+
+/// A call whose result is 128-bit is refused at the callee's name, in a term
+/// and as a statement alike, by the term rule's own code; the statement form
+/// is counted by its mark, and the same statement at `i64` translates.
+#[test]
+fn p005_refuses_a_call_returning_a_128_bit_integer() {
+    for ty in ["u128", "i128"] {
+        let body = "spec S { fn f() forall { let n: i32 = @; g(n); assert(n == n); } }";
+        let source = format!("fn g(x: i32) -> {ty} {{ return 1; }}\n{body}");
+        let statement = {
+            cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 1);
+            diagnostics_of(&source)
+        };
+        let column = body.find("g(n);").expect("the call") + 1;
+        assert_eq!(statement, [format!("2:{column}: {}", wide_result_call_refusal("g", ty))]);
+
+        let body = "spec S { fn f() forall { let n: i32 = @; assert(g(n) == g(1)); } }";
+        let source = format!("fn g(x: i32) -> {ty} {{ return 1; }}\n{body}");
+        let term = {
+            cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 0);
+            diagnostics_of(&source)
+        };
+        let first = body.find("g(n)").expect("the first call") + 1;
+        let second = body.find("g(1)").expect("the second call") + 1;
+        assert_eq!(
+            term,
+            [
+                format!("2:{first}: {}", wide_result_call_refusal("g", ty)),
+                format!("2:{second}: {}", wide_result_call_refusal("g", ty)),
+            ]
+        );
+    }
+    cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 0);
+    let _ = ok("fn g(x: i32) -> i64 { return 1; }\n\
+                spec S { fn f() forall { let n: i32 = @; g(n); assert(n == n); } }");
+}
+
+
+mod wide;

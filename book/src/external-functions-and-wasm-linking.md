@@ -21,8 +21,9 @@ module. The declaration looks like an ordinary function signature without a body
 external fn sum(a: i32, b: i32) -> i32;
 ```
 
-Its parameter and return types may be any a function signature can name,
-including a struct or enum declared in another file, written the same way:
+Its parameter and return types may be any a function signature can name except
+one that holds a `u128` or `i128`, directly or inside a struct or an array (see
+[Current Restrictions](#current-restrictions)), including a struct or enum declared in another file, written the same way:
 `geo::Point` under `use geo;`, or `Point` under `use geo::{Point};`. A struct or
 an array reaches the foreign function as the `i32` address of the caller's
 value and an enum as its `i32` tag, so at the WebAssembly level
@@ -785,6 +786,13 @@ Tier-C support in a future release.
   flows through the codegen + link path. Only a call to an *unbound* bare
   `external fn` — one with no `use` binding — is rejected, since codegen emits no
   import for it and so cannot compile the call.
+- A declaration bound by a `use … from` clause cannot mention `u128` or `i128`
+  in a parameter or result, directly or inside a struct or an array. WebAssembly
+  has no 128-bit value type, so such a value would cross as two `i64` words and
+  the declaration cannot state which half comes first. A host binding, for
+  example, is refused with *"a `u128` parameter or result cannot appear in an
+  `external fn` signature: … pass it as two 64-bit halves and combine them with
+  `as` on the Inference side"*, tracked in issue #565.
 - Only one version of each logical module is resolved per build. Multi-version
   dependency resolution is deferred to a future manifest update.
 - A `mut` scalar parameter's argument is not checked by analysis rule A047: a

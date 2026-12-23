@@ -41,8 +41,9 @@ A `ValidSpec` payload is evaluated over valuations the judgment constrains in no
 every universally quantified variable states its own hypothesis and the claim sits under it
 as an antecedent. That hypothesis has two halves.
 
-The **class** the readouts ride in — `HA_has_type (T_local i) T_i32` or `T_i64`. Only `i64`
-and `u64` ride 64 bits; `bool`, every enum, and every sub-word integer ride `i32`.
+The **class** the readouts ride in — `HA_has_type (T_local i) T_i32` or `T_i64`. `i64` and
+`u64` ride one 64-bit word; `u128` and `i128` ride two, the low half first, each typed
+`T_i64`; `bool`, every enum, and every sub-word integer ride `i32`.
 
 The **value domain** the declaration admits, where that says more than the class does. A
 declared `u8` is not every `i32`: it is `0..255`, and left unsaid, a property true of every
@@ -61,6 +62,7 @@ over the same values.
 | `enum` with N ≥ 1 variants | `rem_u N` | `0..N-1` | `x <u N` |
 | `enum` with no variants | — | ∅ | **P015** |
 | `i32`, `u32`, `i64`, `u64` | none | the whole class | *none* |
+| `u128`, `i128` | none — two `i64` words, low half first | every pair of `i64` words | *none*: both halves are typed `T_i64`, nothing more |
 
 Three properties of that table are load-bearing rather than cosmetic, and each is dictated by
 what the downstream narrow-idiom lemmas take as their hypothesis:
@@ -323,8 +325,10 @@ where its whole domain is already in bounds.
 ## No-Overflow as a Realization Claim
 
 Arithmetic overflow has no term in the assertion language and could not have one: every
-term is machine-width, `HBinop` **is** the wrapping WASM operator, and there is no width
-above `i64` for a true product to be compared at. What can be stated is that a call is
+term is machine-width, `HBinop` **is** the wrapping WASM operator, and a 128-bit value is
+no escape — it is a pair of `i64` words whose operators (`W_def`) wrap at 128 bits exactly
+as `HBinop` wraps at 64, so no width is left above the widest operation for a true result
+to be compared at. What can be stated is that a call is
 *realized* — and that is `HA_app_ok`, the same atom a bare call statement already emits.
 So no-overflow reaches a proof the same way bounds do: the executable function gets a
 trap, and the obligation says the trap is not taken on the arguments the specification
@@ -505,6 +509,8 @@ function.
   level; a leaf of an existential `@` costs two levels, an `HA_ex` and the `HA_and` that
   conjoins its typing (and, at a narrow type, its bound); and a literal's leaves are constants that bind
   nothing and guard nothing, nesting only one conjunct apiece through a leafwise comparison.
+  A `u128`/`i128` leaf counts **twice**, once per 64-bit half, since each half is a binder
+  and a hypothesis of its own; the P013 message says so when the value it names holds one.
   All of those accumulate across every introduction in the function until a structural
   statement drains the guards, so a per-introduction cap would not bound the resource it
   names.
@@ -547,11 +553,17 @@ function.
 | P002 | `**`, string literals | no assertion encoding |
 | P002 | an array/struct literal read in scalar term position, or written at an out-of-surface shape | a literal becomes one term per scalar leaf, so there is neither a whole-value term nor a leaf tree to build |
 | P002 | an access chain with two non-constant indices, or one whose non-constant index lands on an aggregate rather than a scalar leaf | one obligation carries one case split per chain, and the split has to end at a leaf |
+| P002 | `<<`/`>>` on `u128`/`i128` | the 128-bit vocabulary has no shift (#568); multiply or divide by `2^k`, or mask with `&` |
 | P003 | reassignment | a specification names values, not storage — every name stands for one value throughout the claim |
 | P004 | `()`, a function type, an out-of-surface aggregate *parameter* | not representable |
 | P004 | an aggregate read whole in term position, an aggregate call argument included | an aggregate is not a term; name the component you mean |
 | P004 | an *aggregate* parameter of an `exists`/`unique` body | the obligation denotes against a real frame, where the parameter is one pointer local |
+| P004 | any `u128`/`i128` value in an `exists`/`unique` body, reported once per body | the obligation denotes against a real frame, where the value is two locals reachability translation does not represent (#567); state it in a `forall` body |
+| P004 | a `u128`/`i128` value in a position that takes one machine word, such as an array index | a 128-bit value is two words; convert it with `as` first (#568) |
+| P002 | a `u128`/`i128` `/` or `%` inside a `forall` body's `assume` block, at any depth below it; a 128-bit operator there over an operand that can trap (a division, or a call) | a 128-bit result is named by a separate definition (`W_div_*`, `W_rem_*`, `W_def`) conjoined with what reads it, and an `assume` is an antecedent — a negative position — so where the operation traps the definition would rule the input out instead of leaving the assumption undefined (#568); state the guard in one `assume`, bind the result with a `let` after it, and assume over the result in a second one. A 128-bit *comparison* over a trapping operand pins nothing and is accepted |
+| P004 | any `u128`/`i128` expression in a `unique` block of a `forall` body, reported once per block | the block is read again as the premise every rival satisfies, a negative position, and drawn values are compared with their rivals one word at a time (#567); compute the 128-bit value outside the block |
 | P005 | a call that is not a `T_app`: an `extern` callee this build supplies no body for — an *unbound* one (no `use … from` binding, so this build names no module at all to take a body from) or a *host*-bound one (`use … from host::<module>;`, whose body the embedder supplies at run time, so it is never spliced into the artifact an obligation is about) — an instance method, one that does not resolve to a function this module defines or links, a non-deterministic-bodied callee, a function declared inside a `spec` block (a spec free function, or an associated function of a spec-inner struct — not part of the module an obligation is about; move it, or its struct, to file scope), or — in term position only — one whose result is not a single scalar, compound or `()` alike | the symbol has to name a function of the emitted module, applied at its real signature; a bare call *statement* is unaffected, becoming `HA_app_ok` at any result arity |
+| P005 | a call whose result is `u128`/`i128`, as a statement or in a term | the callee returns it through a hidden result pointer no application names (#568) |
 | P006 | a bare `@` outside a `let` right-hand side or a call-argument position | a choice needs a name or a parameter slot for the obligation to read it back |
 | P007 | `forall` inside an `exists`/`unique` body | see *Alternating Quantifiers* |
 | P008 | an out-of-surface compound `@` in **any** body; any compound `@` in an `exists`/`unique` body | out of surface, there is no leaf tree to build; in a reachability body a choice arrives as one scalar parameter of the run |

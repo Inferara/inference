@@ -33,6 +33,7 @@ mod export_abi_descriptor_tests {
     use inference_wasm_codegen::{
         AbiParam, AbiReturn, AbiType, CodegenOutput, CompilationMode, ExportSignature, Target,
     };
+    use wasmparser::ValType;
 
     /// The exported function names the emitted module carries, in export-section
     /// order, skipping the `memory` and `__stack_pointer` exports that share the
@@ -707,5 +708,174 @@ fn private(a: i32) -> i32 {
             "expected at least 50 compiled fixtures to export a function, got \
              {with_exports}; comparing two empty lists proves nothing"
         );
+    }
+
+    /// The WebAssembly parameters and results a descriptor entry implies.
+    fn implied_wasm_signature(signature: &ExportSignature) -> (Vec<ValType>, Vec<ValType>) {
+        let one = |ty: &AbiType| match ty {
+            AbiType::I128 | AbiType::U128 => vec![ValType::I64, ValType::I64],
+            AbiType::I64 | AbiType::U64 => vec![ValType::I64],
+            AbiType::Bool
+            | AbiType::I8
+            | AbiType::U8
+            | AbiType::I16
+            | AbiType::U16
+            | AbiType::I32
+            | AbiType::U32
+            | AbiType::Enum { .. }
+            | AbiType::Struct { .. }
+            | AbiType::Array { .. } => vec![ValType::I32],
+        };
+        let mut params = Vec::new();
+        if let AbiReturn::Sret(_) = signature.ret {
+            params.push(ValType::I32);
+        }
+        for param in &signature.params {
+            params.extend(one(&param.ty));
+        }
+        let results = match &signature.ret {
+            AbiReturn::Scalar(ty) => one(ty),
+            AbiReturn::Unit | AbiReturn::Sret(_) => Vec::new(),
+        };
+        (params, results)
+    }
+
+    /// The WebAssembly type of every exported function, by export name.
+    fn exported_wasm_types(wasm: &[u8]) -> Vec<(String, Vec<ValType>, Vec<ValType>)> {
+        let mut types = Vec::new();
+        let mut functions = Vec::new();
+        let mut exports = Vec::new();
+        for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+            match payload.expect("valid") {
+                wasmparser::Payload::TypeSection(reader) => {
+                    for ty in reader.into_iter_err_on_gc_types() {
+                        let ty = ty.expect("a function type");
+                        types.push((ty.params().to_vec(), ty.results().to_vec()));
+                    }
+                }
+                wasmparser::Payload::FunctionSection(reader) => {
+                    functions.extend(reader.into_iter().map(|t| t.expect("a type index")));
+                }
+                wasmparser::Payload::ExportSection(reader) => {
+                    for export in reader {
+                        let export = export.expect("an export");
+                        if export.kind == wasmparser::ExternalKind::Func {
+                            exports.push((export.name.to_string(), export.index));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        exports
+            .into_iter()
+            .map(|(name, index)| {
+                let (params, results) = types[functions[index as usize] as usize].clone();
+                (name, params, results)
+            })
+            .collect()
+    }
+
+    /// Each export's descriptor against the WebAssembly signature it
+    /// describes, at 128 bits: a `u128` or `i128` parameter is described as
+    /// one parameter and is two `i64` WebAssembly parameters, a 128-bit result
+    /// is `Sret` and is the leading `i32` pointer with no WebAssembly result,
+    /// and arrays of them are arrays like any other (#559).
+    #[test]
+    fn wide_parameters_and_results_are_described_and_match_the_module() {
+        let source = "\
+struct S { a: u8; w: i128; }
+pub fn take(a: u32, x: u128, b: i64, y: i128) -> bool { return x == x; }
+pub fn give(a: u32) -> u128 { return 1; }
+pub fn signed(x: i128, s: S) -> i128 { return x; }
+pub fn arrays(xs: [u128; 2], ys: [[i128; 1]; 3]) -> [u128; 2] { return xs; }
+pub fn unnamed(_: u128, x: u64) -> i128 { return 0; }
+pub fn mixed(_: u8, k: i128) -> u64 { return wrapping(k as u64); }";
+        let output = codegen_output(source);
+        let described = output.export_signatures();
+        let s = AbiType::Struct { name: "S".to_string() };
+        let wanted = [
+            ExportSignature {
+                name: "take".to_string(),
+                params: vec![
+                    AbiParam::named("a", AbiType::U32),
+                    AbiParam::named("x", AbiType::U128),
+                    AbiParam::named("b", AbiType::I64),
+                    AbiParam::named("y", AbiType::I128),
+                ],
+                ret: AbiReturn::Scalar(AbiType::Bool),
+            },
+            ExportSignature {
+                name: "give".to_string(),
+                params: vec![AbiParam::named("a", AbiType::U32)],
+                ret: AbiReturn::Sret(AbiType::U128),
+            },
+            ExportSignature {
+                name: "signed".to_string(),
+                params: vec![AbiParam::named("x", AbiType::I128), AbiParam::named("s", s)],
+                ret: AbiReturn::Sret(AbiType::I128),
+            },
+            ExportSignature {
+                name: "arrays".to_string(),
+                params: vec![
+                    AbiParam::named(
+                        "xs",
+                        AbiType::Array {
+                            elem: Box::new(AbiType::U128),
+                            len: 2,
+                        },
+                    ),
+                    AbiParam::named(
+                        "ys",
+                        AbiType::Array {
+                            elem: Box::new(AbiType::Array {
+                                elem: Box::new(AbiType::I128),
+                                len: 1,
+                            }),
+                            len: 3,
+                        },
+                    ),
+                ],
+                ret: AbiReturn::Sret(AbiType::Array {
+                    elem: Box::new(AbiType::U128),
+                    len: 2,
+                }),
+            },
+            ExportSignature {
+                name: "unnamed".to_string(),
+                params: vec![
+                    AbiParam::unnamed(AbiType::U128),
+                    AbiParam::named("x", AbiType::U64),
+                ],
+                ret: AbiReturn::Sret(AbiType::I128),
+            },
+            ExportSignature {
+                name: "mixed".to_string(),
+                params: vec![
+                    AbiParam::unnamed(AbiType::U8),
+                    AbiParam::named("k", AbiType::I128),
+                ],
+                ret: AbiReturn::Scalar(AbiType::U64),
+            },
+        ];
+        assert_eq!(described, wanted.as_slice());
+
+        let module = exported_wasm_types(output.wasm());
+        assert_eq!(module.len(), described.len(), "one descriptor entry per exported function");
+        for (signature, (name, params, results)) in described.iter().zip(&module) {
+            assert_eq!(&signature.name, name, "the descriptor follows the export order");
+            assert_eq!(
+                implied_wasm_signature(signature),
+                (params.clone(), results.clone()),
+                "`{name}`: the descriptor implies the module's signature"
+            );
+        }
+        let give = module.iter().find(|(n, ..)| n == "give").expect("`give`");
+        assert_eq!(
+            (give.1.as_slice(), give.2.as_slice()),
+            ([ValType::I32, ValType::I32].as_slice(), [].as_slice())
+        );
+        let take = module.iter().find(|(n, ..)| n == "take").expect("`take`");
+        assert_eq!(take.1.len(), 6, "four declared parameters, two of them two words each");
     }
 }

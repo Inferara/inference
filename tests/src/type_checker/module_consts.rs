@@ -57,7 +57,10 @@ fn value_of(source: &str, name: &str) -> ConstValue {
 }
 
 fn int(value: i128, number: NumberType) -> ConstValue {
-    ConstValue::Int { value, number }
+    ConstValue::Int {
+        value: value.into(),
+        number,
+    }
 }
 
 #[test]
@@ -103,7 +106,7 @@ fn a_checked_overflow_is_refused_and_a_wrapping_one_wraps() {
         failure("const X: i8 = 100 + 100;"),
         ConstEvalFailure::Overflow {
             op: "+",
-            exact: 200,
+            exact: Some(200.into()),
             number: NumberType::I8
         }
     );
@@ -111,7 +114,7 @@ fn a_checked_overflow_is_refused_and_a_wrapping_one_wraps() {
         failure("const M: i64 = -9223372036854775808;\nconst X: i64 = -M;"),
         ConstEvalFailure::Overflow {
             op: "-",
-            exact: 9_223_372_036_854_775_808,
+            exact: Some(9_223_372_036_854_775_808_u64.into()),
             number: NumberType::I64
         }
     );
@@ -166,7 +169,7 @@ fn a_shift_by_the_width_or_more_is_refused() {
         failure("const S: u8 = 8;\nconst X: u8 = 1 << S;"),
         ConstEvalFailure::ShiftCountOutOfRange {
             op: "<<",
-            count: 8,
+            count: 8.into(),
             number: NumberType::U8
         }
     );
@@ -174,7 +177,7 @@ fn a_shift_by_the_width_or_more_is_refused() {
         failure("const S: i32 = -1;\nconst X: i32 = 8 >> S;"),
         ConstEvalFailure::ShiftCountOutOfRange {
             op: ">>",
-            count: -1,
+            count: (-1).into(),
             number: NumberType::I32
         },
         "a negative count is refused too, though the instruction would mask it"
@@ -195,7 +198,7 @@ fn an_index_past_the_end_of_a_constant_is_refused() {
     assert_eq!(
         failure("const T: [i32; 2] = [1, 2];\nconst X: i32 = T[2];"),
         ConstEvalFailure::IndexOutOfBounds {
-            index: 2,
+            index: 2.into(),
             length: 2
         }
     );
@@ -419,7 +422,10 @@ fn a_checked_conversion_of_a_value_the_target_lacks_is_refused() {
     ] {
         assert_eq!(
             failure(source),
-            ConstEvalFailure::CastOutOfRange { value, to },
+            ConstEvalFailure::CastOutOfRange {
+                value: value.into(),
+                to
+            },
             "{source}"
         );
     }

@@ -426,6 +426,8 @@ mod tests {
             | AbiType::U16
             | AbiType::I64
             | AbiType::U64
+            | AbiType::I128
+            | AbiType::U128
             | AbiType::Enum { .. }
             | AbiType::Struct { .. }
             | AbiType::Array { .. } => None,
@@ -447,6 +449,8 @@ mod tests {
             AbiType::U16,
             AbiType::I64,
             AbiType::U64,
+            AbiType::I128,
+            AbiType::U128,
             AbiType::Enum {
                 name: "Colour".to_string(),
             },

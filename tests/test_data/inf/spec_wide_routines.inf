@@ -1,0 +1,26 @@
+// Executable 128-bit products, quotients and remainders beside a
+// specification. The routines they call are appended after every function of
+// the source, the specification function included, so the `.v` lists them
+// last and no function an obligation names moves.
+fn scale(a: u128, b: u128) -> u128 {
+  return a * b;
+}
+
+fn weeks(n: u128) -> u64 {
+  return wrapping((scale(n, 3) / 604800) as u64);
+}
+
+fn spread(n: i128, d: i128) -> i128 {
+  return wrapping(n * d) % d;
+}
+
+fn ident(x: i32) -> i32 {
+  return x;
+}
+
+spec Weeks {
+  fn same() forall {
+    let i: i32 = @;
+    assert(ident(i) == i);
+  }
+}

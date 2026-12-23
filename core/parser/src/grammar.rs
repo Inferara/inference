@@ -1463,10 +1463,12 @@ mod tests {
             ("i16", SyntaxKind::TypeI16),
             ("i32", SyntaxKind::TypeI32),
             ("i64", SyntaxKind::TypeI64),
+            ("i128", SyntaxKind::TypeI128),
             ("u8", SyntaxKind::TypeU8),
             ("u16", SyntaxKind::TypeU16),
             ("u32", SyntaxKind::TypeU32),
             ("u64", SyntaxKind::TypeU64),
+            ("u128", SyntaxKind::TypeU128),
             ("bool", SyntaxKind::TypeBool),
         ] {
             let src = format!("fn f() {{ let x : {kw} = 0; }}");
@@ -1702,13 +1704,17 @@ mod tests {
 
     #[test]
     fn every_suffix_shaped_tail_gets_the_same_message() {
-        // None of these name an Inference type, but all are suffix-shaped: each
-        // must get the suffix message, never the decimal-digits one, so the
-        // diagnostic never implies `i64` is recognized while `i128` is garbage —
-        // and so `16usize`, the likeliest habit from Rust, is not told about
-        // separators and radix prefixes it does not contain.
+        // Some of these name an Inference type and some do not, but all are
+        // suffix-shaped: each must get the suffix message, never the
+        // decimal-digits one, so the diagnostic never implies `i128` is
+        // recognized while `i256` is garbage — and so `16usize`, the likeliest
+        // habit from Rust, is not told about separators and radix prefixes it
+        // does not contain.
         for (src, tail) in [
             ("fn f() { let x: i64 = 5i128; }", "i128"),
+            ("fn f() { let x: u128 = 5u128; }", "u128"),
+            ("fn f() { let x: i128 = 5_i128; }", "_i128"),
+            ("fn f() { let x: i64 = 5i256; }", "i256"),
             ("fn f() { let x: i64 = 5usize; }", "usize"),
             ("fn f() { let x: i64 = 5isize; }", "isize"),
             ("fn f() { let x: i64 = 5u; }", "u"),
@@ -2320,6 +2326,20 @@ mod tests {
             assert_eq!(
                 rhs_shape(src),
                 "BinaryExpression(CastExpression(Identifier(x), TypeI64), NumberLiteral(1))",
+                "for {src:?}"
+            );
+        }
+        for (src, target) in [
+            ("fn f() { x = x as i128 -1; }", "TypeI128"),
+            ("fn f() { x = x as i128-1; }", "TypeI128"),
+            ("fn f() { x = x as u128 -1; }", "TypeU128"),
+            ("fn f() { x = x as u128 - 1; }", "TypeU128"),
+        ] {
+            assert_eq!(
+                rhs_shape(src),
+                format!(
+                    "BinaryExpression(CastExpression(Identifier(x), {target}), NumberLiteral(1))"
+                ),
                 "for {src:?}"
             );
         }

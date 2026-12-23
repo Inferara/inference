@@ -672,6 +672,9 @@ pub enum UnaryOperatorKind {
 Note: `~` always produces a `PrefixUnaryExpression` with `UnaryOperatorKind::BitNot`.
 It is never stored as a `BinaryExpression`.
 
+On a `u128` or `i128` operand, `-` and `~` lower to word-wise `i64` sequences over the
+value's two words.
+
 **Example source:**
 ```inference
 !flag              // Logical NOT
@@ -988,10 +991,12 @@ pub enum SimpleTypeKind {
     I16,    // i16
     I32,    // i32
     I64,    // i64
+    I128,   // i128
     U8,     // u8
     U16,    // u16
     U32,    // u32
     U64,    // u64
+    U128,   // u128
 }
 ```
 
@@ -1001,6 +1006,7 @@ i32
 bool
 ()    // the unit type; `unit` is a reserved word, not a type
 u64
+u128
 ```
 
 **Key Characteristics**:

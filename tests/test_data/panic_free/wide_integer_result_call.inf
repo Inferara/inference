@@ -1,0 +1,13 @@
+// Calls to a function returning a `u128`: nested, compared and discarded in
+// an executable body, and a bare statement call in a specification body. The
+// caller stages each result in its own frame and a discarded one is left
+// there; a proof build refuses the specification's call with P005, since the
+// callee takes a hidden result pointer the call does not write.
+fn widen(x: u32) -> u128 { return x as u128; }
+fn flip(x: u128) -> u128 { return ~x; }
+pub fn main() -> i32 {
+    flip(widen(3));
+    if flip(flip(widen(7))) == widen(7) { return 1; }
+    return 0;
+}
+spec S { fn r() forall { let n: u32 = @; widen(n); assert(n == n); } }

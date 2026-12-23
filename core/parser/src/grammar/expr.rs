@@ -312,15 +312,16 @@ fn is_identifier_run(text: &str) -> bool {
 /// Whether `text` is shaped like an integer type suffix: an optional `_`, then
 /// `i` or `u`, then anything.
 ///
-/// Deliberately wider than the eight integer type names, so `5i128`, `5usize`
-/// and `5u` all get the same message as `5i64`. Narrowing this to the real names
-/// would route `i128` to [`non_decimal_message`], implying `i64` is a recognized
-/// suffix while `i128` is garbage; narrowing it to `_?[iu][0-9]+` would do the
-/// same to `usize`, the likeliest spelling for someone arriving from Rust — and
-/// would tell that author about separators and radix prefixes they did not
-/// write. Every spelling here is rejected identically, so one message serves
-/// them all. The remaining tails start with neither `i` nor `u` (`_000`, `x1F`,
-/// `b01`, `o17`, `e10`), so nothing is misrouted the other way.
+/// Deliberately wider than the ten integer type names, so `5i256`, `5usize`
+/// and `5u` all get the same message as `5i64` and `5i128`. Narrowing this to
+/// the real names would route `i256` to [`non_decimal_message`], implying
+/// `i128` is a recognized suffix while `i256` is garbage; narrowing it to
+/// `_?[iu][0-9]+` would do the same to `usize`, the likeliest spelling for
+/// someone arriving from Rust — and would tell that author about separators
+/// and radix prefixes they did not write. Every spelling here is rejected
+/// identically, so one message serves them all. The remaining tails start with
+/// neither `i` nor `u` (`_000`, `x1F`, `b01`, `o17`, `e10`), so nothing is
+/// misrouted the other way.
 fn is_integer_suffix(text: &str) -> bool {
     let text = text.strip_prefix('_').unwrap_or(text);
     text.starts_with(['i', 'u'])

@@ -182,6 +182,9 @@ pub(crate) mod gate {
         ),
         ("rocq_name_collisions.inf", "rocq_name_collisions"),
         ("spec_cast_conversions.inf", "spec_cast_conversions"),
+        ("spec_wide_routines.inf", "spec_wide_routines"),
+        ("spec_wide_integers.inf", "spec_wide_integers"),
+        ("spec_wide_fast_path.inf", "spec_wide_fast_path"),
     ];
 
     /// Corpus fixtures that only type-check once their externals are merged in,
@@ -457,6 +460,24 @@ pub(crate) mod gate {
         "ValidUniqueSpec ",
         "list reachability_spec",
         "reach_payload",
+        // The 128-bit layer, in applied forms: a pinned operator result, each
+        // division form with its witness pairs, a comparison under either
+        // polarity, and the three leaf operands that are not pairs. A witness
+        // pair is typed under its own binders, so the pair's guard is pinned
+        // as one form too. `spec_wide_integers.inf` and
+        // `spec_wide_fast_path.inf` are the producers.
+        "W_def WB_",
+        "W_div_u (",
+        "W_rem_u (",
+        "W_div_s (",
+        "W_rem_s (",
+        "W_true (W_rel WR_",
+        "W_false (W_rel WR_",
+        "(W_const ",
+        "(W_ext SX_",
+        "(W_ext32 SX_",
+        "HA_ex (HA_and (HA_has_type (T_lvar 0) T_i64) (HA_ex (HA_and (HA_has_type (T_lvar 0) \
+         T_i64) (HA_and (W_",
     ];
 
     /// Every `Binop_i` spelling the obligation printer can write, in the order
@@ -773,6 +794,7 @@ pub(crate) mod gate {
         ("wasm_verifier", "Assertions"),
         ("wasm_verifier", "Verifier"),
         ("wasm_verifier", "Exists"),
+        ("wasm_verifier", "Wide"),
     ];
 
     /// Physical path of the vendored stub directory, relative to this crate.
@@ -3058,13 +3080,17 @@ pub(crate) mod gate {
     /// is the last function, so the module record spells `Me` and `MED_func`.
     ///
     /// The first function carries the module's one obligation, an `exists`
-    /// obligation, for the import it causes: the translator imports
-    /// `WasmVerifier.Exists` only into a `.v` with a reachability obligation,
-    /// and the oracle can check that library's names only where it is in
-    /// scope. The obligation and the export sit on different functions because
-    /// the translator refuses an exported spec function.
+    /// obligation over a 128-bit comparison, for the imports it causes: the
+    /// translator imports `WasmVerifier.Exists` only into a `.v` with a
+    /// reachability obligation and `WasmVerifier.Wide` only into one whose
+    /// obligation uses a 128-bit integer, and the oracle can check a library's
+    /// names only where it is in scope. The obligation and the export sit on
+    /// different functions because the translator refuses an exported spec
+    /// function.
     fn contract_named_functions_v(module_name: &str) -> String {
-        use inference_hassert::{HAssert, HFnRef, HSpecEntry, HTerm, ReachMeta, SpecKind};
+        use inference_hassert::{
+            HAssert, HFnRef, HSpecEntry, HTerm, HWideOperand, HWideRel, ReachMeta, SpecKind,
+        };
 
         let vocabulary = stub_vocabulary();
         assert!(
@@ -3097,7 +3123,14 @@ pub(crate) mod gate {
             spec.to_string(),
             vec![HSpecEntry::new(
                 HFnRef(format!("{spec}.{target}")),
-                HAssert::Defined(HTerm::Local(0)),
+                HAssert::and(
+                    HAssert::Defined(HTerm::Local(0)),
+                    HAssert::wide_holds(
+                        HWideRel::Eq,
+                        HWideOperand::constant(0),
+                        HWideOperand::constant(0),
+                    ),
+                ),
                 SpecKind::Exists(ReachMeta {
                     entry_arity: 1,
                     visible_locs: vec![0],
@@ -3233,8 +3266,9 @@ pub(crate) mod gate {
     /// the module record with its fields and types, `MED_func`, the
     /// obligation's definitions and theorems, `host` and `ValidModule`. The
     /// oracle spells every name of the vocabulary after the last definition,
-    /// and the module's reachability obligation is what puts the
-    /// `WasmVerifier.Exists` names in scope for it. The real-library lane
+    /// and the module's obligation, a reachability one over a 128-bit
+    /// comparison, is what puts the `WasmVerifier.Exists` and
+    /// `WasmVerifier.Wide` names in scope for it. The real-library lane
     /// compiles this module without the oracle, so there it shows only that
     /// the escaped module and its obligation elaborate.
     #[test]
@@ -3326,6 +3360,14 @@ pub(crate) mod gate {
             "pred_eq",
             "the distinguished predicate index `term_eq` is defined from; \
              reached exactly as `HA_pred` is, and never printed by name.",
+        ),
+        (
+            "wterm",
+            "a transparent type Definition, `(term * term)`, never printed by \
+             name: the emitter writes a 128-bit value as a `(lo, hi)` pair, and \
+             every operand position that takes one is typed `wterm` by a \
+             `Wide.v` Parameter, so elaborating any `W_*` application \
+             elaborates it.",
         ),
     ];
 
@@ -5465,6 +5507,91 @@ End Host.
         );
     }
 
+    /// The committed golden for `spec_wide_fast_path.inf`, the 128-bit
+    /// obligations the verifier discharges against the exact artifact.
+    /// Regenerate with the `#[ignore]`d [`regenerate::regenerate_wide_fast_path_v`]
+    /// after an intentional emitter change.
+    fn wide_fast_path_golden_path() -> PathBuf {
+        get_test_data_path()
+            .join("rocq")
+            .join("spec_wide_fast_path.v")
+    }
+
+    /// The proof-mode `.v` for the 128-bit repricing fixture must match a
+    /// committed golden byte-for-byte, and the golden must carry the round
+    /// trip in the shape the verifier's `wide_exists`/`hdenote_wide` open: the
+    /// quotient pinned by `W_div_u` under its two typed binders, the
+    /// remainder pinned with its co-witness under four, every operand a leaf,
+    /// and the comparisons read through `W_true`.
+    #[test]
+    fn spec_wide_fast_path_matches_committed_v_golden() {
+        let generated = generate_v("spec_wide_fast_path.inf", "spec_wide_fast_path");
+        let golden_path = wide_fast_path_golden_path();
+        let golden = std::fs::read_to_string(&golden_path).unwrap_or_else(|e| {
+            panic!(
+                "read {} ({e}); regenerate with \
+                 `cargo test -p inference-tests regenerate_wide_fast_path_v -- --ignored`",
+                golden_path.display()
+            )
+        });
+        assert_eq!(
+            generated,
+            golden,
+            "proof-mode `.v` for spec_wide_fast_path.inf drifted from the committed golden {}; \
+             if the emitter change was intentional, regenerate with \
+             `cargo test -p inference-tests regenerate_wide_fast_path_v -- --ignored`",
+            golden_path.display()
+        );
+
+        // The round trip, entire: asserted independently of the byte compare
+        // so a regeneration cannot launder a de Bruijn or guard-placement
+        // regression into the committed file.
+        let typed_pair = |inner: &str| {
+            format!(
+                "HA_ex (HA_and (HA_has_type (T_lvar 0) T_i64) (HA_ex (HA_and (HA_has_type \
+                 (T_lvar 0) T_i64) {inner}"
+            )
+        };
+        let round_trip = format!(
+            "Himpl (HA_and (HA_has_type (T_local 0%N) T_i64) (HA_has_type (T_local 1%N) T_i64)) \
+             ({})",
+            typed_pair(&format!(
+                "(HA_and (W_div_u (T_local 0%N, T_local 1%N) (W_const 4294967296) (T_lvar 1, \
+                 T_lvar 0)) ({})",
+                typed_pair(&format!(
+                    "(HA_and (W_def WB_mul (W_const 4294967296) (T_lvar 3, T_lvar 2) (T_lvar 1, \
+                     T_lvar 0)) ({})",
+                    typed_pair(&format!(
+                        "(HA_ex (HA_and (HA_has_type (T_lvar 0) T_i64) (HA_ex (HA_and \
+                         (HA_has_type (T_lvar 0) T_i64) (HA_and (W_rem_u (T_local 0%N, T_local \
+                         1%N) (W_const 4294967296) (T_lvar 3, T_lvar 2) (T_lvar 1, T_lvar 0)) \
+                         ({})",
+                        typed_pair(
+                            "(HA_and (W_def WB_add (T_lvar 7, T_lvar 6) (T_lvar 3, T_lvar 2) \
+                             (T_lvar 1, T_lvar 0)) (HA_ex (HA_and (HA_has_type (T_lvar 0) T_i64) \
+                             (HA_ex (HA_and (HA_has_type (T_lvar 0) T_i64) (HA_ex (HA_and \
+                             (HA_has_type (T_lvar 0) T_i64) (HA_ex (HA_and (HA_has_type (T_lvar \
+                             0) T_i64) (HA_and (W_true (W_rel WR_eq (T_lvar 5, T_lvar 4) \
+                             (T_local 0%N, T_local 1%N))) (HA_and (W_rem_u (T_local 0%N, T_local \
+                             1%N) (W_const 4294967296) (T_lvar 3, T_lvar 2) (T_lvar 1, T_lvar \
+                             0)) (W_true (W_rel WR_ltu (T_lvar 1, T_lvar 0) (W_const \
+                             4294967296))))))))))))"
+                        )
+                    ))
+                ))
+            ))
+        );
+        assert!(
+            golden.contains(&round_trip),
+            "the head round trip must pin each operator result to a typed witness pair, in \
+             source order, and compare leaves only:\n{golden}"
+        );
+        assert!(
+            golden.contains("From WasmVerifier Require Import Assertions Verifier Wide."),
+            "a `.v` whose obligations print the 128-bit vocabulary imports it:\n{golden}"
+        );
+    }
+
     /// Committed `.v` golden for the quantifier-alternation fixture.
     /// Regenerate with the `#[ignore]`d
     /// [`regenerate::regenerate_quantifier_alternation_v`] after an intentional
@@ -5615,7 +5742,7 @@ End Host.
             narrow_discharge_golden_path, overflow_realization_golden_path, prime_golden_path,
             quantifier_alternation_golden_path, unique_blocks_golden_path,
             unique_reach_discharge_golden_path, unique_reach_golden_path,
-            unique_spec_golden_path,
+            unique_spec_golden_path, wide_fast_path_golden_path,
         };
         use std::path::{Path, PathBuf};
 
@@ -5752,6 +5879,13 @@ End Host.
         fn regenerate_unique_blocks_v() {
             let v = generate_v("spec_unique_blocks.inf", "spec_unique_blocks");
             write_golden(&v, &unique_blocks_golden_path());
+        }
+
+        #[test]
+        #[ignore]
+        fn regenerate_wide_fast_path_v() {
+            let v = generate_v("spec_wide_fast_path.inf", "spec_wide_fast_path");
+            write_golden(&v, &wide_fast_path_golden_path());
         }
 
         #[test]

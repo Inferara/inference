@@ -360,7 +360,9 @@ fn walk_assert(assertion: &HAssert, visit: &mut impl FnMut(&HAssert)) {
         | HAssert::TermEq(_, _)
         | HAssert::HasType(_, _)
         | HAssert::Defined(_)
-        | HAssert::AppOk(_, _) => {}
+        | HAssert::AppOk(_, _)
+        | HAssert::WideDef(_)
+        | HAssert::WideDiv(_) => {}
     }
 }
 
@@ -376,6 +378,16 @@ fn walk_assert_terms(assertion: &HAssert, visit: &mut impl FnMut(&HTerm)) {
         HAssert::AppOk(_, args) => {
             for arg in args {
                 walk_term(arg, visit);
+            }
+        }
+        HAssert::WideDef(def) => {
+            for term in def.terms() {
+                walk_term(term, visit);
+            }
+        }
+        HAssert::WideDiv(form) => {
+            for term in form.terms() {
+                walk_term(term, visit);
             }
         }
         HAssert::True
@@ -403,6 +415,11 @@ fn walk_term(term: &HTerm, visit: &mut impl FnMut(&HTerm)) {
             walk_term(right, visit);
         }
         HTerm::Cvt(_, operand) => walk_term(operand, visit),
+        HTerm::WideRel(_, a, b) => {
+            for term in a.terms().chain(b.terms()) {
+                walk_term(term, visit);
+            }
+        }
         HTerm::Const(_) | HTerm::LVar(_) | HTerm::Local(_) => {}
     }
 }

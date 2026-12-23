@@ -1,0 +1,164 @@
+// `i128` arithmetic: `+`, `-` and unary `-`, checked and wrapping, `<<` and
+// the arithmetic `>>`, nested and mixed with each other and with the bitwise
+// operators, and applied to values read from parameters, module constants,
+// literals, struct fields, array elements and call results.
+//
+// Nothing here is annotated `checked(...)`: the plain spelling carries the
+// overflow guard, and `wrapping(...)` is what the modular rows say. A function
+// returning an `i128` hands it back through a result pointer; the projections
+// return one word as a `u64`.
+
+const MIN: i128 = -170141183460469231731687303715884105728;
+const MAX: i128 = 170141183460469231731687303715884105727;
+
+struct Ledger {
+    id: i32;
+    credit: i128;
+    debit: i128;
+
+    fn balance(self) -> i128 {
+        return self.credit - self.debit;
+    }
+    fn flipped(self) -> i128 {
+        return -self.balance();
+    }
+}
+
+struct Journal { tag: i8; main: Ledger; log: [i128; 3]; }
+
+fn sum(a: i128, b: i128) -> i128 {
+    return a + b;
+}
+
+fn negated(a: i128) -> i128 {
+    return -a;
+}
+
+fn total3(arr: [i128; 3]) -> i128 {
+    return arr[0] + arr[1] + arr[2];
+}
+
+fn settle(mut l: Ledger) -> i128 {
+    l.credit = l.credit - l.debit;
+    l.debit = 0;
+    return l.credit;
+}
+
+// --- the operators on their own ---
+pub fn add(a: i128, b: i128) -> i128 { return a + b; }
+pub fn add_wrapping(a: i128, b: i128) -> i128 { return wrapping(a + b); }
+pub fn sub(a: i128, b: i128) -> i128 { return a - b; }
+pub fn sub_wrapping(a: i128, b: i128) -> i128 { return wrapping(a - b); }
+pub fn neg(a: i128) -> i128 { return -a; }
+pub fn neg_wrapping(a: i128) -> i128 { return wrapping(-a); }
+pub fn shl(a: i128, n: i128) -> i128 { return a << n; }
+pub fn shr(a: i128, n: i128) -> i128 { return a >> n; }
+
+// --- one word of a result, as a `u64` ---
+pub fn neg_low(a: i128) -> u64 {
+    let r: i128 = -a;
+    return wrapping(r as u64);
+}
+
+pub fn neg_high(a: i128) -> u64 {
+    let r: i128 = -a;
+    return wrapping((r >> 64) as u64);
+}
+
+pub fn sub_high(a: i128, b: i128) -> u64 {
+    let r: i128 = a - b;
+    return wrapping((r >> 64) as u64);
+}
+
+// --- literal counts and operands ---
+pub fn shl_100(a: i128) -> i128 { return a << 100; }
+pub fn shr_70(a: i128) -> i128 { return a >> 70; }
+pub fn add_negative_literal(a: i128) -> i128 { return a + -18446744073709551616; }
+pub fn sub_from_min(a: i128) -> i128 { return MIN - a; }
+pub fn add_max(a: i128) -> i128 { return a + MAX; }
+
+// --- nested, a guard inside an operand of another guard ---
+pub fn neg_of_sum(a: i128, b: i128) -> i128 { return -(a + b); }
+pub fn double_neg(a: i128) -> i128 {
+    let n: i128 = -a;
+    return -n;
+}
+
+pub fn neg_minus(a: i128, b: i128) -> i128 { return -a - b; }
+pub fn nested_both(a: i128, b: i128, c: i128, d: i128) -> i128 { return (a - b) + (c - d); }
+pub fn wrapping_inside_checked(a: i128, b: i128) -> i128 { return -wrapping(a + b); }
+pub fn checked_inside_wrapping(a: i128, b: i128) -> i128 { return wrapping(-checked(a - b)); }
+pub fn shifted_difference(a: i128, b: i128, n: i128) -> i128 { return (a - b) >> n; }
+pub fn with_bitwise(a: i128, b: i128) -> i128 { return (a ^ b) + ~(a & b); }
+pub fn sum_negative(a: i128, b: i128) -> bool { return a + b < 0; }
+
+pub fn discarded(a: i128) -> i32 {
+    -a;
+    return 7;
+}
+
+// --- struct fields ---
+pub fn field_balance(c: i128, d: i128) -> i128 {
+    let l: Ledger = Ledger { id: 1, credit: c, debit: d };
+    return l.credit - l.debit;
+}
+
+pub fn field_methods(c: i128, d: i128) -> i128 {
+    let l: Ledger = Ledger { id: 1, credit: c, debit: d };
+    return l.flipped() + l.balance();
+}
+
+pub fn field_update(c: i128, d: i128) -> i128 {
+    let mut l: Ledger = Ledger { id: 2, credit: c, debit: d };
+    l.debit = -l.debit;
+    let copy: Ledger = l;
+    return copy.credit + copy.debit;
+}
+
+pub fn field_by_value(c: i128, d: i128) -> i128 {
+    let l: Ledger = Ledger { id: 3, credit: c, debit: d };
+    let settled: i128 = settle(l);
+    return settled - l.credit;
+}
+
+pub fn nested_fields(c: i128, d: i128) -> i128 {
+    let j: Journal = Journal { tag: -1, main: Ledger { id: 4, credit: c, debit: d }, log: [c, -d, c - d] };
+    return j.log[2] - j.main.credit;
+}
+
+// --- array elements ---
+pub fn element_difference(x: i128, y: i128, z: i128, i: u32) -> i128 {
+    let arr: [i128; 3] = [x, y, z];
+    if i < 3 {
+        return arr[i] - arr[0];
+    }
+    return 0;
+}
+
+pub fn element_negate(x: i128, i: u32) -> i128 {
+    let mut arr: [i128; 2] = [x, x];
+    if i < 2 {
+        arr[i] = -arr[i];
+    }
+    return arr[0] + (arr[1] >> 1);
+}
+
+pub fn array_by_value(x: i128, y: i128, z: i128) -> i128 {
+    let arr: [i128; 3] = [x, y, z];
+    return total3(arr);
+}
+
+// --- call results and call arguments ---
+pub fn call_results(a: i128, b: i128) -> i128 { return sum(a, b) - negated(a); }
+pub fn call_arguments(a: i128, b: i128) -> i128 { return negated(a - b); }
+
+// --- loops ---
+pub fn countdown(x: i128, step: i128, n: i32) -> i128 {
+    let mut acc: i128 = x;
+    let mut i: i32 = 0;
+    loop i < n {
+        acc = acc - step;
+        i = i + 1;
+    }
+    return acc;
+}

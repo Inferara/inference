@@ -1,0 +1,3 @@
+// A conversion to `u128` whose result is compared with another: both
+// operands are extended to two words and compared word by word.
+pub fn f(x: u64, y: u32) -> bool { return x as u128 == y as u128; }

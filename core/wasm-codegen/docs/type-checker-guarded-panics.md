@@ -168,7 +168,7 @@ Every row names an owner, so a caller who reached code generation directly is po
 diagnostic the full pipeline would have produced for the same program. Of the four generic
 rows only the first goes through the poison slot, because only it is reached from the
 infallible body recursion; the other three return an early `Err` from a path that already
-carries a `Result` — `val_type_from_type_id` for a type application in a signature, the two
+carries a `Result` — `wasm_values_from_type_id` for a type application in a signature, the two
 fallible layout wrappers for a value of one in memory, and the head of the function-body
 visitor for a declaration's type parameters, ahead of the signature it would otherwise lower.
 `TypeNode::Function` is refused by the same signature-lowering helper as `TypeNode::Generic`,
@@ -180,7 +180,7 @@ same reason by the same helper's bare-name arm.
 ## The one classification, and the two positions that reach it
 
 A struct **field** can be written with either of those types just as a signature can, and for
-one of them — the `spec` name — the refusal `val_type_from_type_id` mints is the only
+one of them — the `spec` name — the refusal `wasm_values_from_type_id` mints is the only
 diagnostic there is, since no analysis rule owns it. That one is the *nominal* carrier: a name
 the type checker canonicalizes into nothing, because it denotes neither a struct nor an enum,
 so it reaches a layout still spelled as a name. The corollary is that where no layout is
@@ -196,7 +196,7 @@ resolve, and blame the type checker for a program the type checker accepted.
 So for that one the layout mints no message of its own.
 `compute_struct_field_layout_with_visited` runs one `map_err` over each field — covering the
 field's shape, its width and its alignment together — and `classify_unlowerable_field` recovers
-the field's own `TypeId` from the arena and asks `val_type_from_type_id`. The consequences
+the field's own `TypeId` from the arena and asks `wasm_values_from_type_id`. The consequences
 worth keeping straight:
 
 - The scope is the **declaring** struct's, from `TypedContext::declaration_scope_of_scope` over
@@ -249,7 +249,7 @@ refusal lives in the wrappers, once, ahead of any instruction being emitted. Do 
 fourth check at the `element_size` leaf.
 
 A **signature** position is a separate route to the same pair, and it is reached first.
-`val_type_from_type_id` asks an array for the value type of its innermost element, so a
+`wasm_values_from_type_id` asks an array for the value type of its innermost element, so a
 parameter written `[(); N]` is refused as *an array whose element type is the unit type* and
 one written `[string; N]` as *a `string` value* — both before frame layout is entered at all.
 Asking the element, rather than listing the element kinds that have no layout, is what keeps

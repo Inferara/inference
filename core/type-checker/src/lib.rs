@@ -6,7 +6,7 @@
 //! ## Core Features
 //!
 //! **Type System Support**:
-//! - Primitive types: `bool`, the unit type `()`, `i8`-`i64`, `u8`-`u64` (using
+//! - Primitive types: `bool`, the unit type `()`, `i8`-`i128`, `u8`-`u128` (using
 //!   efficient `SimpleTypeKind` enum)
 //! - Compound types: arrays with fixed sizes, structs with fields, enums with variants
 //! - Generic types: type parameter inference and substitution for generic functions
@@ -106,6 +106,7 @@ use inference_ast::arena::AstArena;
 
 use crate::{errors::TypeCheckError, type_checker::TypeChecker, typed_context::TypedContext};
 
+mod const_int;
 mod definition_graph;
 pub mod errors;
 mod extern_index;
@@ -115,6 +116,7 @@ mod type_checker;
 pub mod type_info;
 pub mod typed_context;
 
+pub use const_int::ConstInt;
 pub use extern_index::ExternIndex;
 pub use symbol_table::{
     BindingMutability, EnumInfo, ExternKind, ExternOrigin, HOST_SEGMENT, StructFieldInfo,
