@@ -1093,6 +1093,109 @@ mod drift {
         check_tier(&Tier::WASM_VERIFIER);
     }
 
+    /// The four synthesized 128-bit routines: the committed copy of what proof
+    /// mode prints for each, and the wasm-verifier file whose definitions its
+    /// specifications are stated over.
+    const ROUTINE_BODIES: &[(&str, &str, &[&str])] = &[
+        (
+            "wide_mul_routines.v",
+            "theories/WideMulRoutines.v",
+            &["f_inf_mul128_u", "f_inf_mul128_s"],
+        ),
+        (
+            "wide_div_routines.v",
+            "theories/WideDivRoutines.v",
+            &["f_inf_divmod128_u", "f_inf_divmod128_s"],
+        ),
+    ];
+
+    /// One routine's definition from `modfunc_locals` to its end, with
+    /// whitespace runs collapsed, or why `source` has none. The
+    /// `modfunc_type` index before it is the module's own and is not part of
+    /// what the two repositories agree on.
+    fn routine_body(source: &str, name: &str) -> Result<String, String> {
+        let head = format!("Definition {name} : module_func :=");
+        let start = source.find(&head).ok_or_else(|| format!("no `{head}`"))?;
+        let rest = &source[start..];
+        let end = rest.find("|}.").ok_or_else(|| format!("`{name}` does not end"))?;
+        let definition = &rest[..end];
+        let locals = definition
+            .find("modfunc_locals")
+            .ok_or_else(|| format!("`{name}` declares no locals"))?;
+        Ok(definition[locals..].split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    /// Holds the committed routine bodies to the definitions wasm-verifier
+    /// proves its specifications over, at the pinned revision.
+    ///
+    /// `wide_runtime` holds the compiler to the committed copy; this holds the
+    /// committed copy to the proofs. Together a routine cannot change while
+    /// the pinned specifications still describe the old one.
+    ///
+    /// Private, so this runs where a checkout exists and skips loudly elsewhere.
+    #[test]
+    fn routine_bodies_match_wasm_verifier_at_the_pinned_revision() {
+        let tier = &Tier::WASM_VERIFIER;
+        let checkout = match tier.find_checkout() {
+            Ok(path) => path,
+            Err(why) => {
+                assert!(
+                    !is_required(tier),
+                    "{REQUIRE_ENV} names {}, but {why}: this run was required to establish \
+                     that the committed 128-bit routine bodies are the ones wasm-verifier \
+                     specifies, and did not",
+                    tier.namespace
+                );
+                eprintln!(
+                    "skipped: {why}. NOT established by this run: the committed 128-bit \
+                     routine bodies are the ones wasm-verifier specifies."
+                );
+                return;
+            }
+        };
+        let pin = Pin::read();
+        let revision = pin.scalar(tier.revision_key);
+        let mut findings = Vec::new();
+        let mut compared = 0;
+        for &(fixture, upstream_path, names) in ROUTINE_BODIES {
+            let path = repo_root().join("tests/test_data/rocq").join(fixture);
+            let committed = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let upstream = source_at(&checkout, revision, upstream_path)
+                .unwrap_or_else(|why| panic!("{}: {why}", tier.label));
+            for name in names {
+                let ours = routine_body(&committed, name)
+                    .unwrap_or_else(|why| panic!("{fixture}: {why}"));
+                match routine_body(&upstream, name) {
+                    Ok(theirs) if theirs == ours => compared += 1,
+                    Ok(_) => findings.push(format!(
+                        "`{name}`: {fixture} and {upstream_path} at {revision} differ"
+                    )),
+                    Err(why) => findings.push(format!("{upstream_path} at {revision}: {why}")),
+                }
+            }
+        }
+        assert!(
+            findings.is_empty(),
+            "the committed 128-bit routine bodies disagree with {}:\n  - {}",
+            tier.label,
+            findings.join("\n  - ")
+        );
+        assert_eq!(compared, 4, "every routine must have been compared");
+    }
+
+    #[test]
+    fn a_routine_body_is_read_from_its_locals_on_and_ignores_layout() {
+        let a = "Definition f : module_func := {|\n  modfunc_type := 2%N;\n  \
+                 modfunc_locals := nil;\n  modfunc_body :=\n    BI_return ::\n    nil\n|}.";
+        let b = "Definition f : module_func := {| modfunc_type := 7%N; \
+                 modfunc_locals := nil; modfunc_body := BI_return :: nil |}.";
+        assert_eq!(routine_body(a, "f"), routine_body(b, "f"));
+        assert!(routine_body(a, "f").is_ok());
+        assert_ne!(routine_body(a, "f"), routine_body(&b.replace("BI_return", "BI_nop"), "f"));
+        assert!(routine_body(a, "g").is_err());
+    }
+
     // -------------------------------------------------- always-on pin gates
 
     /// Prose files restating the pin: the contributor guide's Rocq discharge

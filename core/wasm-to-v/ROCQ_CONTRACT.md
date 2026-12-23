@@ -9,7 +9,7 @@ that consumes the generated `.v` files.
 
 The consumer is wasm-verifier (a private Inferara repository; this
 document is the authoritative, in-repo statement of the contract —
-verified against wasm-verifier commit `0ff6fec`, and the vendored
+verified against wasm-verifier commit `e090e82`, and the vendored
 signature stub in `rocq-stub/` type-checks the emittable subset of it
 locally), built on **vanilla WasmCert-Coq v2.2.0** at commit `0fd83fa`
 — not the `WasmCert-Coq-Essence` fork this crate previously targeted.
@@ -80,9 +80,10 @@ collapsed:
    other raw byte may be spliced into or rewritten in the proof companion.
 
 Inference pins the independent companions, manifest, discharger, and Docker
-adapters at wasm-verifier `0ff6fec359643f26e0f18127aadf10305030e517`. That
-revision adds [the 128-bit vocabulary](#the-128-bit-vocabulary) on top of
-verifier B, the revision pinned before it, which certified all nine cases:
+adapters at wasm-verifier `e090e8240485308db62d808d66161de9a9925c5d`. That
+revision adds [the 128-bit vocabulary](#the-128-bit-vocabulary), its
+discharge lemmas and the specifications of the four synthesized 128-bit
+routines on top of verifier B, an earlier pin, which certified all nine cases:
 twenty-one proved endpoints and the false fixture's refuted one. Between the
 two revisions the discharge companions and adapters change only in the
 Inference revision they name and in the count of compiled library objects
@@ -2173,9 +2174,7 @@ what lets a proof about a routine be written once.
 
 For the two multiply routines that proof is wasm-verifier's
 `theories/WideMul.v`, stated over the bodies in `theories/WideMulRoutines.v`.
-It is newer than the revision `wasm-verifier-pin.txt` names, so the stub drift
-test does not reach it yet; until the pin moves, the committed copy below is
-the only link between the two repositories. The specification:
+The specification:
 given 16 accessible bytes at the `out` address, the routine does not trap,
 stores the product wrapped to 128 bits at `out` (low word at `+0`), returns `1`
 exactly when the mathematical product is outside the type's range, and leaves
@@ -2183,12 +2182,17 @@ every other byte and every global unchanged. The bodies those statements read
 are committed here as `tests/test_data/rocq/wide_mul_routines.v`, and
 `the_multiply_routines_print_the_bodies_their_specifications_read`
 (`tests/src/codegen/wasm/wide_runtime.rs`) fails when either routine prints
-anything else. A change to a multiply routine is therefore a change to this
-contract: the committed bodies and the wasm-verifier definitions move with it.
+anything else. The other half of the link is
+`routine_bodies_match_wasm_verifier_at_the_pinned_revision`
+(`tests/src/rocq_stub_drift.rs`), which compares the committed bodies with
+the wasm-verifier definitions at the revision `wasm-verifier-pin.txt` names,
+wherever a checkout exists. A change to a multiply routine is therefore a
+change to this contract: the committed bodies, the wasm-verifier definitions
+and the pin move with it.
 
 The two divide routines have the same arrangement: wasm-verifier's
-`theories/WideDiv.v`, stated over the bodies in `theories/WideDivRoutines.v`
-and likewise newer than the pinned revision. The specification: given 32
+`theories/WideDiv.v`, stated over the bodies in `theories/WideDivRoutines.v`.
+The specification: given 32
 accessible bytes at the `out` address, the routine does not trap for any
 operands, a zero divisor included, and leaves every byte outside those 32 and
 every global unchanged; when the divisor is not zero it stores the quotient at
@@ -2198,7 +2202,8 @@ Nothing is stated about the stored words when the divisor is zero. The
 statements take the two remainder locals at zero, as a call leaves every
 declared local: both bodies read them before writing them. The bodies are
 committed as `tests/test_data/rocq/wide_div_routines.v` and checked by
-`the_divide_routines_print_the_bodies_their_specifications_read`.
+`the_divide_routines_print_the_bodies_their_specifications_read`, and the
+same drift test holds them to the wasm-verifier definitions.
 
 ## Custom WASM sections
 
