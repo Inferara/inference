@@ -294,7 +294,7 @@ mod routine_bytes {
     use super::{ROUTINES, routine_body};
     use crate::utils::wasm_codegen;
     use inf_wasmparser::{BinaryReader, FunctionBody, Operator};
-    use wasmtime::{Engine, Instance, Module, Store, Trap, TypedFunc};
+    use wasmtime::{Config, Engine, Instance, Module, Store, Trap, TypedFunc};
 
     /// A module demanding all four routines, from the source of the
     /// `wide_runtime` golden family.
@@ -324,13 +324,13 @@ mod routine_bytes {
         )
     }
 
-    /// The documented size of each routine's body: locals declarations and
+    /// The size of each routine's body in bytes: locals declarations and
     /// instructions, without the size prefix.
     const SIZES: [(&str, usize); 4] = [
         ("__inf_mul128_u", 409),
         ("__inf_mul128_s", 536),
-        ("__inf_divmod128_u", 175),
-        ("__inf_divmod128_s", 302),
+        ("__inf_divmod128_u", 608),
+        ("__inf_divmod128_s", 737),
     ];
 
     fn operators(bytes: &[u8]) -> Vec<Operator<'_>> {
@@ -353,13 +353,14 @@ mod routine_bytes {
         }
     }
 
-    /// Each body is the size the book and the changelog quote, holds no
-    /// `unreachable`, no `call`, no global access and no memory growth, stores
-    /// only through its address parameter at the offsets of its result, and
-    /// divides only in the division routines, by one `i64.div_u` and one
-    /// `i64.rem_u` — no signed division, which could trap on an overflow. A
-    /// division routine loops exactly once, 128 times; a multiplication has
-    /// no loop.
+    /// Each body is the size [`SIZES`] records, holds no `unreachable`, no `call`, no
+    /// global access and no memory growth, stores only through its address
+    /// parameter at the offsets of its result, and divides only in the
+    /// division routines, by `i64.div_u` and `i64.rem_u` in equal number — one
+    /// pair for each word of the dividend and one for each digit of either
+    /// two-digit division — and no signed division, which could trap on an
+    /// overflow. A division routine loops exactly once, 64 times; a
+    /// multiplication has no loop.
     #[test]
     fn every_routine_body_holds_only_what_its_contract_allows() {
         let wasm = golden_module();
@@ -381,8 +382,9 @@ mod routine_bytes {
             );
             assert_eq!(count(&|op| matches!(op, Operator::MemoryGrow { .. })), 0, "{name}");
             let divides = name.starts_with("__inf_divmod");
-            assert_eq!(count(&|op| matches!(op, Operator::I64DivU)), usize::from(divides), "{name}");
-            assert_eq!(count(&|op| matches!(op, Operator::I64RemU)), usize::from(divides), "{name}");
+            let divisions = if divides { 2 + 2 + 2 } else { 0 };
+            assert_eq!(count(&|op| matches!(op, Operator::I64DivU)), divisions, "{name}");
+            assert_eq!(count(&|op| matches!(op, Operator::I64RemU)), divisions, "{name}");
             assert_eq!(
                 count(&|op| matches!(
                     op,
@@ -399,9 +401,9 @@ mod routine_bytes {
             assert_eq!(count(&|op| matches!(op, Operator::Loop { .. })), usize::from(divides), "{name}");
             if divides {
                 assert_eq!(
-                    count(&|op| matches!(op, Operator::I32Const { value: 128 })),
+                    count(&|op| matches!(op, Operator::I32Const { value: 64 })),
                     1,
-                    "{name}: the loop runs 128 times"
+                    "{name}: the loop runs 64 times"
                 );
             }
             let stores: Vec<u64> = ops
@@ -470,12 +472,17 @@ mod routine_bytes {
     const OUT: usize = 1024;
     const GUARD: usize = 16;
 
+    /// Fuel for one call of a routine, far past what any operands cost it, so
+    /// a routine that does not terminate traps instead of hanging the suite.
+    const FUEL: u64 = 1_000_000;
+
     /// One routine run on its own: its four operand words and its address
-    /// in, the words it wrote and its result out.
+    /// in, the words it wrote and its result out, and the fuel the call spent.
     struct Alone {
         store: Store<()>,
         instance: Instance,
         result_bytes: usize,
+        spent: u64,
     }
 
     impl Alone {
@@ -484,12 +491,14 @@ mod routine_bytes {
             wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::WASM1)
                 .validate_all(&wasm)
                 .unwrap_or_else(|e| panic!("{name} alone is invalid at Wasm 1.0: {e}"));
-            let engine = Engine::default();
+            let mut config = Config::new();
+            config.consume_fuel(true);
+            let engine = Engine::new(&config).expect("an engine with fuel metering");
             let module = Module::new(&engine, &wasm).expect("the routine alone compiles");
             let mut store = Store::new(&engine, ());
             let instance = Instance::new(&mut store, &module, &[]).expect("it instantiates");
             let result_bytes = if name.starts_with("__inf_mul") { 16 } else { 32 };
-            Self { store, instance, result_bytes }
+            Self { store, instance, result_bytes, spent: 0 }
         }
 
         /// The routine on `(a, b)`: the flag a multiplication returns, or `0`,
@@ -507,6 +516,7 @@ mod routine_bytes {
                 (b >> 64) as u64 as i64,
                 OUT as i32,
             );
+            self.store.set_fuel(FUEL).expect("fuel metering is on");
             let flag = if self.result_bytes == 16 {
                 let f: TypedFunc<(i64, i64, i64, i64, i32), i32> =
                     self.instance.get_typed_func(&mut self.store, "routine").expect("the routine");
@@ -516,6 +526,7 @@ mod routine_bytes {
                     self.instance.get_typed_func(&mut self.store, "routine").expect("the routine");
                 f.call(&mut self.store, args).map(|()| 0)
             };
+            self.spent = FUEL - self.store.get_fuel().expect("fuel metering is on");
             let flag = flag.map_err(|e| *e.downcast_ref::<Trap>().expect("a wasm trap"))?;
             let mut bytes = vec![0u8; region];
             memory.read(&self.store, OUT - GUARD, &mut bytes).expect("in bounds");
@@ -655,6 +666,53 @@ mod routine_bytes {
         );
         for a in [0u128, 7, i128::MIN as u128, u128::MAX] {
             routine.words(a, 0);
+        }
+    }
+
+    /// The most fuel a division may spend, by the length of its operands: the
+    /// significant bits of the dividend, those of the divisor, and a ceiling
+    /// some way above what either routine spends. The lengths are the classes
+    /// the routines tell apart, so a class that falls back to a slower way of
+    /// dividing breaks its ceiling: a bit at a time costs a hundred times a
+    /// one-word division, and ten times two estimated digits.
+    const FUEL_CEILINGS: [(&str, [u64; 2], [u64; 2], u64); 5] = [
+        ("operands of one word", [1, 64], [1, 64], 120),
+        ("a divisor below 2^32", [65, 127], [1, 32], 160),
+        ("a longer one-word divisor", [65, 127], [33, 64], 330),
+        ("a two-word divisor", [65, 127], [65, 127], 4200),
+        ("a zero divisor", [1, 127], [0, 0], 4200),
+    ];
+
+    /// A division costs what its operands' class allows, whatever their signs.
+    /// Each class is measured where its quotient is all ones, which makes the
+    /// loop subtract every time, and over a stream.
+    #[test]
+    fn a_division_stays_within_the_fuel_ceiling_of_its_class() {
+        let mut unsigned = Alone::new("__inf_divmod128_u");
+        let mut signed = Alone::new("__inf_divmod128_s");
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let drawn = |rng: &mut XorShift, [shortest, longest]: [u64; 2]| {
+            let bits = shortest + rng.next_u64() % (longest - shortest + 1);
+            if bits == 0 { 0 } else { rng.next_u128() >> (128 - bits) | 1u128 << (bits - 1) }
+        };
+        for (class, dividend, divisor, ceiling) in FUEL_CEILINGS {
+            let smallest = if divisor[0] == 0 { 0 } else { 1u128 << (divisor[0] - 1) };
+            let mut operands = vec![((1u128 << (dividend[1] - 1)) * 2 - 1, smallest)];
+            operands.extend((0..500).map(|_| (drawn(&mut rng, dividend), drawn(&mut rng, divisor))));
+            for (a, b) in operands {
+                unsigned.words(a, b);
+                assert!(unsigned.spent <= ceiling, "{class}: {a:#x} / {b:#x} spends {}", unsigned.spent);
+                for (a, b) in [(a, b), (a.wrapping_neg(), b), (a, b.wrapping_neg()), (a.wrapping_neg(), b.wrapping_neg())] {
+                    signed.words(a, b);
+                    assert!(
+                        signed.spent <= ceiling,
+                        "{class}: {} / {} spends {}",
+                        a as i128,
+                        b as i128,
+                        signed.spent
+                    );
+                }
+            }
         }
     }
 }

@@ -23,24 +23,25 @@
 //! - no operand values make one trap, given an `out` address with 16 writable
 //!   bytes for a product and 32 for a quotient and its remainder, which every
 //!   call site provides from its own frame: none contains `unreachable`, and
-//!   the two division instructions, one `i64.div_u` and one `i64.rem_u` on the
-//!   path where both operands fit one word, run only behind a test that their
-//!   divisor is not zero. The operator's own traps (a zero divisor,
+//!   every `i64.div_u` and `i64.rem_u` runs only behind a test that the
+//!   divisor's low word is not zero. The operator's own traps (a zero divisor,
 //!   `i128::MIN / -1`, an overflowing checked product) are the call site's,
 //!   made before or after the call;
-//! - every one terminates: the only loop, which the one-word fast path skips,
-//!   runs exactly 128 times when it runs. A zero divisor the call site did not
-//!   exclude yields an unspecified result, not a hang.
+//! - every one terminates: the only loop, which every non-zero divisor below
+//!   2^64 skips, runs exactly 64 times when it runs. A zero divisor the call
+//!   site did not exclude yields an unspecified result, not a hang.
 //!
 //! The signed routines compute on magnitudes and restore the signs afterwards
 //! rather than calling their unsigned counterparts, which keeps every body free
 //! of a function index and so independent of the module it lands in.
 //!
 //! Multiplication builds the 64×64→128-bit product of two words from four
-//! 32×32→64-bit partial products. Division is the restoring shift–subtract
-//! algorithm over the 128 bits of the dividend, chosen over the faster long
-//! divisions for the simplicity of its invariant, after a fast path for an
-//! operand pair that fits one word each.
+//! 32×32→64-bit partial products. Division by a divisor that fits one word is
+//! long division: the dividend's high word first, then its low word whole or in
+//! two 32-bit digits, each step a 64-bit division. Division by a two-word
+//! divisor is the restoring shift–subtract algorithm over the low 64 bits of
+//! the dividend, chosen over a faster long division for the simplicity of its
+//! invariant.
 
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{BlockId, ExprId, NodeId};
@@ -465,9 +466,18 @@ mod divmod_locals {
     pub(super) const R_HI: u32 = 6;
     /// The iterations left.
     pub(super) const COUNT: u32 = 7;
+    /// The left shift that sets the divisor's top bit.
+    pub(super) const SHIFT: u32 = 8;
+    /// The high and low halves of the shifted divisor.
+    pub(super) const V1: u32 = 9;
+    pub(super) const V0: u32 = 10;
+    /// The estimate of a quotient digit.
+    pub(super) const DIGIT: u32 = 11;
+    /// Whether the estimate is too large, 0 or 1.
+    pub(super) const EXCESS: u32 = 12;
     /// Whether the quotient, and whether the remainder, are negative.
-    pub(super) const QUOTIENT_NEGATIVE: u32 = 8;
-    pub(super) const REMAINDER_NEGATIVE: u32 = 9;
+    pub(super) const QUOTIENT_NEGATIVE: u32 = 13;
+    pub(super) const REMAINDER_NEGATIVE: u32 = 14;
 }
 
 /// `__inf_divmod128_u` (`signed` false) or `__inf_divmod128_s`.
@@ -479,8 +489,11 @@ mod divmod_locals {
 /// site has already trapped on.
 fn divmod_body(signed: bool) -> Function {
     use divmod_locals::{QUOTIENT_NEGATIVE, R_HI, R_LO, REMAINDER_NEGATIVE};
-    let i32_locals = if signed { 3 } else { 1 };
-    let mut func = Function::new([(2, ValType::I64), (i32_locals, ValType::I32)]);
+    let mut locals = vec![(2, ValType::I64), (1, ValType::I32), (5, ValType::I64)];
+    if signed {
+        locals.push((2, ValType::I32));
+    }
+    let mut func = Function::new(locals);
     let f = &mut func;
 
     if signed {
@@ -521,37 +534,245 @@ fn divmod_body(signed: bool) -> Function {
 /// the quotient in `(a.lo, a.hi)` and the remainder in `(r.lo, r.hi)`, which
 /// start at zero as every local does.
 ///
-/// When the dividend and the divisor both fit one word and the divisor is not
-/// zero, one `i64.div_u` and one `i64.rem_u` do it. Otherwise the restoring
-/// algorithm runs over the dividend's 128 bits, most significant first, with
-/// the invariant `r < b` between iterations: shift the next dividend bit into
-/// `r`, and when `r >= b` subtract `b` and record a quotient bit. The dividend
-/// and the quotient share their two words, the dividend's bits leaving at the
-/// top as the quotient's enter at the bottom. The doubled `r` never leaves 128
-/// bits: before the `k`-th iteration `r` holds at most the `k - 1` dividend
-/// bits shifted in so far, so it is below `2^127` until the last. A zero
-/// divisor subtracts zero every time and terminates like any other.
+/// A non-zero divisor that fits one word divides the dividend's high word
+/// first, which gives the quotient's high word and a partial remainder `r`
+/// below the divisor. The quotient's low word is then that of `r·2^64 + a.lo`,
+/// by the cheapest of three ways that applies: one 64-bit division when `r` is
+/// zero, [`emit_short_division`] when the divisor is below 2^32, and
+/// [`emit_normalized_division`] for every other. Any other divisor, a zero one
+/// included, takes [`emit_restoring_division`].
 fn emit_unsigned_divmod(f: &mut Function) {
-    use divmod_locals::{COUNT, R_HI, R_LO};
-    // a.hi == 0 & b.hi == 0 & b.lo != 0
-    f.instruction(&Instruction::LocalGet(A_HI));
+    use divmod_locals::R_LO;
+    // b.hi == 0 & b.lo != 0
     f.instruction(&Instruction::LocalGet(B_HI));
-    f.instruction(&Instruction::I64Or);
     f.instruction(&Instruction::I64Eqz);
     emit_is_nonzero(f, B_LO);
     f.instruction(&Instruction::I32And);
     f.instruction(&Instruction::If(BlockType::Empty));
-    f.instruction(&Instruction::LocalGet(A_LO));
+    // r = a.hi % b.lo; a.hi = a.hi / b.lo
+    emit_divide_word(f, A_HI);
+    f.instruction(&Instruction::LocalGet(R_LO));
+    f.instruction(&Instruction::I64Eqz);
+    f.instruction(&Instruction::If(BlockType::Empty));
+    // r = a.lo % b.lo; a.lo = a.lo / b.lo
+    emit_divide_word(f, A_LO);
+    f.instruction(&Instruction::Else);
+    // b.lo < 2^32
+    emit_high_half(f, B_LO);
+    f.instruction(&Instruction::I64Eqz);
+    f.instruction(&Instruction::If(BlockType::Empty));
+    emit_short_division(f);
+    f.instruction(&Instruction::Else);
+    emit_normalized_division(f);
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::Else);
+    emit_restoring_division(f);
+    f.instruction(&Instruction::End);
+}
+
+/// `r.lo = w % b.lo`, then `w = w / b.lo`, for the word in the local `w`. The
+/// divisor must not be zero.
+fn emit_divide_word(f: &mut Function, w: u32) {
+    use divmod_locals::R_LO;
+    f.instruction(&Instruction::LocalGet(w));
     f.instruction(&Instruction::LocalGet(B_LO));
     f.instruction(&Instruction::I64RemU);
     f.instruction(&Instruction::LocalSet(R_LO));
-    f.instruction(&Instruction::LocalGet(A_LO));
+    f.instruction(&Instruction::LocalGet(w));
     f.instruction(&Instruction::LocalGet(B_LO));
     f.instruction(&Instruction::I64DivU);
-    f.instruction(&Instruction::LocalSet(A_LO));
-    f.instruction(&Instruction::Else);
+    f.instruction(&Instruction::LocalSet(w));
+}
 
-    f.instruction(&Instruction::I32Const(128));
+/// Divides `r.lo·2^64 + a.lo` by `b.lo`, where `r.lo < b.lo < 2^32`, leaving
+/// the quotient in `a.lo` and the remainder in `r.lo`.
+///
+/// Two equal steps, one per 32-bit digit of `a.lo`, most significant first.
+/// Each brings the next digit down to the partial remainder, which then stays
+/// below `b.lo·2^32` and fits one word, and divides that word. `a.lo` holds the
+/// dividend's digits and the quotient's at once, a digit leaving at the top as
+/// one enters at the bottom.
+fn emit_short_division(f: &mut Function) {
+    use divmod_locals::R_LO;
+    for _ in 0..2 {
+        // r = r·2^32 + (a.lo >> 32)
+        emit_bring_down_digit(f);
+        f.instruction(&Instruction::LocalSet(R_LO));
+        // a.lo = (a.lo << 32) + r / b.lo
+        f.instruction(&Instruction::LocalGet(A_LO));
+        f.instruction(&Instruction::I64Const(32));
+        f.instruction(&Instruction::I64Shl);
+        f.instruction(&Instruction::LocalGet(R_LO));
+        f.instruction(&Instruction::LocalGet(B_LO));
+        f.instruction(&Instruction::I64DivU);
+        f.instruction(&Instruction::I64Add);
+        f.instruction(&Instruction::LocalSet(A_LO));
+        // r = r % b.lo
+        f.instruction(&Instruction::LocalGet(R_LO));
+        f.instruction(&Instruction::LocalGet(B_LO));
+        f.instruction(&Instruction::I64RemU);
+        f.instruction(&Instruction::LocalSet(R_LO));
+    }
+}
+
+/// Divides `r.lo·2^64 + a.lo` by `b.lo`, where `r.lo < b.lo`, leaving the
+/// quotient in `a.lo` and the remainder in `r.lo`. `b.lo` must not be zero; it
+/// ends shifted.
+///
+/// Shifting the divisor and the dividend left by the same amount leaves the
+/// quotient alone and scales the remainder, and gives a divisor
+/// `v = v1·2^32 + v0` with its top bit set. The two digits of the quotient then
+/// come from two equal steps, laid out in `a.lo` as [`emit_short_division`]
+/// lays them out. With `d` the next digit of the dividend and `u = r·2^32 + d`
+/// the number to divide, which is below `v·2^32`, a step
+///
+/// - estimates the digit as `q = r / v1`, leaving `r = r % v1`, so that
+///   `u = q·v1·2^32 + r·2^32 + d`. `v1 >= 2^31` bounds the excess: `q` is never
+///   below the digit and at most two above it;
+/// - corrects it twice. `q` is too large exactly when `q·v > u`, that is when
+///   `q·v0 > r·2^32 + d`; then `q` goes down by one and `r` up by `v1`, which
+///   keeps the equation. `q·v0` fits one word, since `q <= 2^32 + 1`. Once `r`
+///   reaches 2^32 the right side does not, so `q` is right already and the
+///   comparison, which would read a wrapped right side, is masked off;
+/// - leaves the remainder `u - q·v = r·2^32 + d - q·v0`, below `v`, computed
+///   modulo 2^64.
+///
+/// The bits a shift by `s` moves from `a.lo` into `r` are `a.lo >> (64 - s)`,
+/// written `(a.lo >> 1) >> (63 - s)` because WebAssembly takes a shift count
+/// modulo 64 and `s` may be zero.
+fn emit_normalized_division(f: &mut Function) {
+    use divmod_locals::{DIGIT, R_LO, SHIFT, V0, V1};
+    // s = clz(b.lo)
+    f.instruction(&Instruction::LocalGet(B_LO));
+    f.instruction(&Instruction::I64Clz);
+    f.instruction(&Instruction::LocalSet(SHIFT));
+    // r = (r << s) + ((a.lo >> 1) >> (63 - s))
+    f.instruction(&Instruction::LocalGet(R_LO));
+    f.instruction(&Instruction::LocalGet(SHIFT));
+    f.instruction(&Instruction::I64Shl);
+    f.instruction(&Instruction::LocalGet(A_LO));
+    f.instruction(&Instruction::I64Const(1));
+    f.instruction(&Instruction::I64ShrU);
+    f.instruction(&Instruction::I64Const(63));
+    f.instruction(&Instruction::LocalGet(SHIFT));
+    f.instruction(&Instruction::I64Sub);
+    f.instruction(&Instruction::I64ShrU);
+    f.instruction(&Instruction::I64Add);
+    f.instruction(&Instruction::LocalSet(R_LO));
+    // a.lo <<= s; b.lo <<= s
+    for word in [A_LO, B_LO] {
+        f.instruction(&Instruction::LocalGet(word));
+        f.instruction(&Instruction::LocalGet(SHIFT));
+        f.instruction(&Instruction::I64Shl);
+        f.instruction(&Instruction::LocalSet(word));
+    }
+    // v1 = b.lo >> 32; v0 = low(b.lo)
+    emit_high_half(f, B_LO);
+    f.instruction(&Instruction::LocalSet(V1));
+    emit_low_half(f, B_LO);
+    f.instruction(&Instruction::LocalSet(V0));
+
+    for _ in 0..2 {
+        // q = r / v1
+        f.instruction(&Instruction::LocalGet(R_LO));
+        f.instruction(&Instruction::LocalGet(V1));
+        f.instruction(&Instruction::I64DivU);
+        f.instruction(&Instruction::LocalSet(DIGIT));
+        // r = r % v1
+        f.instruction(&Instruction::LocalGet(R_LO));
+        f.instruction(&Instruction::LocalGet(V1));
+        f.instruction(&Instruction::I64RemU);
+        f.instruction(&Instruction::LocalSet(R_LO));
+        emit_correct_digit(f);
+        emit_correct_digit(f);
+        // r = r·2^32 + (a.lo >> 32) - q·v0
+        emit_bring_down_digit(f);
+        f.instruction(&Instruction::LocalGet(DIGIT));
+        f.instruction(&Instruction::LocalGet(V0));
+        f.instruction(&Instruction::I64Mul);
+        f.instruction(&Instruction::I64Sub);
+        f.instruction(&Instruction::LocalSet(R_LO));
+        // a.lo = (a.lo << 32) + q
+        f.instruction(&Instruction::LocalGet(A_LO));
+        f.instruction(&Instruction::I64Const(32));
+        f.instruction(&Instruction::I64Shl);
+        f.instruction(&Instruction::LocalGet(DIGIT));
+        f.instruction(&Instruction::I64Add);
+        f.instruction(&Instruction::LocalSet(A_LO));
+    }
+
+    // r >>= s
+    f.instruction(&Instruction::LocalGet(R_LO));
+    f.instruction(&Instruction::LocalGet(SHIFT));
+    f.instruction(&Instruction::I64ShrU);
+    f.instruction(&Instruction::LocalSet(R_LO));
+}
+
+/// One correction of [`emit_normalized_division`]'s digit estimate:
+/// `e = (r < 2^32) & (q·v0 > r·2^32 + (a.lo >> 32))`, then `q -= e` and
+/// `r += v1·e`.
+fn emit_correct_digit(f: &mut Function) {
+    use divmod_locals::{DIGIT, EXCESS, R_LO, V0, V1};
+    emit_high_half(f, R_LO);
+    f.instruction(&Instruction::I64Eqz);
+    f.instruction(&Instruction::LocalGet(DIGIT));
+    f.instruction(&Instruction::LocalGet(V0));
+    f.instruction(&Instruction::I64Mul);
+    emit_bring_down_digit(f);
+    f.instruction(&Instruction::I64GtU);
+    f.instruction(&Instruction::I32And);
+    f.instruction(&Instruction::I64ExtendI32U);
+    f.instruction(&Instruction::LocalSet(EXCESS));
+    f.instruction(&Instruction::LocalGet(DIGIT));
+    f.instruction(&Instruction::LocalGet(EXCESS));
+    f.instruction(&Instruction::I64Sub);
+    f.instruction(&Instruction::LocalSet(DIGIT));
+    f.instruction(&Instruction::LocalGet(R_LO));
+    f.instruction(&Instruction::LocalGet(V1));
+    f.instruction(&Instruction::LocalGet(EXCESS));
+    f.instruction(&Instruction::I64Mul);
+    f.instruction(&Instruction::I64Add);
+    f.instruction(&Instruction::LocalSet(R_LO));
+}
+
+/// `[] -> [r.lo·2^32 + (a.lo >>u 32)]`, modulo 2^64: the partial remainder with
+/// the dividend's next 32-bit digit brought down.
+fn emit_bring_down_digit(f: &mut Function) {
+    use divmod_locals::R_LO;
+    f.instruction(&Instruction::LocalGet(R_LO));
+    f.instruction(&Instruction::I64Const(32));
+    f.instruction(&Instruction::I64Shl);
+    emit_high_half(f, A_LO);
+    f.instruction(&Instruction::I64Add);
+}
+
+/// Divides `(a.lo, a.hi)` by `(b.lo, b.hi)`, where the divisor is at least 2^64,
+/// leaving the quotient in `(a.lo, a.hi)` and the remainder in `(r.lo, r.hi)`,
+/// which must start at zero. On a zero divisor it terminates with an
+/// unspecified result.
+///
+/// The restoring algorithm takes the dividend's 128 bits most significant
+/// first, with the invariant `r < b` between iterations: shift the next
+/// dividend bit into `r`, and when `r >= b` subtract `b` and record a quotient
+/// bit. The dividend and the quotient share their two words, the dividend's
+/// bits leaving at the top as the quotient's enter at the bottom. Against a
+/// divisor of 2^64 or more the first 64 iterations only shift, since `r` stays
+/// below 2^64, so the loop starts after them: `r` is the dividend's high word,
+/// the low word is next to enter, and the 64 quotient bits so far are zero. The
+/// doubled `r` never leaves 128 bits: before the `k`-th of the 128 iterations
+/// `r` holds at most `k - 1` dividend bits, so it is below `2^127` until the
+/// last. A zero divisor subtracts zero every time and terminates like any other.
+fn emit_restoring_division(f: &mut Function) {
+    use divmod_locals::{COUNT, R_HI, R_LO};
+    // r.lo = a.hi; a.hi = a.lo; a.lo = 0
+    f.instruction(&Instruction::LocalGet(A_HI));
+    f.instruction(&Instruction::LocalSet(R_LO));
+    f.instruction(&Instruction::LocalGet(A_LO));
+    f.instruction(&Instruction::LocalSet(A_HI));
+    f.instruction(&Instruction::I64Const(0));
+    f.instruction(&Instruction::LocalSet(A_LO));
+    f.instruction(&Instruction::I32Const(64));
     f.instruction(&Instruction::LocalSet(COUNT));
     f.instruction(&Instruction::Loop(BlockType::Empty));
     // (r.hi, r.lo, a.hi, a.lo) <<= 1 as one 256-bit register
@@ -601,8 +822,6 @@ fn emit_unsigned_divmod(f: &mut Function) {
     f.instruction(&Instruction::I32Sub);
     f.instruction(&Instruction::LocalTee(COUNT));
     f.instruction(&Instruction::BrIf(0));
-    f.instruction(&Instruction::End);
-
     f.instruction(&Instruction::End);
 }
 
