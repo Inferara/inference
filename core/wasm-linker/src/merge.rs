@@ -21,9 +21,11 @@
 //!
 //! The output **global** space is built the same way and rewritten through the
 //! same pass: the main module's globals keep indices `0..`, and each external
-//! whose merged closure reads or writes a global has its whole global section
-//! appended after them. Main's indices being fixed is what leaves its bodies and
-//! its global exports untouched.
+//! whose merged closure reads or writes a global has its global section appended
+//! after them. Main's indices being fixed is what leaves its bodies and its
+//! global exports untouched. An external's recognized stack pointer is left out:
+//! its accesses go to the main module's own, or to one the linker appends when
+//! main has no memory.
 //!
 //! ## Adopted external specifications
 //!
@@ -68,13 +70,14 @@ use crate::closure;
 use crate::func_list::FuncList;
 use crate::parse::{
     DataOffset, DataSegment, DataSegmentKind, FuncSig, GlobalDef, GlobalInit, ParsedModule,
-    TypeEntry,
+    StackPointer, TypeEntry,
 };
 use crate::rewrite::{BodyOrigin, IndexMap, call_edges, reencode_body};
+use crate::stack_budget::{self, StackRefusal};
 use crate::tier::{self, Tier, WriteContract};
 use crate::{
     ExternalSpecPolicy, ImportWriteSet, LinkError, LinkOptions, LinkOutput, LinkWarning,
-    OverriddenMaximum,
+    OverriddenMaximum, ProgramStackProblem,
 };
 
 /// Resolves and merges every satisfiable import of `main` from the supplied
@@ -87,7 +90,8 @@ use crate::{
 /// `contracts` carries the two write-set modes documented on [`crate::link`]:
 /// `None` runs merge mechanics only, `Some(list)` holds every satisfied import
 /// to a declared write set — and one `list` does not mention to the claim that
-/// it writes nothing, which is what declaring nothing about it says.
+/// it writes nothing outside its own stack frames, which is what declaring
+/// nothing about it says.
 ///
 /// `options` carries what the merge does with the verification sections a linked
 /// external ships, which is also what decides whether they are decoded at all.
@@ -164,10 +168,91 @@ pub(crate) fn link(
     // scanner gap into a clean diagnostic instead of a silent miscompile.
     inf_wasmparser::validate(&merged).map_err(|e| LinkError::InvalidMergedModule(e.to_string()))?;
 
+    // Measured on the finished module, because only there does one call graph hold
+    // the program's functions and the libraries'.
+    if let Some(stack_pointer) = plan.stack_pointer {
+        check_stack_budget(&merged, stack_pointer, &options.entry_stack_reserves)?;
+    }
+
     Ok(LinkOutput {
         wasm: merged,
         warnings: plan.warnings,
     })
+}
+
+/// Refuses a merged module whose deepest call chain does not fit the stack that
+/// `stack_pointer`, one of its globals, starts.
+///
+/// The linker's proof that a library stays inside its frames assumes that no
+/// frame wraps past address 0, and this is what makes that true; see the
+/// documentation of `provenance::containment`.
+fn check_stack_budget(
+    merged: &[u8],
+    stack_pointer: StackPointer,
+    reserves: &BTreeMap<String, u32>,
+) -> Result<(), LinkError> {
+    let module = ParsedModule::parse(merged)?;
+    match stack_budget::check(&module, stack_pointer, reserves)? {
+        None => Ok(()),
+        Some(StackRefusal::Exceeded {
+            chain,
+            needed,
+            available,
+        }) => Err(LinkError::StackBudgetExceeded {
+            chain,
+            needed,
+            available,
+        }),
+        Some(StackRefusal::Unbounded { cycle }) => Err(LinkError::StackUnbounded { cycle }),
+        // Every merged closure passed the same check before the merge, so the
+        // function is one of the program's own.
+        Some(StackRefusal::NotCanonical { function }) => Err(LinkError::ProgramStackUnsupported(
+            ProgramStackProblem::NotCanonical { function },
+        )),
+    }
+}
+
+/// The stack pointer the program shares with the libraries in `stack_users`,
+/// which holds the address each one's own pointer starts at, or `None` when no
+/// library has a frame.
+///
+/// A program without a memory has no stack, and none of its addresses are in use.
+/// It gets a pointer of its own, at the first index past its globals and starting
+/// where the largest library stack does.
+fn shared_stack_pointer(
+    main: &ParsedModule,
+    stack_users: &BTreeMap<(&str, &str), u32>,
+) -> Result<Option<StackPointer>, LinkError> {
+    let Some(((module, field), _)) = stack_users.first_key_value() else {
+        return Ok(None);
+    };
+    if let Some(pointer) = main.stack_pointer() {
+        return Ok(Some(pointer));
+    }
+    if main.memory.is_some() {
+        return Err(LinkError::ProgramStackUnsupported(
+            ProgramStackProblem::NoStackPointer {
+                module: (*module).to_string(),
+                field: (*field).to_string(),
+            },
+        ));
+    }
+    Ok(stack_users.values().max().map(|&initial| StackPointer {
+        index: main.globals.len() as u32,
+        initial,
+    }))
+}
+
+/// The declaration of a stack pointer the linker adds.
+fn stack_pointer_global(pointer: StackPointer) -> GlobalDef {
+    GlobalDef {
+        ty: inf_wasmparser::GlobalType {
+            content_type: inf_wasmparser::ValType::I32,
+            mutable: true,
+            shared: false,
+        },
+        init: GlobalInit::I32(pointer.initial.cast_signed()),
+    }
 }
 
 /// Resolves the write-set contract governing one satisfied import.
@@ -175,10 +260,10 @@ pub(crate) fn link(
 /// The unchecked mode passes straight through. In the checked mode an import the
 /// list does not mention resolves to [`WriteContract::Unmentioned`], which is
 /// checked as strictly as an empty declared write set — "nothing declared" is
-/// exactly the claim that the closure writes nothing — and is never an
-/// exemption. It is kept distinct from an empty [`WriteContract::Declared`] so
-/// the rejection can say which of the two happened rather than describe a
-/// declaration nobody wrote.
+/// exactly the claim that the closure writes nothing outside its own stack
+/// frames — and is never an exemption. It is kept distinct from an empty
+/// [`WriteContract::Declared`] so the rejection can say which of the two happened
+/// rather than describe a declaration nobody wrote.
 ///
 /// The `find` is unambiguous because [`validate_contracts`] has already refused
 /// a list holding two entries for one `(module, field)`.
@@ -515,7 +600,14 @@ struct Plan {
     /// when it does not. The empty case is load-bearing rather than incidental:
     /// it is what turns a body that names a global against the closure scanner's
     /// verdict into a clean [`LinkError`] instead of a rebind onto main's state.
+    ///
+    /// A recognized stack pointer is the exception: it maps to
+    /// [`Self::stack_pointer`], and is missing here when that is `None`.
     external_global_remap: Vec<BTreeMap<u32, u32>>,
+    /// The one stack pointer of the output, by its output global index, when a
+    /// merged closure has a frame. `None` when none has, and then the program's
+    /// own pointer, if any, is a global like the others.
+    stack_pointer: Option<StackPointer>,
     /// What the completed merge owes the user beyond the bytes themselves.
     warnings: Vec<LinkWarning>,
     /// The single shared linear memory the output declares, reconciled across
@@ -704,6 +796,11 @@ impl Plan {
         // contributed once, as a unit, if any of them are touched.
         let mut external_contributes_globals = vec![false; externals.len()];
 
+        // The `(module, field)` of every import whose closure has a frame on the
+        // stack, against the address its module's stack pointer starts at.
+        // Ordered, so nothing decided from it depends on the import order.
+        let mut stack_users: BTreeMap<(&str, &str), u32> = BTreeMap::new();
+
         // 3. For every satisfied import, compute its closure, classify the tier,
         //    and allocate output indices + output types for the whole closure.
         for (import_idx, &(ext_idx, root)) in satisfied.iter().enumerate() {
@@ -747,9 +844,14 @@ impl Plan {
             // closures, so an absolute-address access is rejected as Tier C, and
             // holds a Tier-B closure to the import's declared write set.
             let contract = resolve_contract(contracts, logical_module, field);
-            let verdict = tier::classify(external, &cl, root, logical_module, field, &contract)?;
-            if verdict == Tier::B && !tier_b_fields.contains(field) {
+            let admission = tier::classify(external, &cl, root, logical_module, field, &contract)?;
+            if admission.tier == Tier::B && !tier_b_fields.contains(field) {
                 tier_b_fields.push(field.clone());
+            }
+            if admission.uses_stack
+                && let Some(pointer) = external.stack_pointer()
+            {
+                stack_users.insert((logical_module, field), pointer.initial);
             }
             external_contributes_globals[ext_idx] |= cl.effects.uses_globals;
 
@@ -759,12 +861,13 @@ impl Plan {
             // and checked once, after this loop, so the result cannot depend on
             // the order the imports are listed in. Incompatible fundamental
             // shapes (`memory64`/`shared`/page size) are rejected here, per
-            // memory. Only a closure that actually addresses memory contributes
-            // limits — the tier verdict above is the same distinction, Tier B
-            // versus A.
+            // memory. Only a closure that needs a memory contributes limits: one
+            // that touches it, or one that moves the stack pointer, since a
+            // program without a memory takes that pointer over and with it the
+            // stack below.
             memory.fold(
                 external.memory.as_ref(),
-                cl.effects.uses_memory,
+                cl.effects.uses_memory || admission.uses_stack,
                 cl.effects.uses_memory_grow,
                 logical_module,
                 field,
@@ -1033,7 +1136,12 @@ impl Plan {
         }
 
         // Build the output global space: main's globals keep indices `0..`, and
-        // each contributing external's are appended after them.
+        // each contributing external's are appended after them, all but a
+        // recognized stack pointer. That one is the same variable in every
+        // module, the lowest address in use of the one stack they share, so a
+        // library's accesses to it go to the program's. Two pointers into one
+        // memory would start at the same address and put the library's frames on
+        // top of the program's.
         //
         // Identical globals across two externals are **not** deduplicated, and
         // this is the one place where the merge's treatment of globals and its
@@ -1051,14 +1159,32 @@ impl Plan {
         // imports were satisfied, so the output global space depends only on the
         // input, not on the order the main module happens to list its imports in.
         let mut out_globals = main.globals.clone();
+        let stack_pointer = match shared_stack_pointer(main, &stack_users)? {
+            Some(pointer) => {
+                if pointer.index as usize == out_globals.len() {
+                    out_globals.push(stack_pointer_global(pointer));
+                }
+                Some(pointer)
+            }
+            None => None,
+        };
         let mut external_global_remap: Vec<BTreeMap<u32, u32>> =
             externals.iter().map(|_| BTreeMap::new()).collect();
         for (ext_idx, external) in externals.iter().enumerate() {
             if !external_contributes_globals[ext_idx] {
                 continue;
             }
-            for (source_idx, global) in external.globals.iter().enumerate() {
-                external_global_remap[ext_idx].insert(source_idx as u32, out_globals.len() as u32);
+            let own_pointer = external.stack_pointer().map(|pointer| pointer.index);
+            for (source_idx, global) in (0u32..).zip(&external.globals) {
+                if own_pointer == Some(source_idx) {
+                    // Without a shared pointer no merged body names this one, and
+                    // leaving it out of the map keeps a body that did an error.
+                    if let Some(shared) = stack_pointer {
+                        external_global_remap[ext_idx].insert(source_idx, shared.index);
+                    }
+                    continue;
+                }
+                external_global_remap[ext_idx].insert(source_idx, out_globals.len() as u32);
                 out_globals.push(global.clone());
             }
         }
@@ -1083,6 +1209,7 @@ impl Plan {
             external_type_remap,
             out_globals,
             external_global_remap,
+            stack_pointer,
             // Fixed order: Tier-B, then the maximum override, then the
             // verification policy's warnings.
             warnings: unbounded_reach_warning(&tier_b_fields, reconciled_memory.as_ref())
@@ -3000,17 +3127,18 @@ fn map_val_type(ty: &inf_wasmparser::ValType) -> Result<EncValType, LinkError> {
 /// - A closure that **grows** memory needs a maximum above the minimum, checked
 ///   against the final memory: a later module raising the minimum to the
 ///   maximum pins it just as surely as an earlier one.
-/// - An external whose closure **never touches memory** contributes nothing,
-///   whatever its module declares. Its memory section describes the machine it
-///   was compiled for, not one the merged output has to provide; see
-///   [`MemoryReconciler::fold`] for why dropping it is unobservable.
+/// - An external whose closure **neither touches memory nor moves the stack
+///   pointer** contributes nothing, whatever its module declares. Its memory
+///   section describes the machine it was compiled for, not one the merged
+///   output has to provide; see [`MemoryReconciler::fold`] for why dropping it
+///   is unobservable.
 /// - A closure that addresses memory when neither its module nor main declares
 ///   one has nothing to address, and is rejected (the guard, part C).
 struct MemoryReconciler {
     /// The main module's memory. When present, its maximum governs the output.
     main: Option<EncMemoryType>,
-    /// The declared memory of every external whose closure addresses memory, one
-    /// record per satisfied import.
+    /// The declared memory of every external whose closure needs one, one record
+    /// per satisfied import.
     contributions: Vec<Contribution>,
     /// The `(field, module, grows)` of every import whose closure addresses
     /// memory although its module declares none. Ordered, so the one the guard
@@ -3081,10 +3209,10 @@ impl MemoryReconciler {
 
     /// Records one satisfied import's memory and memory effects.
     ///
-    /// `uses_memory`/`uses_memory_grow` are the import closure's effects.
-    /// `uses_memory` decides whether this external's own declaration contributes
-    /// to the reconciled result at all; `uses_memory_grow` decides whether the
-    /// result must admit growth. The two are not independent: every operator
+    /// `needs_memory` says whether the import's closure touches memory or moves the
+    /// stack pointer, and decides whether this external's own declaration
+    /// contributes to the reconciled result at all; `uses_memory_grow` decides
+    /// whether the result must admit growth. The two are not independent: every operator
     /// that grows memory also uses it, so no growing closure goes unrecorded.
     ///
     /// Nothing is checked against the other imports here; that waits for
@@ -3092,7 +3220,7 @@ impl MemoryReconciler {
     fn fold(
         &mut self,
         ext_mem: Option<&inf_wasmparser::MemoryType>,
-        uses_memory: bool,
+        needs_memory: bool,
         uses_memory_grow: bool,
         module: &str,
         field: &str,
@@ -3108,8 +3236,8 @@ impl MemoryReconciler {
             reject_unsupported_memory_shape(ext_mem, field)?;
         }
 
-        // Record the external's declared limits only when its closure actually
-        // addresses memory. A module's memory section describes the machine
+        // Record the external's declared limits only when its closure needs a
+        // memory. A module's memory section describes the machine
         // *that module* was built for; it becomes a fact about the merged
         // output only if some merged body reads it. Folding it in
         // unconditionally let a pure function impose its module's page count
@@ -3120,10 +3248,10 @@ impl MemoryReconciler {
         //
         // Dropping it is unobservable, on three facts that must hold together:
         //
-        // - `uses_memory` is *closure-scoped*. `closure::compute` accumulates
-        //   it in `scan_body` over exactly the functions it returns in
-        //   `local_func_indices` — the same set the merge copies below — so
-        //   `false` means no body that reaches the output contains a memory
+        // - `needs_memory` is *closure-scoped*. `closure::compute` accumulates
+        //   the memory effect in `scan_body` over exactly the functions it
+        //   returns in `local_func_indices` — the same set the merge copies
+        //   below — so `false` means no body that reaches the output contains a memory
         //   operator. This is the argument `tier` already relies on to drop an
         //   external's globals and tables.
         // - Every operator family that reaches linear memory sets it:
@@ -3134,14 +3262,14 @@ impl MemoryReconciler {
         //   when they are in fact the operators that observe them most
         //   directly: `memory.size` returns the reconciled minimum, and
         //   `memory.grow` is answered by the reconciled maximum. Both count as
-        //   use, and both are excluded here when `uses_memory` is false.
+        //   use, and both are excluded here when `needs_memory` is false.
         //   Anything outside the allow-list is rejected before it could reach
         //   a body, so no unlisted operator can address memory silently.
         // - No dropped memory is written behind the closure's back at
         //   instantiation: `tier::classify` runs before this fold and rejects
         //   any external declaring a data segment, so an external reaching
         //   here has none to initialize the memory being dropped.
-        if !uses_memory {
+        if !needs_memory {
             return Ok(());
         }
         match ext_mem {

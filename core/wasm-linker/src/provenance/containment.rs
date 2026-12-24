@@ -20,7 +20,8 @@
 //!   into that frame wraps round to low memory, where the access does not trap.
 //!   Containment alone therefore admits nothing safely:
 //!   [`crate::stack_budget::check`] has to show as well that the deepest call
-//!   chain fits the stack.
+//!   chain fits the stack, and [`crate::link_with_options`] produces no module
+//!   until it has.
 //! - **Every body was walked to its end.** The walk can give up on a body, and
 //!   the calls it did not reach are missing from the summary, so a window may
 //!   then be too large. Such a body records a store whose region is unknown,
@@ -30,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::frame::{Exact, FrameForm, Region};
-use super::{Access, CallSite, FunctionSummary};
+use super::{CallSite, FunctionSummary};
 
 /// How many bytes a parameter is known to have in front of it, while the
 /// fixpoint in [`ParamWindows::compute`] runs. Ordered so that `min` is the meet.
@@ -140,23 +141,17 @@ impl ParamWindows {
         self.0.get(&func_idx)?.get(index).copied().flatten()
     }
 
-    /// Whether every byte `access` touches lies inside a stack frame: that of the
-    /// function it was recorded in, which is `func_idx` with the summary
-    /// `summary`, or a caller's, reached through a parameter.
+    /// Whether every byte of `region`, touched by an access in `func_idx`, lies
+    /// inside a stack frame: that function's own, which is `frame`, or a caller's,
+    /// reached through a parameter.
     ///
     /// For an [`super::AccessKind::Extent`] the bytes are those at the address it
     /// was recorded for. A `memory.copy` records one extent per address, so the
     /// copy stays inside frames only when both are contained.
-    pub(super) fn contains(
-        &self,
-        func_idx: u32,
-        summary: &FunctionSummary,
-        access: &Access,
-    ) -> bool {
-        let region = access.region;
+    pub(super) fn contains(&self, func_idx: u32, frame: FrameForm, region: Region) -> bool {
         match region.base {
             Exact::Unknown => false,
-            Exact::Frame { offset } => match summary.frame {
+            Exact::Frame { offset } => match frame {
                 FrameForm::Canonical(frame) => lies_within(region, offset, frame.size),
                 FrameForm::Absent | FrameForm::NotCanonical => false,
             },
@@ -206,22 +201,26 @@ fn passed_window(arg: Exact, caller_frame: FrameForm, caller_windows: &[Window])
 /// The exact value `call` passes in the callee's parameter position `index`,
 /// `Unknown` when the site records no such argument.
 fn arg_exact(call: &CallSite, index: usize) -> Exact {
-    call.arg_exacts.get(index).copied().unwrap_or_default()
+    call.args
+        .get(index)
+        .map(|arg| arg.exact)
+        .unwrap_or_default()
 }
 
 /// Whether the bytes of `region`, whose address operand is `displacement` past
 /// its base, all lie among the first `limit` bytes from the base.
 ///
-/// The operand is known only modulo 2^32. As long as the frame itself did not
-/// wrap, which the module documentation requires, the address WebAssembly forms
-/// is then the exact sum, or lies a positive multiple of 2^32 past it, which is
-/// out of bounds in any 32-bit memory.
+/// An operand below the base is refused even when the static offset brings the
+/// access back past it. WebAssembly does not wrap when it adds the offset, so
+/// with the base near address 0 the operand is a huge number and the access
+/// traps. At or above the base the operand is the exact sum, as long as the frame
+/// itself did not wrap, which the module documentation requires.
 fn lies_within(region: Region, displacement: i64, limit: u32) -> bool {
     let Some(width) = region.width else {
         return false;
     };
-    let start = i128::from(displacement) + i128::from(region.offset);
-    start >= 0 && start + i128::from(width) <= i128::from(limit)
+    let end = i128::from(displacement) + i128::from(region.offset) + i128::from(width);
+    displacement >= 0 && end <= i128::from(limit)
 }
 
 #[cfg(test)]

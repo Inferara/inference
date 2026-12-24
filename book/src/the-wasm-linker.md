@@ -152,7 +152,7 @@ appear in the merged output.
 
 The output has one linear memory, shared by the main module and every merged
 external whose closure touches memory, with a load, a store, `memory.size` or
-`memory.grow`; an external whose closure touches no memory contributes nothing,
+`memory.grow`, or has a stack frame in it; any other external contributes nothing,
 whatever its module declares. The merge records each satisfied import's memory
 and computes the output memory once, from all of them together. Fixing it import
 by import would make it depend on the order the main module lists its imports
@@ -299,8 +299,8 @@ classifies each closure:
 
 | Tier | What the closure may touch | Merged? | Admission condition |
 |------|---------------------------|---------|---------------------|
-| A | No memory, no table access, no data segments — arithmetic, optionally over its own globals | Yes | None beyond the operator allow-list |
-| B | Linear memory **only through caller-supplied pointers**; no own data segments, no table access; its own globals as scalar state, never as addresses | Yes | Provenance proof: every memory address is parameter-derived (see below); the closure's may-write set is covered by the `external fn` declaration's `mut` parameters (see [The Declared Write-Set Check](#the-declared-write-set-check)) |
+| A | None of the program's memory, no table access, no data segments — arithmetic, optionally over its own globals and stack frames | Yes | The operator allow-list; for a closure with stack frames, proof that every access stays inside them |
+| B | Linear memory **only through caller-supplied pointers**, and its own stack frames; no own data segments, no table access; its own globals as scalar state, never as addresses | Yes | Provenance proof: every memory address outside its own frames is parameter-derived (see below); the closure's may-write set is covered by the `external fn` declaration's `mut` parameters (see [The Declared Write-Set Check](#the-declared-write-set-check)) |
 | C | Own static data segments, or table/element use | No | Rejected with `LinkError::RequiresRelocatableBuild` |
 
 ### What Each Tier May Touch
@@ -324,22 +324,23 @@ to *address* memory is still rejected, because the address it produces is not
 parameter-derived. Writing one is no such hazard: a `global.set` between
 computing an address and using it leaves that address's provenance intact.
 
-If no Tier-C signals are present, the closure is Tier B when any body accesses
-linear memory (load, store, copy, fill, size, or grow), and Tier A otherwise.
+If no Tier-C signals are present, the closure is Tier B when any body does
+something with linear memory (load, store, copy, fill, size, or grow) beyond
+accessing its own stack frames, and Tier A otherwise.
 
-A library built by Inference itself meets that line through its shadow stack. A
-function with a frame addresses memory through `__stack_pointer`, a global, so
-provenance cannot derive its accesses from the root's parameters and the closure
-is rejected with `LinkError::RequiresRelocatableBuild`. A function gets a frame
-for a compound binding, for a call to a function returning a struct or an array,
-and for a call to a function returning a `u128` or `i128`, whose result the
-caller stages in its frame. So a library export that takes two `u64`s and does
-64-bit arithmetic is Tier A, and the same export stops being Tier A once it
-calls a 128-bit-returning helper internally, exactly as it would by calling a
-struct-returning one. A 128-bit `*`, `/` or `%` has the same effect: it calls a
-routine code generation synthesizes, which stores its result in the caller's
-staging region, so a library function applying one gets a frame and is refused
-the same way, as requiring a relocatable build.
+A library built by Inference itself shares the program's stack. A function gets a
+stack frame for a compound binding, for a call to a function returning a struct
+or an array, and for a call to a function returning a `u128` or `i128`, whose
+result the caller stages in its frame; a 128-bit `*`, `/` or `%` is such a call
+too. The frame is addressed through `__stack_pointer`, a global `infc` exports,
+and the merge maps the library's onto the program's, so the two never overlap. A
+library whose accesses all stay inside its own frames is still Tier A.
+
+The linker admits a frame only after it has shown that every access to it is at a
+constant position inside it, that every function restores the stack pointer, and
+that the deepest call chain of the merged module fits the stack. A library that
+fails the first two is refused with `LinkError::LibraryFrameRefused`, which says
+what to change, and a stack too small with `LinkError::StackBudgetExceeded`.
 
 Globals and table *use* are gated on **use**; data and element segments on
 **declaration**. A global no body reads or writes, and a table with no element
@@ -375,8 +376,8 @@ one-page `(memory 1 1)`, therefore clears the tier gate and fails at memory
 reconciliation with `LinkError::IncompatibleMemory`; a main whose `[memory]`
 maximum reaches the artifact's minimum reconciles.
 
-A Tier-A function carries no shared-memory surface at all: it reads its parameters,
-does arithmetic, and returns. Merge cost is a body copy, a type dedup, and an
+A Tier-A function touches nothing the program can observe in memory: it reads its
+parameters, computes, perhaps in a stack frame, and returns. Merge cost is a body copy, a type dedup, and an
 index rewrite.
 
 A Tier-B function shares the output's single linear memory — the main module's own,
@@ -509,10 +510,10 @@ the same pair an import is satisfied on — against the merged bytes, in one of
 two ways depending on what the declaration says:
 
 - **No parameter marked `mut`** (an empty declared set) is checked
-  *structurally*: the merged closure must record no `Store` access anywhere,
-  not merely an attributed write set that happens to come out empty. A caller
-  relying on "this closure writes nothing, anywhere" then inherits none of the
-  attribution pass's own assumptions.
+  *structurally*: the merged closure must record no `Store` access outside its
+  own stack frames, not merely an attributed write set that happens to come out
+  empty. A caller relying on "this closure changes no memory of mine" then
+  inherits none of the attribution pass's own assumptions.
 - **Some parameter marked `mut`** is checked against a second, forward
   least-fixpoint attribution pass — distinct from the greatest-fixpoint
   `trusted[g]` computation above — that computes, for every function `g` in
@@ -523,6 +524,9 @@ two ways depending on what the declaration says:
   The attributed set must be a subset of the declared one, or the link fails
   with `LinkError::UndeclaredExternWrite`, naming the offending parameter by
   index and, where the declaration gave it a name, by name.
+
+`mut` covers stores through an address you pass. A library's stores into its own
+stack frame need no `mut`; the linker proves they stay inside that frame.
 
 An import the checked mode's declaration list does not mention is treated as
 declaring **no** `mut` parameter, never skipped — see
@@ -545,12 +549,12 @@ That narrower guarantee is nonetheless enough to license one thing safely:
 `core/wasm-codegen`'s by-reference optimization elides a compound parameter's
 entry copy only when **every** external it reaches declares no `mut`
 parameter at all. An empty declared set forces the structural "no `Store`
-access anywhere" fact above, and a closure that never stores cannot disturb a
-caller's elided copy — no containment property is needed for that narrower
-claim. A *mixed* declaration (`writer(mut a, b)`) still costs every parameter
-it reaches a copy, including `b`'s: per-position elision is deliberately not
-implemented, because it would need the containment property this check does
-not have. See `core/wasm-codegen/docs/arrays-and-memory.md` for the codegen
+access outside its own frames" fact above. Those frames lie below the stack
+pointer the caller calls with, and every struct or array a caller passes lies at
+or above it, so such a closure cannot disturb a caller's elided copy. A *mixed*
+declaration (`writer(mut a, b)`) still costs every parameter it reaches a copy,
+including `b`'s: per-position elision is deliberately not implemented, because it
+would need the containment property this check does not have. See `core/wasm-codegen/docs/arrays-and-memory.md` for the codegen
 side of this decision.
 
 The attributed set can also be broader than "this parameter is itself a

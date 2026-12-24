@@ -68,7 +68,7 @@ by the transitive closure walk, before any output index is committed.
 
 The output has one linear memory, shared by the main module and every merged
 external whose closure touches memory, which a load, a store, `memory.size` and
-`memory.grow` all do. An external whose closure touches no memory contributes
+`memory.grow` all do, or has a stack frame in it. Any other external contributes
 nothing, whatever its module declares. The memory is computed once, from every
 contributing import together, so it does not depend on the order the main module
 lists its imports in — which is the order the program wrote its `external fn`
@@ -519,28 +519,36 @@ Whether an external function can be merged depends on what its transitive closur
 touches. The tier model ships the common cases first and gates the hard case
 behind a clear error rather than attempting an unsound merge.
 
-### Tier A — No Linear-Memory Access
+### Tier A — No Access to the Program's Memory
 
-No memory accesses, no table access, no data segments. The closure may read and
-write its own module's globals. Examples: `sum`, `sub`, `abs`, any function that
+No memory accesses outside the closure's own stack frames, no table access, no
+data segments. The closure may read and write its own module's globals. Examples: `sum`, `sub`, `abs`, any function that
 only reads its parameters and does arithmetic, and a function that keeps a
 counter or a mode flag in a global.
 
 Merge cost: copy the body, dedup the type, rewrite `call` targets and global
 indices. No address relocation needed.
 
-An Inference-built function is Tier A only while it has no shadow-stack frame:
-a frame is addressed through `__stack_pointer`, a global, which provenance
-rejects as `LinkError::RequiresRelocatableBuild`. A compound binding gives a
-function a frame, and so does a call to a function returning a struct or an
-array, or a `u128` or `i128`, whose result the caller stages in its frame. A
-library export that takes two `u64`s and does 64-bit arithmetic is Tier A; the
-same export stops being Tier A once it calls a 128-bit-returning helper
-internally, exactly as it would by calling a struct-returning one. A 128-bit
-`*`, `/` or `%` has the same effect: it calls a routine code generation
-synthesizes, which stores its result in the caller's staging region, so a
-library function applying one gets a frame and is refused the same way, as
-requiring a relocatable build.
+A library built by Inference itself shares the program's stack. A function gets a
+stack frame for a compound binding, for a call to a function returning a struct
+or an array, and for a call to a function returning a `u128` or `i128`, whose
+result the caller stages in its frame; a 128-bit `*`, `/` or `%` is such a call
+too. The frame is addressed through `__stack_pointer`, a global `infc` exports,
+and the merge maps the library's onto the program's, so the two never overlap. A
+library whose accesses all stay inside its own frames is still Tier A.
+
+The linker admits a frame only after it has shown that every access to it is at a
+constant position inside it, that every function restores the stack pointer, and
+that the deepest call chain of the merged module fits the stack. A library that
+fails the first two is refused with `LinkError::LibraryFrameRefused`, which says
+what to change, and a stack too small with `LinkError::StackBudgetExceeded`.
+
+That last check assumes the program's stack is laid out as `infc` lays it out: it
+fills the addresses from 0 up to the initial value of `__stack_pointer`, and
+nothing else lives there. The bytes of a module cannot confirm it, so a program
+built another way that keeps data below its stack is linked without a warning
+although a library's frames may overwrite the data. A host that calls back into
+the program from an imported function uses stack this check does not count.
 
 ```wat
 ;; Tier A: pure arithmetic — trivially mergeable
@@ -640,10 +648,10 @@ denotes. The linker checks the claim, keyed on `(module, field)` — the same
 pair an import is satisfied on:
 
 - **No parameter marked `mut`** (an empty declared set) is checked
-  *structurally* — the merged closure must record no `Store` access at all,
-  not merely an attributed write set that came out empty — because a caller
-  relying on "this closure writes nothing, anywhere" inherits none of the
-  attribution pass's own assumptions.
+  *structurally* — the merged closure must record no `Store` access outside its
+  own stack frames, not merely an attributed write set that came out empty —
+  because a caller relying on "this closure changes no memory of mine" inherits
+  none of the attribution pass's own assumptions.
 - **Some parameter marked `mut`** is checked against a second, forward
   least-fixpoint attribution pass, distinct from the greatest-fixpoint
   `trusted[g]` pass above: it computes, for every function in the closure,
@@ -656,6 +664,9 @@ pair an import is satisfied on:
   attributed set must be a subset of the declared one, or the link fails with
   `LinkError::UndeclaredExternWrite`, naming the offending parameter by index
   and, where the declaration named it, by name.
+
+`mut` covers stores through an address you pass. A library's stores into its own
+stack frame need no `mut`; the linker proves they stay inside that frame.
 
 An import the checked mode's declaration list does not mention is treated as
 declaring **no** `mut` parameter, never skipped — see
@@ -674,12 +685,12 @@ That narrower guarantee nonetheless licenses one thing safely:
 `core/wasm-codegen`'s by-reference optimization elides a compound parameter's
 entry copy only when **every** external it reaches declares no `mut`
 parameter at all. An empty declared set forces the structural "no `Store`
-access anywhere" fact above, and a closure that never stores cannot disturb a
-caller's elided copy — no containment property is needed for that narrower
-claim. A *mixed* declaration (`writer(mut a, b)`) still costs every parameter
-it reaches a copy, including `b`'s: per-position elision is deliberately not
-implemented, since it would need the containment property this check does not
-have. See `core/wasm-codegen/docs/arrays-and-memory.md` for the codegen side
+access outside its own frames" fact above. Those frames lie below the stack
+pointer the caller calls with, and every struct or array a caller passes lies at
+or above it, so such a closure cannot disturb a caller's elided copy. A *mixed*
+declaration (`writer(mut a, b)`) still costs every parameter it reaches a copy,
+including `b`'s: per-position elision is deliberately not implemented, since it
+would need the containment property this check does not have. See `core/wasm-codegen/docs/arrays-and-memory.md` for the codegen side
 of this decision.
 
 The attribution's affine support also makes the required declaration broader
@@ -743,21 +754,29 @@ that applies so one error names all of them:
 | closure uses `call_indirect` / `table.*` / `ref.func` | performs an indirect call or otherwise names the table space |
 | `module.element_count > 0` | declares an element segment |
 
-If that list is empty and no body accesses memory (load/store/copy/fill/size/grow),
-the closure is Tier A and the decision is over. Otherwise
+If that list is empty, `provenance::uses_shared_stack` checks that every function
+of the closure restores the stack pointer it shares with the program, whether or
+not it accesses memory, and refuses the closure with `LibraryFrameRefused` if one
+does not.
+
+If then no body accesses memory (load/store/copy/fill/size/grow), the closure is
+Tier A and the decision is over. Otherwise
 `provenance::verify_param_addressing` runs, and it is the second half of the same
 decision rather than a check applied to a settled tier: it either admits the
-closure as Tier B or produces the fourth Tier-C reason, *accesses memory at an
+closure, as Tier A when it stays inside its own stack frames and as Tier B
+otherwise, or produces the fourth Tier-C reason, *accesses memory at an
 address not derived from the exported function's parameters*. A rejection there is
 reported as `RequiresRelocatableBuild` exactly like the three above, and is always
-alone — the analysis stops at the first address it cannot account for.
+alone — the analysis stops at the first address it cannot account for. When that
+address leads back to a stack frame, the refusal is `LibraryFrameRefused` instead,
+which names the function and what to change.
 
 Success carries a second obligation now, not only the tier verdict. On
 admission `verify_param_addressing` also returns the closure's may-write
 set — which root parameters each `Store` access's address may derive from,
 computed by a distinct forward least-fixpoint attribution pass over the same
 call graph — and `tier::classify` checks it against the `external fn`
-declaration's `mut` parameters before returning `Tier::B`, failing with
+declaration's `mut` parameters before returning a tier, failing with
 `LinkError::UndeclaredExternWrite` rather than `RequiresRelocatableBuild` when
 the declaration falls short. See [Declared Write-Set Check](#declared-write-set-check).
 
@@ -821,8 +840,10 @@ table the output does not have and validation rejects it as unknown.
 ### Merged globals
 
 The output global space is the main module's globals at indices `0..`, followed
-by the whole global section of each external whose merged closure reads or writes
-one. Main's indices never shift, so its bodies and its global exports need no
+by the global section of each external whose merged closure reads or writes one,
+less its stack pointer when that is recognized: a mutable `i32` exported as
+`__stack_pointer` and starting inside the memory the external declares. Accesses to
+that go to the main module's own pointer. Main's indices never shift, so its bodies and its global exports need no
 rewriting. Externals are appended in slice order, so the layout depends only on
 the input.
 
@@ -837,15 +858,16 @@ writes silently become the other's reads.
 re-indexes a global correctly and relocates its *value* not at all, and in real
 toolchain output that value is often an address: `__stack_pointer` and
 `__heap_base` hold positions in the layout the external was compiled for. Two
-things keep the admitted set narrow. A closure that touches memory is Tier B, so
-address provenance runs and treats a value read from a global as not
-parameter-derived — which rejects the shadow-stack idiom outright. And the main
-module cannot name an external's globals at all, since its own indices are
-unchanged and a main that *imports* a global is rejected up front.
+things keep the admitted set narrow. Address provenance runs for every closure
+that touches memory and treats a value read from a global as not
+parameter-derived — which rejects the shadow-stack idiom of an external whose
+stack pointer is not recognized. And the main module cannot name an external's
+globals at all, since its own indices are unchanged and a main that *imports* a
+global is rejected up front.
 
 That protection is conditional: provenance runs only for a memory-touching
-closure. An external that merely *returns* `global.get $__stack_pointer` to a
-caller which then dereferences it is Tier A, admitted, and hands over an address
+closure. An external that merely *returns* an unexported
+`global.get $__stack_pointer` to a caller which then dereferences it is Tier A, admitted, and hands over an address
 that means something else after the merge. This is not opened by merging globals
 — nothing analyzes a scalar an external returns, and the same function written as
 `i32.const 1048576` links today with no global anywhere — but merging globals
@@ -1050,8 +1072,9 @@ The safety allow-list (`src/safety.rs`) provides an independent per-opcode backs
 | `src/provenance.rs` | `verify_param_addressing` — the address-provenance abstract interpretation proving Tier-B addresses are parameter-derived; also runs the root write-set attribution and returns it |
 | `src/provenance/attribution.rs` | `root_write_set` — the forward least-fixpoint pass computing, for a memory-touching closure, which of the *root export's* parameters each `Store` access's address may be attributed to |
 | `src/provenance/frame.rs` | `frame_form` — whether a function handles `__stack_pointer` exactly as `infc` does — and `Exact`, a value's constant distance from the frame pointer or a parameter |
-| `src/provenance/containment.rs` | `ParamWindows` — whether an access stays inside a stack frame. Computed in tests only: no access is admitted on it yet |
-| `src/stack_budget.rs` | `check` — whether a module's deepest call chain fits its shadow stack. Not run by any link yet |
+| `src/provenance/containment.rs` | `ParamWindows` — whether an access stays inside a stack frame. An access that does is admitted without deriving from a parameter |
+| `src/provenance/refusal.rs` | `frame_refusal` — which function a closure with a stack frame was refused for, and why |
+| `src/stack_budget.rs` | `check` — whether the merged module's deepest call chain fits its shadow stack. Run when a library has a frame |
 | `src/merge.rs` | `Plan::build` + `Plan::emit` — the full merge pass; index allocation, type dedup, body re-encoding, the main module's data segments, name section, `inference.spec_funcs` remap, `inference.hspecs` re-encode, the `inference.checked` remap and its reachability check, the `inference.bounds_elided` remap, and the external-specification policy (the dropped-obligations report, and the adoption of a library's universal obligations) |
 | `src/rewrite.rs` | `reencode_body` — operator-level re-encoding under a new index space; `call_edges` — the call targets of one body, read off the same operator stream |
 | `src/checked.rs` | The `inference.checked` custom section — the guarded-function list the reachability check in `src/merge.rs` reads — decoded through `src/func_list.rs` |

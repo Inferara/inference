@@ -51,9 +51,13 @@ actually stores through, and rejects the link when that set is not covered by
 the declaration. An external whose body stores through an *undeclared*
 parameter fails to link with `UndeclaredExternWrite`; a parameter declared
 `mut` that the body never writes through links anyway, since `mut` here is a
-permission the body is not obliged to exercise. The linker's side of this
-check — including exactly what it does and does not prove about *where* a
-declared store lands — is the subject of
+permission the body is not obliged to exercise.
+
+`mut` covers stores through an address you pass. A library's stores into its own
+stack frame need no `mut`; the linker proves they stay inside that frame.
+
+The linker's side of this check — including exactly what it does and does not
+prove about *where* a declared store lands — is the subject of
 [The WASM Linker](the-wasm-linker.md).
 
 The word *linked* carries the whole of what makes this a check rather than a
@@ -737,9 +741,9 @@ Not all external functions can be merged. The linker classifies each closure:
 
 | Tier | What the function touches | Merged? |
 |------|--------------------------|---------|
-| A | No memory, no global or table access, no data — pure arithmetic | Yes |
-| B | Memory only through caller-supplied pointers (e.g., `sort(ptr, len)`) | Yes |
-| C | Own static data, global access, or indirect-call tables | No — requires a relocatable build |
+| A | None of the program's memory, no table access, no data: arithmetic, possibly with local arrays and structs in its own stack frame | Yes |
+| B | Memory through caller-supplied pointers (e.g., `sort(ptr, len)`) as well | Yes |
+| C | Own static data, indirect-call tables, or memory addressed any other way | No — requires a relocatable build |
 
 Tiers A and B turn on what the closure *uses*. A global the function never reads
 or writes, and a table with no element segment that nothing names, do not force

@@ -44,7 +44,7 @@ fn verdicts(summaries: &BTreeMap<u32, FunctionSummary>) -> Vec<Vec<bool>> {
             summary
                 .accesses
                 .iter()
-                .map(|access| windows.contains(func_idx, summary, access))
+                .map(|access| windows.contains(func_idx, summary.frame, access.region))
                 .collect()
         })
         .collect()
@@ -144,7 +144,7 @@ fn an_address_is_followed_through_constant_arithmetic() {
             "below the frame, and back in by the static offset",
             "local.get 1 i32.const 4 i32.sub i32.load offset=4 drop
              local.get 1 i32.const 4 i32.sub i32.load offset=3 drop",
-            &[true, false],
+            &[false, false],
         ),
         (
             "a constant on either side of `i32.add`",
@@ -201,11 +201,6 @@ fn a_value_with_no_known_distance_from_the_frame_is_not_contained() {
     assert_in_root(&[
         ("the root's own pointer", "local.get 0 i32.load drop", &[false]),
         ("a constant address", "i32.const 0 i32.load drop", &[false]),
-        (
-            "a copy of the frame pointer, past a block nothing falls out of",
-            "local.get 1 local.set 2 block unreachable end local.get 2 i32.load drop",
-            &[false],
-        ),
         (
             "the frame pointer scaled by one",
             "local.get 1 i32.const 1 i32.mul i32.load drop",
@@ -315,7 +310,7 @@ fn an_i64_parameter_keeps_no_base_through_arithmetic() {
     let passed: Vec<Vec<Exact>> = summaries(functions)[&0]
         .calls
         .iter()
-        .map(|call| call.arg_exacts.clone())
+        .map(|call| call.args.iter().map(|arg| arg.exact).collect::<Vec<_>>())
         .collect();
     let param = |index, offset| Exact::Param { index, offset };
     assert_eq!(
@@ -336,16 +331,6 @@ fn the_frame_pointer_and_unwritten_parameters_outlast_lost_control_flow() {
             "a loop that writes other locals",
             "loop i32.const 0 local.set 2 local.get 0 br_if 0 end",
         ),
-        ("a block nothing falls out of", "block unreachable end"),
-        ("a loop nothing falls out of", "loop br 0 end"),
-        (
-            "arms that both return",
-            "local.get 0 if
-               local.get 1 i32.const 16 i32.add global.set 0 return
-             else
-               local.get 1 i32.const 16 i32.add global.set 0 return
-             end",
-        ),
     ] {
         let access = "local.get 1 i32.load offset=12 drop
              local.get 1 i32.load offset=13 drop";
@@ -363,6 +348,57 @@ fn the_frame_pointer_and_unwritten_parameters_outlast_lost_control_flow() {
             [true, false, true, false],
             "{name}"
         );
+    }
+}
+
+#[test]
+fn code_that_nothing_reaches_holds_no_access() {
+    let past_the_end = "local.get 1 i32.load offset=64 drop local.get 1 call 1";
+    for (name, control) in [
+        ("a block left by a trap", "block unreachable end"),
+        ("an endless loop", "loop br 0 end"),
+        (
+            "arms that both return",
+            "local.get 0 if
+               local.get 1 i32.const 32 i32.add global.set 0 return
+             else
+               local.get 1 i32.const 32 i32.add global.set 0 return
+             end",
+        ),
+    ] {
+        let functions = root(&format!("{control} {past_the_end}")) + "(func (param i32))";
+        assert_eq!(containment(&functions)[0], [false; 0], "{name}");
+        assert_eq!(windows(&functions)[1], [None], "{name}: the call never happens");
+    }
+}
+
+#[test]
+fn a_copy_of_the_frame_pointer_outlasts_a_loop_left_by_a_branch() {
+    // `infc` keeps an array's address in a local of its own, and ends every loop
+    // body with a branch back to the header.
+    for (name, body, expected) in [
+        ("unwritten", "local.get 0 br_if 1 br 0", &[true, false][..]),
+        (
+            "left from two places",
+            "local.get 0 br_if 1 local.get 0 if br 2 end br 0",
+            &[true, false],
+        ),
+        (
+            "moved by the body",
+            "local.get 0 br_if 1 local.get 2 i32.const 4 i32.add local.set 2 br 0",
+            &[false, false],
+        ),
+        (
+            "moved before one of two ways out",
+            "local.get 0 br_if 1 local.get 0 if local.get 1 i32.const 4 i32.add local.set 2 br 2 end br 0",
+            &[false, false],
+        ),
+    ] {
+        let functions = root(&format!(
+            "local.get 1 local.set 2 block loop {body} end end
+             local.get 2 i32.load offset=28 drop local.get 2 i32.load offset=29 drop"
+        ));
+        assert_eq!(containment(&functions)[0], expected, "{name}");
     }
 }
 

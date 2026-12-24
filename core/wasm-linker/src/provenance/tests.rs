@@ -968,7 +968,7 @@ fn single_function_memory_closure_is_still_analyzed() {
 /// `func_index` as the closure root and every function as in the closure.
 fn verify(module_wat: &str, func_indices: &[u32], root: u32) -> Result<RootWriteSet, LinkError> {
     let m = module(module_wat);
-    verify_param_addressing(&m, func_indices, root, "export")
+    verify_param_addressing(&m, func_indices, root, "export").map(|a| a.write_set)
 }
 
 #[test]
@@ -2554,13 +2554,14 @@ fn w21_memory_init_attributes_its_destination() {
 // ---------------------------------------------------------------------------
 
 /// A summary with one memory access and no calls.
-fn summary_with_access(param_count: usize, kind: AccessKind, dep: Linear) -> FunctionSummary {
+fn summary_with_access(param_count: usize, kind: AccessKind, prov: Prov) -> FunctionSummary {
     FunctionSummary {
         param_count,
         accesses: vec![Access {
             kind,
-            dep,
+            prov,
             region: Region::UNKNOWN,
+            copies_with: None,
         }],
         ..FunctionSummary::default()
     }
@@ -2573,7 +2574,7 @@ fn w12_a_store_depending_on_no_param_widens_to_every_root_param() {
     // the set widens rather than reading as "writes nothing".
     let summaries = std::collections::BTreeMap::from([(
         0u32,
-        summary_with_access(2, AccessKind::Store, Linear::default()),
+        summary_with_access(2, AccessKind::Store, Prov::NotParam),
     )]);
 
     let w = super::attribution::root_write_set(&summaries, 0, 2);
@@ -2596,7 +2597,7 @@ fn w13_a_store_in_a_root_unreachable_function_widens_to_every_root_param() {
         ),
         (
             7u32,
-            summary_with_access(1, AccessKind::Store, Linear::of_param(0)),
+            summary_with_access(1, AccessKind::Store, Prov::Param(Linear::of_param(0))),
         ),
     ]);
 
@@ -2611,7 +2612,7 @@ fn w14_a_reachable_store_is_not_widened() {
     // attributes normally, so those two are not passing on a broken harness.
     let summaries = std::collections::BTreeMap::from([(
         0u32,
-        summary_with_access(2, AccessKind::Store, Linear::of_param(1)),
+        summary_with_access(2, AccessKind::Store, Prov::Param(Linear::of_param(1))),
     )]);
 
     let w = super::attribution::root_write_set(&summaries, 0, 2);
@@ -2625,7 +2626,7 @@ fn w15_a_load_that_cannot_be_attributed_is_not_a_write() {
     // empty and `never_stores` true — the widening is not a blanket panic button.
     let summaries = std::collections::BTreeMap::from([(
         0u32,
-        summary_with_access(2, AccessKind::Load, Linear::default()),
+        summary_with_access(2, AccessKind::Load, Prov::NotParam),
     )]);
 
     let w = super::attribution::root_write_set(&summaries, 0, 2);
@@ -2643,7 +2644,7 @@ fn w16_the_widening_reaches_root_params_past_the_mask_range() {
     // name those parameters.
     let summaries = std::collections::BTreeMap::from([(
         0u32,
-        summary_with_access(70, AccessKind::Store, Linear::default()),
+        summary_with_access(70, AccessKind::Store, Prov::NotParam),
     )]);
 
     let w = super::attribution::root_write_set(&summaries, 0, 70);
@@ -2666,13 +2667,15 @@ fn w22_one_unattributed_store_widens_even_beside_an_attributed_one() {
             accesses: vec![
                 Access {
                     kind: AccessKind::Store,
-                    dep: Linear::of_param(0),
+                    prov: Prov::Param(Linear::of_param(0)),
                     region: Region::UNKNOWN,
+                    copies_with: None,
                 },
                 Access {
                     kind: AccessKind::Store,
-                    dep: Linear::default(),
+                    prov: Prov::NotParam,
                     region: Region::UNKNOWN,
+                    copies_with: None,
                 },
             ],
             ..FunctionSummary::default()
@@ -2699,15 +2702,14 @@ fn w23_a_call_site_arity_mismatch_contributes_nothing() {
                 param_count: 2,
                 calls: vec![CallSite {
                     callee: 1,
-                    arg_deps: vec![Linear::of_param(0)],
-                    arg_exacts: vec![Exact::Unknown],
+                    args: vec![Value::of(Prov::Param(Linear::of_param(0)))],
                 }],
                 ..FunctionSummary::default()
             },
         ),
         (
             1u32,
-            summary_with_access(2, AccessKind::Store, Linear::of_param(1)),
+            summary_with_access(2, AccessKind::Store, Prov::Param(Linear::of_param(1))),
         ),
     ]);
 
@@ -2743,28 +2745,73 @@ fn exact_bases_that_would_outlast_the_round_cap_reject_nothing() {
 }
 
 #[test]
-fn a_contained_frame_access_is_still_refused() {
-    // Every access stays inside the frame, and one of them is in a helper that
-    // reaches it through its parameter. The containment proof has no say in the
-    // verdict, which rests on the caller's parameters alone.
+fn accesses_that_stay_in_a_frame_are_admitted_and_attributed_to_nothing() {
+    // One access is in a helper that reaches the frame through its parameter.
+    let framed = |extra: &str| {
+        module(&format!(
+            r#"(module (memory 1)
+                 (global $sp (export "__stack_pointer") (mut i32) (i32.const 65536))
+                 (func (export "f") (param i32) (local i32)
+                   global.get $sp i32.const 16 i32.sub local.tee 1 global.set $sp
+                   local.get 1 i32.const 0 i32.store
+                   local.get 1 call 1 {extra}
+                   local.get 1 i32.const 16 i32.add global.set $sp)
+                 (func (param i32) local.get 0 i32.const 0 i32.store offset=8))"#
+        ))
+    };
+    let own = verify_param_addressing(&framed(""), &[0, 1], 0, "f").expect("admitted");
+    assert!(own.stays_in_frames);
+    assert!(own.write_set.never_stores());
+
+    for sizing in ["memory.size drop", "i32.const 1 memory.grow drop"] {
+        let observes = verify_param_addressing(&framed(sizing), &[0, 1], 0, "f").expect("admitted");
+        assert!(!observes.stays_in_frames, "{sizing}");
+        assert!(observes.write_set.never_stores(), "{sizing}");
+    }
+
+    let reading = framed("local.get 0 i32.load drop");
+    let reads = verify_param_addressing(&reading, &[0, 1], 0, "f").expect("admitted");
+    assert!(!reads.stays_in_frames);
+    assert!(reads.write_set.never_stores());
+
+    let writing = framed("local.get 0 i32.const 0 i32.store");
+    let writes = verify_param_addressing(&writing, &[0, 1], 0, "f").expect("admitted");
+    assert!(!writes.stays_in_frames);
+    assert!(!writes.write_set.never_stores());
+    assert_eq!(writes.write_set.may_store_through(), [0]);
+}
+
+#[test]
+fn an_access_outside_every_frame_is_refused_beside_contained_ones() {
+    // The first store is contained; the second must still sink the closure.
     let m = module(
         r#"(module (memory 1)
              (global $sp (export "__stack_pointer") (mut i32) (i32.const 65536))
-             (func (export "f") (param i32) (local i32)
-               global.get $sp i32.const 16 i32.sub local.tee 1 global.set $sp
-               local.get 1 i32.const 0 i32.store
-               local.get 1 call 1
-               local.get 1 i32.const 16 i32.add global.set $sp)
-             (func (param i32) local.get 0 i32.load drop))"#,
+             (func (export "f") (local i32)
+               global.get $sp i32.const 16 i32.sub local.tee 0 global.set $sp
+               local.get 0 i32.const 0 i32.store
+               i32.const 1024 i32.const 0 i32.store
+               local.get 0 i32.const 16 i32.add global.set $sp))"#,
     );
-    assert_eq!(containment::tests::module_containment(&m), [[true], [true]]);
+    let refusal = verify_param_addressing(&m, &[0], 0, "f").expect_err("refused");
+    assert!(
+        matches!(refusal, LinkError::RequiresRelocatableBuild { .. }),
+        "{refusal:?}"
+    );
+}
 
-    let refusal = verify_param_addressing(&m, &[0, 1], 0, "f").expect_err("refused");
-    assert_eq!(
-        refusal.to_string(),
-        "external function `f` requires a relocatable build: accesses memory at an address not \
-         derived from the exported function's parameters (a constant, a module-internal address, \
-         or an argument a caller never supplied); a relocatable build is required to place its \
-         data safely"
-    );
+#[test]
+fn a_parameter_copied_before_a_loop_is_still_derived_after_it() {
+    // The loop is left by a branch, and its own end is never reached.
+    let after_loop = |body: &str| {
+        format!(
+            "(module (memory 1) (func (export \"f\") (param i32 i32) (local i32)
+               local.get 0 local.set 2
+               block loop local.get 1 br_if 1 {body} br 0 end end
+               local.get 2 i32.load drop))"
+        )
+    };
+    assert!(accepts(&after_loop(""), 2));
+    assert!(accepts(&after_loop("local.get 2 i32.const 4 i32.add local.set 2"), 2));
+    assert!(!accepts(&after_loop("i32.const 1024 local.set 2"), 2));
 }

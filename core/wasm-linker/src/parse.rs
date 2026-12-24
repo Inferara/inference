@@ -121,6 +121,9 @@ pub(crate) struct DataSegment {
     pub bytes: Vec<u8>,
 }
 
+/// The bytes in one page of linear memory.
+const WASM_PAGE_BYTES: u64 = 65536;
+
 /// How a data segment initializes memory: at instantiation (active) or only
 /// when a `memory.init` names it (passive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +328,20 @@ impl ParsedModule {
         self.func_names.get(&func_idx).map(String::as_str)
     }
 
+    /// The name a diagnostic gives a function: its debug name, else a name it is
+    /// exported under, else its index.
+    pub(crate) fn display_name(&self, func_idx: u32) -> String {
+        let exported = || {
+            self.exports
+                .iter()
+                .find(|e| e.kind == ExternalKind::Func && e.index == func_idx)
+                .map(|e| e.name.as_str())
+        };
+        self.func_name(func_idx)
+            .or_else(exported)
+            .map_or_else(|| format!("function {func_idx}"), str::to_string)
+    }
+
     /// The function index an export of this name resolves to, if it is a
     /// function export.
     pub(crate) fn exported_func_index(&self, name: &str) -> Option<u32> {
@@ -336,9 +353,12 @@ impl ParsedModule {
 
     /// The module's shadow-stack pointer: the global exported as
     /// `__stack_pointer`, provided it is a mutable `i32` starting at an
-    /// `i32.const`. The export name is the only evidence a module gives that a
-    /// global holds a stack position, so a pointer left unexported is not
-    /// recognized.
+    /// `i32.const` inside the module's memory. The export name is the only evidence
+    /// a module gives that a global holds a stack position, so a pointer left
+    /// unexported is not recognized.
+    ///
+    /// A global starting past the memory the module declares names no stack that
+    /// exists, and a program that took it over would trap on its first frame.
     ///
     /// `None` for a module with any non-function import. Such an import may be a
     /// global, which would sit below the defined ones in the index space, and
@@ -358,10 +378,10 @@ impl ParsedModule {
         };
         let is_pointer =
             global.ty.mutable && !global.ty.shared && global.ty.content_type == ValType::I32;
-        is_pointer.then_some(StackPointer {
-            index,
-            initial: initial.cast_unsigned(),
-        })
+        let initial = initial.cast_unsigned();
+        let memory_bytes = self.memory?.initial.saturating_mul(WASM_PAGE_BYTES);
+        (is_pointer && u64::from(initial) <= memory_bytes)
+            .then_some(StackPointer { index, initial })
     }
 
     /// Parses `bytes` into the owned representation, recording `logical_module`
@@ -1068,13 +1088,13 @@ mod tests {
             .stack_pointer()
         };
         assert_eq!(
-            pointer("(global (mut i32) (i32.const -16))"),
+            pointer("(memory 1) (global (mut i32) (i32.const 16))"),
             Some(StackPointer {
                 index: 0,
-                initial: u32::MAX - 15
+                initial: 16
             })
         );
-        assert_eq!(pointer("(global i32 (i32.const 16))"), None);
+        assert_eq!(pointer("(memory 1) (global i32 (i32.const 16))"), None);
         assert_eq!(
             pointer(r#"(import "env" "memory" (memory 1)) (global (mut i32) (i32.const 16))"#),
             None
@@ -1127,10 +1147,28 @@ mod tests {
             "(shared mut i32) (i32.const 16)",
         ] {
             let module = parse(&format!(
-                r#"(module (global {global}) (export "__stack_pointer" (global 0)))"#
+                r#"(module (memory 1) (global {global}) (export "__stack_pointer" (global 0)))"#
             ));
             assert_eq!(module.stack_pointer(), None, "{global}");
         }
+    }
+
+    #[test]
+    fn a_stack_pointer_starts_inside_its_modules_memory() {
+        let pointer = |memory: &str, initial: i64| {
+            parse(&format!(
+                r#"(module {memory} (global (mut i32) (i32.const {initial}))
+                     (export "__stack_pointer" (global 0)))"#
+            ))
+            .stack_pointer()
+            .map(|pointer| pointer.initial)
+        };
+        assert_eq!(pointer("(memory 1)", 65536), Some(65536), "at its end");
+        assert_eq!(pointer("(memory 1 9)", 65537), None, "past its minimum");
+        assert_eq!(pointer("(memory 1)", -16), None);
+        assert_eq!(pointer("(memory 65536)", -16), Some(u32::MAX - 15));
+        assert_eq!(pointer("(memory 0)", 0), Some(0));
+        assert_eq!(pointer("", 16), None, "no memory");
     }
 
     #[test]

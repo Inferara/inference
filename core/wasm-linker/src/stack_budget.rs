@@ -43,13 +43,13 @@ use crate::provenance::{FrameForm, collect_operators, frame_form};
 use crate::safety::{check_operator, is_verification_only};
 
 /// Why a module's stack use cannot be accepted. Functions are named as
-/// [`function_name`] names them.
+/// [`ParsedModule::display_name`] names them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StackRefusal {
     /// The deepest chain needs more bytes than the stack has.
     Exceeded {
         /// The chain in call order. Its byte counts sum to `needed`.
-        chain: Vec<ChainLink>,
+        chain: Vec<StackCharge>,
         needed: u64,
         available: u32,
     },
@@ -62,9 +62,9 @@ pub(crate) enum StackRefusal {
     NotCanonical { function: String },
 }
 
-/// One charge on a call chain.
+/// One charge on a call chain; see [`LinkError::StackBudgetExceeded`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ChainLink {
+pub enum StackCharge {
     /// The stack taken before `export` is entered, by whatever wraps it. Only
     /// ever the first link.
     Reserve { export: String, bytes: u32 },
@@ -113,7 +113,7 @@ pub(crate) fn check(
     }
     if let Some(func_idx) = not_canonical {
         return Ok(Some(StackRefusal::NotCanonical {
-            function: function_name(module, func_idx),
+            function: module.display_name(func_idx as u32),
         }));
     }
 
@@ -143,7 +143,7 @@ pub(crate) fn check(
 
     let reserve = entry_reserves
         .get(&entry)
-        .map(|&(export, bytes)| ChainLink::Reserve {
+        .map(|&(export, bytes)| StackCharge::Reserve {
             export: export.to_string(),
             bytes,
         });
@@ -151,8 +151,8 @@ pub(crate) fn check(
         .chain_from(&graph, &components, entry)
         .into_iter()
         .filter(|&node| graph.is_function(node))
-        .map(|func_idx| ChainLink::Function {
-            name: function_name(module, func_idx),
+        .map(|func_idx| StackCharge::Function {
+            name: module.display_name(func_idx as u32),
             bytes: graph.frames[func_idx],
         });
     Ok(Some(StackRefusal::Exceeded {
@@ -182,23 +182,6 @@ fn entry_reserves<'m>(
         }
     }
     by_function
-}
-
-/// The name a refusal gives a function: its debug name, else a name it is
-/// exported under, else its index.
-fn function_name(module: &ParsedModule, func_idx: usize) -> String {
-    let index = func_idx as u32;
-    let exported = || {
-        module
-            .exports
-            .iter()
-            .find(|e| e.kind == ExternalKind::Func && e.index == index)
-            .map(|e| e.name.as_str())
-    };
-    module
-        .func_name(index)
-        .or_else(exported)
-        .map_or_else(|| format!("function {index}"), str::to_string)
 }
 
 fn no_such(what: &str, index: u32) -> LinkError {
@@ -332,7 +315,7 @@ impl<'m> CallGraph<'m> {
         nodes
             .iter()
             .filter(|&&node| self.is_function(node))
-            .map(|&func_idx| function_name(module, func_idx))
+            .map(|&func_idx| module.display_name(func_idx as u32))
             .collect()
     }
 }

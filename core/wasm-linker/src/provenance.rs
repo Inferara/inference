@@ -1,8 +1,9 @@
 //! Address-provenance analysis for Tier-B soundness.
 //!
 //! Tier B's contract is that a merged external touches the single shared memory
-//! *only through addresses the caller passes in* — never an address it
-//! fabricates from a constant or reads from its own global/stack. Such a
+//! *only through addresses the caller passes in*, its own stack frames apart (see
+//! "Stack frames" below) — never an address it fabricates from a constant or
+//! reads from its own global. Such a
 //! fabricated address would alias the host program's own linear memory at a
 //! fixed offset, a silent miscompile the static merge cannot detect by section
 //! inspection alone (the body validates and the export signature matches).
@@ -12,9 +13,11 @@
 //! trusted source of addresses is the **closure root's** parameters — whatever
 //! pointer the caller passes the satisfied export, the caller owns. Every memory
 //! access, in the root or any function it transitively calls, must address
-//! memory through a value that provably derives from a *trusted* parameter on
-//! every reachable control-flow path. Anything not proven safe rejects the whole
-//! closure as Tier C ([`LinkError::RequiresRelocatableBuild`]). Fail closed.
+//! memory through a value that provably derives from a *trusted* parameter, or
+//! inside a stack frame of the closure, on every reachable control-flow path.
+//! Anything not proven safe rejects the whole closure, as Tier C
+//! ([`LinkError::RequiresRelocatableBuild`]) or, when a stack frame is behind it,
+//! as [`LinkError::LibraryFrameRefused`]. Fail closed.
 //!
 //! For a bulk-memory op (`memory.fill`/`memory.copy`/`memory.init`) the **size /
 //! extent** operand carries a caller-derivation requirement of its own. Such an
@@ -296,28 +299,35 @@
 //! a table (no direct call site) keeps its default-untrusted parameters, so a
 //! dereference of an unjustified parameter is rejected. Call/`call_indirect`
 //! results are always `NotParam`. Finally every memory access is verified with
-//! the same [`is_live`] predicate against its function's `trusted` set; any
-//! access that fails rejects the whole closure.
+//! the same [`is_live`] predicate against its function's `trusted` set; an
+//! access that fails rejects the whole closure, unless it stays inside a stack
+//! frame.
 //!
-//! ## Stack frames: a containment proof that admits nothing yet
+//! ## Stack frames: the second way to be admitted
 //!
 //! A library function with a stack frame addresses it through the
-//! `__stack_pointer` global, so the derivation proof refuses it. That refusal is
-//! needed as long as the library's pointer is merged as a global of its own: two
-//! pointers into one memory let the library's frames overlap the program's.
+//! `__stack_pointer` global, so the derivation proof cannot accept it. What such
+//! an access can offer instead is *containment*. Beside its [`Prov`], every value
+//! carries an [`Exact`]: whether it is a constant distance from the function's
+//! frame pointer or from one of its own parameters, and which distance. Each
+//! [`Access`] and [`CallSite`] records it, each summary records the function's
+//! [`FrameForm`], and [`containment`] decides from those which accesses lie
+//! inside a frame.
 //!
-//! What such an access can offer instead is *containment*, and the pass computes
-//! it. Beside its [`Prov`], every value carries an [`Exact`]: whether it is a
-//! constant distance from the function's frame pointer or from one of its own
-//! parameters, and which distance. Each [`Access`] and [`CallSite`] records it,
-//! each summary records the function's [`FrameForm`], and [`containment`] decides
-//! from those which accesses lie inside a frame.
+//! That is enough to admit an access only together with three facts established
+//! elsewhere, none of which can be dropped on its own:
 //!
-//! **No verdict reads any of that.** [`verify_param_addressing`] still accepts an
-//! access on [`is_live`] alone, and [`Prov`] is computed without looking at
-//! [`Exact`]. A loop's fixpoint does not wait for [`Exact`] either: its header
-//! keeps an exact base only for a local the loop never writes, which no
-//! iteration can change.
+//! - the library uses the program's stack pointer. Two pointers into one memory
+//!   would put the library's frames on top of the program's;
+//! - every function of the closure hands the pointer back as it found it
+//!   ([`uses_shared_stack`]), or the program would look for its own frame in the
+//!   wrong place after the call;
+//! - the deepest call chain fits the stack ([`crate::stack_budget`]), or a frame
+//!   could wrap below address 0.
+//!
+//! [`Prov`] is computed without looking at [`Exact`]. A loop's fixpoint does not
+//! wait for [`Exact`] either: its header keeps an exact base only for a local the
+//! loop never writes, which no iteration can change.
 //!
 //! Unlike [`Prov`], an [`Exact`] can rest on a fact about the whole function. A
 //! canonical function's frame pointer, and a parameter that nothing writes, hold
@@ -332,6 +342,10 @@
 //! through the address that parameter denotes, and the link is what checks the
 //! declaration — so the analysis must be able to say which root parameters a
 //! closure writes through, not merely that every address is caller-derived.
+//!
+//! A store into the closure's own stack frame is not such a write: no caller can
+//! observe it, so [`verify_param_addressing`] sets every contained access aside
+//! before it attributes the rest.
 //!
 //! [`AccessKind`] therefore separates a `Load` from a `Store`, and
 //! [`attribution`] maps each store's dependence back to the closure root's own
@@ -366,18 +380,16 @@
 
 use inf_wasmparser::{BinaryReader, BlockType, FunctionBody, Operator};
 
-use crate::LinkError;
 use crate::parse::{FuncSig, ParsedModule};
+use crate::{FrameRefusal, LinkError};
 
 mod attribution;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no access is admitted on containment yet")
-)]
 mod containment;
 mod frame;
+mod refusal;
 
 pub(crate) use attribution::RootWriteSet;
+use containment::ParamWindows;
 use frame::{Exact, Frame, Region, add_exact, i32_constant, sub_exact};
 pub(crate) use frame::{FrameForm, frame_form};
 
@@ -765,13 +777,12 @@ impl State {
 }
 
 /// A direct `call` site recorded during a function's summary pass: the callee's
-/// global function index and, for each argument, its parameter dependence and its
-/// exact base, both expressed in the *calling* function's own terms.
+/// global function index and what is known about each argument, expressed in the
+/// *calling* function's own terms.
 #[derive(Debug, Clone)]
 struct CallSite {
     callee: u32,
-    arg_deps: Vec<Linear>,
-    arg_exacts: Vec<Exact>,
+    args: Vec<Value>,
 }
 
 /// The dependence `call` passes in the callee's parameter position `index`.
@@ -783,7 +794,10 @@ struct CallSite {
 /// [`attribution`] must treat it as *contributing nothing*, and those agree only
 /// while both read the argument through here.
 fn arg_dep(call: &CallSite, index: usize) -> Linear {
-    call.arg_deps.get(index).copied().unwrap_or_default()
+    call.args
+        .get(index)
+        .map(|arg| arg.prov.dependence())
+        .unwrap_or_default()
 }
 
 /// What a recorded memory operand is, which decides how strictly it is checked
@@ -809,15 +823,40 @@ enum AccessKind {
     Extent,
 }
 
-/// One recorded memory operand: what it is, what it depends on, and which bytes
-/// it touches.
+/// One recorded memory operand: what it is, where its value comes from, and
+/// which bytes it touches.
 #[derive(Debug, Clone, Copy)]
 struct Access {
     kind: AccessKind,
-    dep: Linear,
+    /// The provenance of the operand itself: the address or, for an extent, the
+    /// size.
+    prov: Prov,
     /// The bytes at the address or, for an extent, at the address the extent
     /// belongs to.
     region: Region,
+    /// For an extent of a `memory.copy`, the bytes at the other of its two
+    /// addresses. No proof reads it; it tells a refused copy between a frame and
+    /// the program's memory from any other refused size.
+    copies_with: Option<Region>,
+}
+
+impl Access {
+    /// The operand's dependence on the parameters of the function it is in.
+    fn dep(&self) -> Linear {
+        self.prov.dependence()
+    }
+}
+
+/// What a closure whose every access was admitted does with memory.
+#[derive(Debug)]
+pub(crate) struct Addressing {
+    /// The root parameters it may store through. Stores into the closure's own
+    /// stack frames are not among them.
+    pub write_set: RootWriteSet,
+    /// Whether every access lies inside one of the closure's own stack frames and
+    /// nothing asks for the memory's size or changes it, so that the closure
+    /// touches none of the program's memory.
+    pub stays_in_frames: bool,
 }
 
 /// The flow-sensitive summary of one function, computed *once* with each
@@ -830,6 +869,13 @@ struct FunctionSummary {
     param_count: usize,
     /// How the function uses the stack pointer.
     frame: FrameForm,
+    /// Whether the body holds a `memory.fill`, which is how a bulk-memory build
+    /// zeroes a frame. Read only to explain a refusal.
+    fills_memory: bool,
+    /// Whether the body holds a `memory.size` or a `memory.grow`. Neither accesses
+    /// an address, so neither is in [`Self::accesses`], but both answer about the
+    /// program's memory.
+    names_memory_size: bool,
     /// One entry per memory operand the analysis must justify: every address
     /// (`memory.copy` records one each for its dest and src) and, for a
     /// bulk-memory op, its **size / extent** as well, once per address so that
@@ -843,21 +889,25 @@ struct FunctionSummary {
     calls: Vec<CallSite>,
 }
 
-/// Verifies that every memory access across the whole closure addresses memory
-/// through a value derived from the closure **root's** parameters, propagated
-/// across internal `call`s that pass param-derived arguments. Returns the
-/// closure's [`RootWriteSet`] when it is provably parameter-addressing (sound for
-/// Tier B), or [`LinkError::RequiresRelocatableBuild`] naming `field` when any
-/// function performs a memory access whose address cannot be proven
-/// caller-supplied.
+/// Verifies that every memory access across the whole closure either addresses
+/// memory through a value derived from the closure **root's** parameters,
+/// propagated across internal `call`s that pass param-derived arguments, or stays
+/// inside a stack frame of the closure.
+///
+/// # Errors
+///
+/// For an access that does neither, [`LinkError::LibraryFrameRefused`] when a
+/// stack frame is behind the address, and otherwise
+/// [`LinkError::RequiresRelocatableBuild`] naming `field`. [`LinkError::Parse`]
+/// for a body that does not decode.
 ///
 /// `func_indices` are the global function indices of the closure (as produced by
 /// [`crate::closure::compute`], ascending); `root` is the satisfied export, whose
 /// parameters are the trusted caller pointers. Each function is summarised once,
 /// then a greatest-fixpoint over the call graph computes which of every
 /// function's parameters are trusted, every access is checked against its
-/// function's trusted set, and finally a least fixpoint attributes each surviving
-/// store back to the root's own parameters.
+/// function's trusted set, and finally a least fixpoint attributes each store
+/// outside the frames back to the root's own parameters.
 ///
 /// # Preconditions
 ///
@@ -866,18 +916,19 @@ struct FunctionSummary {
 /// root, and its only non-`call` enqueue (`ref.func`) marks the closure as
 /// naming the table space, so [`crate::tier::classify`] rejects such a closure
 /// before it reaches here. (`return_call` also enqueues, but the safety
-/// allow-list rejects the tail-call family before that arm is reached.) The unit
-/// tests deliberately violate the precondition in one place, to model a function
-/// reachable only through a table; the attribution's own assertion below is
-/// stated against the precondition rather than unconditionally for exactly that
-/// reason.
+/// allow-list rejects the tail-call family before that arm is reached.)
+///
+/// The walk records only the calls it reaches, so a function called from dead
+/// code alone is in `func_indices` but not reachable through the recorded calls.
+/// The attribution's own assertion below is stated against the recorded calls
+/// rather than unconditionally for exactly that reason.
 #[must_use = "the closure's write set is what an `external fn` declaration is checked against"]
 pub(crate) fn verify_param_addressing(
     module: &ParsedModule,
     func_indices: &[u32],
     root: u32,
     field: &str,
-) -> Result<RootWriteSet, LinkError> {
+) -> Result<Addressing, LinkError> {
     let base = module.local_func_base();
     let stack_pointer = module.stack_pointer().map(|pointer| pointer.index);
 
@@ -923,34 +974,63 @@ pub(crate) fn verify_param_addressing(
         ))
     })?;
 
-    // 2. Greatest fixpoint: trusted[g] starts as all of g's params, root keeps
+    // 2. Greatest fixpoints: trusted[g] starts as all of g's params, root keeps
     //    them all, and any param contradicted at a reachable call site is removed
-    //    until the assignment stabilises.
+    //    until the assignment stabilises. The windows descend the same way.
     let trust_model = compute_trusted_params(&summaries, root);
+    let windows = ParamWindows::compute(&summaries, root);
 
-    // 3. Verify every recorded operand against its function's trusted set, with
-    //    the correlation clause applied only to addresses. A load and a store are
-    //    both addresses and are held to the identical rule; only an extent is
-    //    checked more weakly.
-    for (&func_idx, summary) in &summaries {
-        let trust = trust_model.trusted_of(func_idx);
-        let correlated = trust_model.is_correlated(func_idx);
-        for access in &summary.accesses {
-            let correlation_applies =
-                correlated && matches!(access.kind, AccessKind::Load | AccessKind::Store);
-            if !is_live(access.dep, trust, correlation_applies) {
-                return Err(reject(
-                    field,
-                    "accesses memory at an address not derived from the exported function's \
-                     parameters (a constant, a module-internal address, or an argument a \
-                     caller never supplied); a relocatable build is required to place its \
-                     data safely",
-                ));
-            }
-        }
+    // 3. Admit every recorded operand: it derives from the root's parameters, or
+    //    the bytes it stands for lie inside a stack frame. No operand may be left
+    //    out, because the windows hold only if all of them pass.
+    let is_admitted = |func_idx: u32, summary: &FunctionSummary, access: &Access| {
+        trust_model.justifies(func_idx, access)
+            || windows.contains(func_idx, summary.frame, access.region)
+    };
+    let refused = summaries
+        .iter()
+        .flat_map(|(&func_idx, summary)| {
+            summary
+                .accesses
+                .iter()
+                .map(move |access| (func_idx, summary, access))
+        })
+        .filter(|&(func_idx, summary, access)| !is_admitted(func_idx, summary, access))
+        // A refused address says more about the cause than the size beside it.
+        .min_by_key(|(_, _, access)| access.kind == AccessKind::Extent);
+    if let Some((func_idx, _, access)) = refused {
+        return Err(
+            refusal::frame_refusal(&summaries, &windows, root, func_idx, access)
+                .map(|(function, reason)| LinkError::LibraryFrameRefused {
+                    module: module.logical_module.clone(),
+                    field: field.to_string(),
+                    function: module.display_name(function),
+                    reason,
+                })
+                .unwrap_or_else(|| {
+                    reject(
+                        field,
+                        "accesses memory at an address not derived from the exported function's \
+                         parameters (a constant, a module-internal address, or an argument a \
+                         caller never supplied); a relocatable build is required to place its \
+                         data safely",
+                    )
+                }),
+        );
     }
 
-    // 4. Attribute every surviving store back to the root's own parameters.
+    // 4. Set the accesses to the closure's own frames aside, since no caller can
+    //    observe them, and attribute every remaining store back to the root's own
+    //    parameters.
+    for (&func_idx, summary) in &mut summaries {
+        let frame = summary.frame;
+        summary
+            .accesses
+            .retain(|access| !windows.contains(func_idx, frame, access.region));
+    }
+    let stays_in_frames = summaries
+        .values()
+        .all(|summary| summary.accesses.is_empty() && !summary.names_memory_size);
     let write_set = attribution::root_write_set(&summaries, root, root_param_count);
 
     // No store can be left unattributed once every access above has passed;
@@ -962,7 +1042,61 @@ pub(crate) fn verify_param_addressing(
          unattributed"
     );
 
-    Ok(write_set)
+    Ok(Addressing {
+        write_set,
+        stays_in_frames,
+    })
+}
+
+/// Checks that every function of a closure gives the stack pointer it shares
+/// with the program back as it found it, and returns whether any of them moves
+/// it.
+///
+/// A closure that touches no memory needs this as much as one that does: its
+/// functions still write the pointer that places the program's own frames.
+///
+/// `false` for a module without a recognized stack pointer, whose globals are
+/// all its own.
+///
+/// # Errors
+///
+/// Returns [`LinkError::LibraryFrameRefused`] for the first function that names
+/// the pointer but is not in canonical form, and [`LinkError::Parse`] for a body
+/// that does not decode.
+pub(crate) fn uses_shared_stack(
+    module: &ParsedModule,
+    func_indices: &[u32],
+    field: &str,
+) -> Result<bool, LinkError> {
+    let Some(stack_pointer) = module.stack_pointer() else {
+        return Ok(false);
+    };
+    let base = module.local_func_base();
+    let mut uses_stack = false;
+    for &func_idx in func_indices {
+        let (Some(sig), Some(local)) = (
+            module.func_sig(func_idx),
+            module.local_funcs.get((func_idx - base) as usize),
+        ) else {
+            return Err(LinkError::Parse(format!(
+                "closure function {func_idx} is out of range or has no function type"
+            )));
+        };
+        let ops = collect_operators(&FunctionBody::new(BinaryReader::new(&local.body, 0)))?;
+        match frame_form(&ops, sig.params.len(), stack_pointer.index) {
+            FrameForm::Absent => {}
+            FrameForm::Canonical(_) => uses_stack = true,
+            FrameForm::NotCanonical => {
+                return Err(LinkError::LibraryFrameRefused {
+                    module: module.logical_module.clone(),
+                    field: field.to_string(),
+                    function: module.display_name(func_idx),
+                    reason: FrameRefusal::NotCanonical,
+                });
+            }
+        }
+    }
+    Ok(uses_stack)
 }
 
 /// Whether every summarised function is reachable from `root` along direct
@@ -983,9 +1117,9 @@ pub(crate) fn verify_param_addressing(
 ///   inside `trusted[f]`, and the transfer carries `f`'s non-empty origins into
 ///   `origin[g][i]`.
 ///
-/// The induction's base case is the reachability this function tests, which a
-/// hand-built `func_indices` can violate: two unreachable mutually recursive
-/// functions justify each other's parameters optimistically while nothing seeds
+/// The induction's base case is the reachability this function tests, which fails
+/// for functions called only from code the walk found dead: two mutually
+/// recursive ones justify each other's parameters optimistically while nothing seeds
 /// their origins. Guarding the assertion with this predicate makes such an input
 /// yield a verdict rather than a panic.
 ///
@@ -1035,6 +1169,22 @@ impl TrustModel {
 
     fn is_correlated(&self, func_idx: u32) -> bool {
         self.correlated.contains(&func_idx)
+    }
+
+    /// Whether `access`, recorded in `func_idx`, derives from the root's
+    /// parameters.
+    ///
+    /// The correlation clause applies only to addresses. A load and a store are
+    /// both addresses and are held to the identical rule; only an extent is
+    /// checked more weakly.
+    fn justifies(&self, func_idx: u32, access: &Access) -> bool {
+        let correlation_applies = self.is_correlated(func_idx)
+            && matches!(access.kind, AccessKind::Load | AccessKind::Store);
+        is_live(
+            access.dep(),
+            self.trusted_of(func_idx),
+            correlation_applies,
+        )
     }
 }
 
@@ -1186,6 +1336,12 @@ fn summarize_function(
     let mut summary = FunctionSummary {
         param_count,
         frame,
+        fills_memory: ops
+            .iter()
+            .any(|op| matches!(op, Operator::MemoryFill { .. })),
+        names_memory_size: ops.iter().any(|op| {
+            matches!(op, Operator::MemorySize { .. } | Operator::MemoryGrow { .. })
+        }),
         ..FunctionSummary::default()
     };
     let mut interp = Interp {
@@ -1211,8 +1367,9 @@ fn summarize_function(
         // partially-walked body must never read as read-only.
         summary.accesses.push(Access {
             kind: AccessKind::Store,
-            dep: Linear::default(),
+            prov: Prov::NotParam,
             region: Region::UNKNOWN,
+            copies_with: None,
         });
     }
     Ok(summary)
@@ -1269,7 +1426,7 @@ fn function_is_param_addressing(
     Ok(summary
         .accesses
         .iter()
-        .all(|access| is_live(access.dep, trusted, false)))
+        .all(|access| is_live(access.dep(), trusted, false)))
 }
 
 /// Collects the body's operator stream into an owned vector. The body length is
@@ -1398,7 +1555,10 @@ impl<'a, 'b> Interp<'a, 'b> {
                         let Some((exit, inner_acc)) = outcome else {
                             return Ok(None);
                         };
-                        state = exit;
+                        match exit {
+                            Some(exit) => state = exit,
+                            None => reachable = false,
+                        }
                         merge_outer(&mut branch_acc, inner_acc);
                     }
                     i = body_end + 1;
@@ -1411,7 +1571,10 @@ impl<'a, 'b> Interp<'a, 'b> {
                         let Some((exit, inner_acc)) = outcome else {
                             return Ok(None);
                         };
-                        state = exit;
+                        match exit {
+                            Some(exit) => state = exit,
+                            None => reachable = false,
+                        }
                         merge_outer(&mut branch_acc, inner_acc);
                     }
                     i = body_end + 1;
@@ -1424,7 +1587,10 @@ impl<'a, 'b> Interp<'a, 'b> {
                         let Some((exit, inner_acc)) = outcome else {
                             return Ok(None);
                         };
-                        state = exit;
+                        match exit {
+                            Some(exit) => state = exit,
+                            None => reachable = false,
+                        }
                         merge_outer(&mut branch_acc, inner_acc);
                     }
                     i = if_end + 1;
@@ -1468,8 +1634,9 @@ impl<'a, 'b> Interp<'a, 'b> {
     }
 
     /// Interprets a `block`/non-det block body `[body_start, body_end)` opened in
-    /// state `outer`, returning the post-block state and the branch accumulators
-    /// for frames *outside* the block, or `None` on an unsafe access.
+    /// state `outer`, returning the post-block state, `None` when nothing reaches
+    /// the code after the block, and the branch accumulators for frames *outside*
+    /// the block. Returns `None` for the pair on an unsafe access.
     ///
     /// A forward branch targeting this block (relative depth 0 inside it) merges
     /// with the block's normal fall-through at `end`. The block's params are the
@@ -1483,7 +1650,7 @@ impl<'a, 'b> Interp<'a, 'b> {
         body_end: usize,
         outer: &State,
         depth: usize,
-    ) -> Result<Option<(State, Vec<Option<State>>)>, LinkError> {
+    ) -> Result<Option<(Option<State>, Vec<Option<State>>)>, LinkError> {
         let (param_arity, result_arity) = self.block_arity(blockty);
         let entry = self.block_entry_state(outer, param_arity);
 
@@ -1501,14 +1668,10 @@ impl<'a, 'b> Interp<'a, 'b> {
         };
         let exit_inner = join_opt(region.fallthrough, target0);
 
-        let exit = match exit_inner {
-            Some(inner) => self.block_exit_state(outer, &inner, param_arity, result_arity),
-            // No path reaches the block's end (every path branched out or
-            // terminated). Control continues after the block with whatever the
-            // branches that skipped past it carry; model the post-block state as
-            // the outer state minus params plus NotParam results (fail-closed).
-            None => self.unreachable_exit_state(outer, param_arity, result_arity),
-        };
+        // `None` when every path branched further out or terminated, and then the
+        // code after the block never runs.
+        let exit = exit_inner
+            .map(|inner| self.block_exit_state(outer, &inner, param_arity, result_arity));
 
         // self_acc now holds branches targeting frames *outside* this block, with
         // depth shifted down by one (the block frame was index 0).
@@ -1528,7 +1691,7 @@ impl<'a, 'b> Interp<'a, 'b> {
         body_end: usize,
         outer: &State,
         depth: usize,
-    ) -> Result<Option<(State, Vec<Option<State>>)>, LinkError> {
+    ) -> Result<Option<(Option<State>, Vec<Option<State>>)>, LinkError> {
         let (param_arity, result_arity) = self.block_arity(blockty);
         let mut header_in = self
             .block_entry_state(outer, param_arity)
@@ -1571,10 +1734,12 @@ impl<'a, 'b> Interp<'a, 'b> {
 
         // The loop's normal exit is its body's fall-through end (a loop's label
         // is a back-edge, so forward exits leave via the fall-through `end`).
-        let exit = match final_region.fallthrough.take() {
-            Some(inner) => self.block_exit_state(outer, &inner, param_arity, result_arity),
-            None => self.unreachable_exit_state(outer, param_arity, result_arity),
-        };
+        // `infc` ends every loop body with a branch back to the header, so most
+        // loops have none and are left by a branch to an enclosing block.
+        let exit = final_region
+            .fallthrough
+            .take()
+            .map(|inner| self.block_exit_state(outer, &inner, param_arity, result_arity));
 
         // Drop the loop's own frame (index 0); the rest are outer branches.
         let mut self_acc = final_region.branch_acc;
@@ -1598,7 +1763,7 @@ impl<'a, 'b> Interp<'a, 'b> {
         if_end: usize,
         outer: &State,
         depth: usize,
-    ) -> Result<Option<(State, Vec<Option<State>>)>, LinkError> {
+    ) -> Result<Option<(Option<State>, Vec<Option<State>>)>, LinkError> {
         let (param_arity, result_arity) = self.block_arity(blockty);
 
         // The `if` consumes the condition (1 slot) plus `param_arity` block
@@ -1654,10 +1819,8 @@ impl<'a, 'b> Interp<'a, 'b> {
         let arms = join_opt(true_region.fallthrough, false_region.fallthrough);
         let exit_inner = join_opt(arms, target0);
 
-        let exit = match exit_inner {
-            Some(inner) => self.block_exit_state(&after_cond, &inner, param_arity, result_arity),
-            None => self.unreachable_exit_state(&after_cond, param_arity, result_arity),
-        };
+        let exit = exit_inner
+            .map(|inner| self.block_exit_state(&after_cond, &inner, param_arity, result_arity));
 
         Ok(Some((exit, merged_acc)))
     }
@@ -1806,7 +1969,7 @@ impl<'a, 'b> Interp<'a, 'b> {
                 let width = constant_size(size);
                 pop(state); // value (the fill byte)
                 let dest = pop(state);
-                record_extent(summary, size, dest, width);
+                record_extent(summary, size, dest, width, None);
                 record_address(summary, AccessKind::Store, dest, 0, width);
             }
             MemoryCopy { .. } => {
@@ -1821,8 +1984,8 @@ impl<'a, 'b> Interp<'a, 'b> {
                 let width = constant_size(size);
                 let src = pop(state);
                 let dest = pop(state);
-                record_extent(summary, size, dest, width);
-                record_extent(summary, size, src, width);
+                record_extent(summary, size, dest, width, Some(src));
+                record_extent(summary, size, src, width, Some(dest));
                 record_address(summary, AccessKind::Store, dest, 0, width);
                 record_address(summary, AccessKind::Load, src, 0, width);
             }
@@ -1837,7 +2000,7 @@ impl<'a, 'b> Interp<'a, 'b> {
                 let size = pop(state);
                 pop(state); // offset (into the data segment, not linear memory)
                 let dest = pop(state);
-                record_extent(summary, size, dest, None);
+                record_extent(summary, size, dest, None, None);
                 record_address(summary, AccessKind::Store, dest, 0, None);
             }
 
@@ -1873,8 +2036,7 @@ impl<'a, 'b> Interp<'a, 'b> {
                     let args = top_args(state, sig.params.len());
                     summary.calls.push(CallSite {
                         callee: *function_index,
-                        arg_deps: args.iter().map(|arg| arg.prov.dependence()).collect(),
-                        arg_exacts: args.iter().map(|arg| arg.exact).collect(),
+                        args,
                     });
                 }
                 apply_call(sig.as_ref(), state);
@@ -2063,27 +2225,6 @@ impl<'a, 'b> Interp<'a, 'b> {
         }
     }
 
-    /// The post-block state when no path reaches the block's end. Control resumes
-    /// after the block (carried by branches that skipped it), so the stack shape
-    /// must still be correct: pop the params, push opaque results, and widen
-    /// every local to opaque (no path's locals are known). Fail closed.
-    fn unreachable_exit_state(
-        &self,
-        outer: &State,
-        param_arity: usize,
-        result_arity: usize,
-    ) -> State {
-        let mut stack = outer.stack.clone();
-        for _ in 0..param_arity.min(stack.len()) {
-            stack.pop();
-        }
-        stack.extend(std::iter::repeat_n(Value::OPAQUE, result_arity));
-        State {
-            locals: vec![Value::OPAQUE; outer.locals.len()],
-            stack,
-        }
-    }
-
     /// Finds the index of the `else` matching the `if` whose body is
     /// `[body_start, if_end)`, skipping nested structured blocks. `None` when the
     /// `if` has no `else`.
@@ -2180,29 +2321,39 @@ fn record_address(
     );
     summary.accesses.push(Access {
         kind,
-        dep: addr.prov.dependence(),
+        prov: addr.prov,
         region: Region {
             base: addr.exact,
             offset,
             width,
         },
+        copies_with: None,
     });
 }
 
 /// Records a bulk-memory op's size operand, which bounds the region touched
 /// rather than naming it and so skips the correlation clause of [`is_live`].
 ///
-/// `addr` is the address the size applies to. A size is not caller-derived when
-/// it is a constant, and then the region it bounds there is what can vouch for it.
-fn record_extent(summary: &mut FunctionSummary, size: Value, addr: Value, width: Option<u32>) {
+/// `addr` is the address the size applies to, and `copies_with` the other address
+/// of a `memory.copy`. A size is not caller-derived when it is a constant, and
+/// then the region it bounds there is what can vouch for it.
+fn record_extent(
+    summary: &mut FunctionSummary,
+    size: Value,
+    addr: Value,
+    width: Option<u32>,
+    copies_with: Option<Value>,
+) {
+    let region_at = |addr: Value| Region {
+        base: addr.exact,
+        offset: 0,
+        width,
+    };
     summary.accesses.push(Access {
         kind: AccessKind::Extent,
-        dep: size.prov.dependence(),
-        region: Region {
-            base: addr.exact,
-            offset: 0,
-            width,
-        },
+        prov: size.prov,
+        region: region_at(addr),
+        copies_with: copies_with.map(region_at),
     });
 }
 

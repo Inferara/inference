@@ -345,10 +345,11 @@ pub use inference_wasm_to_v_translator::errors::{
     InvalidIdentifierReason, ReservedNameOwner, WasmToVError,
 };
 
-/// Re-export of the static-merge linker's error type so downstream consumers
-/// can match on link failures (e.g. an unsatisfied import or a Tier-C module)
-/// without taking a direct dependency on `inference-wasm-linker`.
-pub use inference_wasm_linker::LinkError;
+/// Re-export of the static-merge linker's error type, with the types its
+/// variants carry, so downstream consumers can match on link failures (e.g. an
+/// unsatisfied import or a Tier-C module) without taking a direct dependency on
+/// `inference-wasm-linker`.
+pub use inference_wasm_linker::{FrameRefusal, LinkError, ProgramStackProblem, StackCharge};
 
 /// Re-export of the static-merge linker's success types, so a consumer of
 /// [`link_with_warnings`] can name and match on what it returns without taking a
@@ -834,7 +835,8 @@ pub fn codegen(
 /// * `Some(list)` — **checked.** Every satisfied import is held to the write set
 ///   `list` declares for it, and a merged closure that may store through a
 ///   parameter no entry declares `mut` fails the link. An import `list` does not
-///   mention is held to writing nothing, never exempted.
+///   mention is held to writing nothing outside its own stack frames, never
+///   exempted.
 ///
 /// The compiler driver supplies `Some(..)` for every program it compiles from
 /// Inference source, with one entry per bound import, so the check is on

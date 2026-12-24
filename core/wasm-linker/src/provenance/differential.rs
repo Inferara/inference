@@ -503,9 +503,10 @@ fn accesses_judged_not_contained_can_leave_the_frame() {
 }
 
 #[test]
-fn an_address_contained_only_modulo_2_to_the_32_traps() {
+fn an_address_only_its_static_offset_brings_back_into_the_frame_is_refused() {
     // The operand is 2^31 below the frame pointer, which wraps to far above it,
-    // and the static offset adds the 2^31 back without wrapping.
+    // and the static offset adds the 2^31 back without wrapping. The refusal is
+    // for the trap: no other memory changes.
     let fixture = FrameFixture {
         name: "out_by_half_the_address_space_and_back",
         functions: framed_function(
@@ -515,7 +516,7 @@ fn an_address_contained_only_modulo_2_to_the_32_traps() {
         argument: 0,
         frames: 16,
     };
-    assert_eq!(fixture.verdicts(), [true]);
+    assert_eq!(fixture.verdicts(), [false]);
     let run = run_on_stack(&fixture, 4096);
     assert!(!run.returned);
     assert!(run.changed.is_empty(), "changed {:?}", run.changed);

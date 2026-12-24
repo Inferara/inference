@@ -25,6 +25,7 @@ fn module_with_imports(imports: &str, stack: u32, functions: &str) -> ParsedModu
              (type $unary (func (param i32)))
              {imports}
              (table 1 funcref)
+             (memory 65536)
              (global $sp (mut i32) (i32.const {stack}))
              {functions}
              (export "__stack_pointer" (global $sp)))"#
@@ -53,11 +54,11 @@ fn check_wat(stack: u32, functions: &str, reserves: &[(&str, u32)]) -> Option<St
 
 /// Asserts that the deepest chain of `functions` is `chain`: a stack of exactly
 /// its size is accepted, and one byte less is refused with that chain.
-fn assert_deepest(functions: &str, reserves: &[(&str, u32)], chain: &[ChainLink]) {
+fn assert_deepest(functions: &str, reserves: &[(&str, u32)], chain: &[StackCharge]) {
     let needed: u32 = chain
         .iter()
         .map(|link| match link {
-            ChainLink::Reserve { bytes, .. } | ChainLink::Function { bytes, .. } => bytes,
+            StackCharge::Reserve { bytes, .. } | StackCharge::Function { bytes, .. } => bytes,
         })
         .sum();
     assert_eq!(check_wat(needed, functions, reserves), None, "{functions}");
@@ -72,15 +73,15 @@ fn assert_deepest(functions: &str, reserves: &[(&str, u32)], chain: &[ChainLink]
     );
 }
 
-fn frame(name: &str, bytes: u32) -> ChainLink {
-    ChainLink::Function {
+fn frame(name: &str, bytes: u32) -> StackCharge {
+    StackCharge::Function {
         name: name.to_string(),
         bytes,
     }
 }
 
-fn reserve(export: &str, bytes: u32) -> ChainLink {
-    ChainLink::Reserve {
+fn reserve(export: &str, bytes: u32) -> StackCharge {
+    StackCharge::Reserve {
         export: export.to_string(),
         bytes,
     }
@@ -389,7 +390,7 @@ fn a_call_of_something_undeclared_is_an_error() {
 fn a_verification_only_block_does_not_stop_the_measurement() {
     use wasm_encoder::{
         CodeSection, ConstExpr, ExportKind, ExportSection, Function, FunctionSection,
-        GlobalSection, GlobalType, Module, TypeSection, ValType,
+        GlobalSection, GlobalType, MemorySection, MemoryType, Module, TypeSection, ValType,
     };
 
     // `forall`, `exists`, `assume` and `unique` around a call, a branch to the
@@ -399,6 +400,14 @@ fn a_verification_only_block_does_not_stop_the_measurement() {
         types.ty().function([], []);
         let mut functions = FunctionSection::new();
         functions.function(0).function(0);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
         let mut globals = GlobalSection::new();
         globals.global(
             GlobalType {
@@ -431,6 +440,7 @@ fn a_verification_only_block_does_not_stop_the_measurement() {
         module
             .section(&types)
             .section(&functions)
+            .section(&memories)
             .section(&globals)
             .section(&exports)
             .section(&code);

@@ -125,11 +125,11 @@ enum WriteTargets {
 ///
 /// Three facts are separately observable, because their consumers are different:
 ///
-/// - [`RootWriteSet::never_stores`] — the closure records no store *at all*.
-///   Held **structurally**, as "no `Store` access exists", rather than inferred
-///   from the parameter set being empty. It is the fact that licenses eliding a
-///   caller's defensive copy, and that licence must not depend on the
-///   attribution below being right.
+/// - [`RootWriteSet::never_stores`] — the closure records no store outside its
+///   own stack frames. Held **structurally**, as "no such `Store` access exists",
+///   rather than inferred from the parameter set being empty. It is the fact that
+///   licenses eliding a caller's defensive copy, and that licence must not depend
+///   on the attribution below being right.
 /// - `RootWriteSet::may_store_through` — the whole attributed parameter set,
 ///   in the root's own coordinates. An over-approximation, and the shape the
 ///   attribution's own tests assert on; the merge reads the two answers above
@@ -140,13 +140,15 @@ enum WriteTargets {
 pub(crate) struct RootWriteSet {
     root_param_count: usize,
     targets: WriteTargets,
-    /// Whether the closure records any [`AccessKind::Store`] at all.
+    /// Whether the closure records any [`AccessKind::Store`] outside its own
+    /// stack frames.
     records_stores: bool,
 }
 
 impl RootWriteSet {
-    /// Whether the closure provably never writes linear memory: no function in
-    /// it records a single store.
+    /// Whether the closure provably never writes linear memory outside its own
+    /// stack frames: no function in it records a store other than those proved to
+    /// stay in a frame, which [`super::verify_param_addressing`] sets aside.
     ///
     /// This is a structural fact about the merged bytes, independent of the
     /// attribution — a closure with no store has nothing to attribute — so a
@@ -306,11 +308,12 @@ fn collect_root_writes(
             }
             records_stores = true;
 
-            if access.dep.support.is_empty() {
+            let support = access.dep().support;
+            if support.is_empty() {
                 unattributed = true;
                 continue;
             }
-            for i in access.dep.support.indices() {
+            for i in support.indices() {
                 match origins.get(&func_idx).and_then(|o| o.get(i)) {
                     Some(origin) if !origin.is_empty() => params.extend(origin.iter().copied()),
                     _ => unattributed = true,
