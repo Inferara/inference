@@ -12,7 +12,8 @@ use inference_type_checker::check_with_diagnostics;
 
 const PRELUDE: &str = "struct P { x: i64; ok: bool; } enum E { A, B } \
                        fn id(x: i64) -> i64 { return x; } \
-                       fn keep T'(v: T) -> T { return v; } ";
+                       fn keep T'(v: T) -> T { return v; } \
+                       fn first T'(a: T, b: T) -> T { return a; } ";
 
 /// The recorded type of every `@` in a specification body, in source order, and
 /// the diagnostics.
@@ -90,6 +91,9 @@ fn an_uzumaki_takes_the_type_of_its_neighbour() {
 
 /// A literal's default type is not evidence about its neighbour, and a struct
 /// or array can be drawn only where the `@` is written directly.
+///
+/// A generic call looks at its arguments twice, once to infer the type
+/// arguments and once to check them, and the `@` is still reported once.
 #[test]
 fn an_uzumaki_nothing_gives_a_type_is_refused_once() {
     for body in [
@@ -100,6 +104,7 @@ fn an_uzumaki_nothing_gives_a_type_is_refused_once() {
         "let a: [i32; 2] = (@);",
         "let p: P = (@);",
         "let p: P = @; assert(p == @);",
+        "let m: i64 = 1; let n: i64 = first(m, -@);",
         "@ + 1;",
         "(@);",
     ] {
