@@ -39,6 +39,7 @@ mod extern_link;
 mod extern_link_adopt;
 mod extern_link_exec;
 mod extern_link_frames;
+mod extern_link_routines;
 mod extern_link_toolchain;
 mod inference_wrapper;
 mod literal_ctx_array_elements;

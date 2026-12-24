@@ -847,8 +847,13 @@ pub fn codegen(
 /// Returns an error if any module fails to parse, an import is left unsatisfied
 /// by the supplied externals, or a merged function falls into the unsupported
 /// Tier C — its module declares a data or element segment, or its closure names
-/// the table space. In the checked mode it additionally fails when a merged
-/// closure may store through a parameter the declaration did not declare `mut`
+/// the table space or addresses memory in a way neither the caller nor a stack
+/// frame accounts for. A library with stack frames additionally fails when the
+/// linker cannot show that they stay clear of the program's
+/// ([`LinkError::LibraryFrameRefused`], [`LinkError::ProgramStackUnsupported`]) or
+/// that the stack is deep enough ([`LinkError::StackBudgetExceeded`],
+/// [`LinkError::StackUnbounded`]). In the checked mode it additionally fails
+/// when a merged closure may store through a parameter the declaration did not declare `mut`
 /// ([`LinkError::UndeclaredExternWrite`]), when no contract entry describes a
 /// storing import at all ([`LinkError::UndescribedExternWrite`]), or when
 /// `contracts` holds two entries for one `(module, field)`
@@ -864,7 +869,8 @@ pub fn codegen(
 /// external's globals are merged into the output above main's with its accessors
 /// remapped, an admission kept sound by address provenance tagging a
 /// global-derived value `NotParam`, so a closure that computes a memory address
-/// through a global is still rejected. That admission is what makes a real
+/// through a global is still rejected, unless the global is the stack pointer it
+/// shares with the program. That admission is what makes a real
 /// toolchain artifact linkable when its closure genuinely reads or writes a
 /// module global — a counter, a mode flag, a seed — and not only when its leaf
 /// functions leave lld's `__stack_pointer` untouched.

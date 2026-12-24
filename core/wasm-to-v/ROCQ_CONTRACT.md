@@ -1226,7 +1226,11 @@ one of the program's own symbols passes.
 Two producers write those strings into **one** name section, and an
 obligation may name either. They are held apart by a character the
 Inference identifier grammar cannot produce, so no program can be written
-whose own function answers for a linked body or the reverse:
+whose own function answers for a linked body or the reverse. (A [128-bit
+routine](#synthesized-128-bit-routines) taken from a library may keep a name
+without that character. Code generation writes no obligation that applies a
+routine and refuses a program function named with its prefix, and the linker
+leaves no library's routine under a name the program's obligations apply.)
 
 - **compiled from source** — `FnKey::name_section_symbol`, the
   function's file-qualified name over the alphabet `[A-Za-z0-9_.]`
@@ -1897,10 +1901,11 @@ program's own, since the public `link` entry point accepts main bytes
 that never went through code generation
 (`LinkError::CheckedGuardUnderReachabilitySpec`, whose message says which
 case it fired on). The two phases do not double-report: a library's
-closure that reached back into the program's imports is already refused
-as needing a relocatable build, so a path from a specification to a
-guarded main body lies wholly inside the program, where `P018` has
-already walked it.
+closure that reaches the library's own imports is already refused, and the
+one function of the program a library may call is a shared 128-bit routine,
+which calls nothing and is never guarded. So a path from a specification to a
+guarded main body lies wholly inside the program, where `P018` has already
+walked it.
 
 Which merged bodies trap is read off the `inference.checked` custom
 section each input carries. That section is the **only** carrier of the
@@ -1912,7 +1917,9 @@ carries an Inference-emitted overflow guard, which is exactly true of a
 module any other toolchain produced. Its second wire form says that some
 function of the module traps and that which ones can no longer be told —
 what `infs` writes over an artifact a post-build optimizer has just
-renumbered — and the linker reads that as every function of that module.
+renumbered — and the linker reads that as every function of that module, bar
+a shared [128-bit routine](#synthesized-128-bit-routines) that another module
+brings too and does answer for.
 
 Because the walk has to start somewhere, an `exists`/`unique` obligation
 whose own symbol resolves to no function of the merged module is a hard
@@ -2169,10 +2176,23 @@ A module that applies `*`, `/` or `%` to a `u128` or `i128` carries the routine
 that implements it, after every function derived from the source:
 `__inf_mul128_u`, `__inf_mul128_s`, `__inf_divmod128_u`, `__inf_divmod128_s`,
 in that order, each only when used. In the `.v` they are ordinary
-`module_func` definitions named `f_inf_mul128_u` and so on, listed last in
-`mod_funcs`.
+`module_func` definitions named `f_inf_mul128_u` and so on. In a module that
+is not linked they are listed last in `mod_funcs`.
 
-A routine's locals and instructions are the same in every module: it uses its
+A linked module keeps one copy of each. The linker drops a library's routine when
+its name, signature and body bytes equal those of a copy the module already has,
+the program's own or an earlier library's, and the library's functions call that
+copy. So a routine the program brings comes before the merged bodies, one that only
+a library brings sits among them, and either way the definition is
+`f_inf_mul128_u`. A library whose routine has another body, because another
+version of the compiler built it, keeps its own, under the library's name when the
+bare one is taken: `mathlib_inf_mul128_u`. The specifications below say nothing
+about such a body, and it has the bare name when the program brings no copy and
+that library's comes first. So the name alone does not show that a definition is
+the body they read; the body does.
+
+A routine's locals and instructions are the same in every module this compiler
+produces: it uses its
 own locals only, and holds no call, no global access and no function index.
 Only its `modfunc_type` index varies, with the module's type section. That is
 what lets a proof about a routine be written once.

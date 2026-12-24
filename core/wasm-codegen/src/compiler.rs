@@ -11935,8 +11935,8 @@ fn forwards(mut h: Holder) -> i32 {
         /// This and the test above differ in one keyword, which is exactly the
         /// claim: it is the declaration, not the act of forwarding, that costs
         /// the caller a copy. A declaration with an empty write set links only
-        /// against a merged body that stores nowhere at all, so the elided
-        /// storage cannot be reached.
+        /// against a merged body that stores nowhere outside its own stack
+        /// frames, so the elided storage cannot be reached.
         #[test]
         fn parameters_forwarded_to_a_read_only_extern_are_by_reference() {
             let source = "\

@@ -30,6 +30,7 @@ For each import in the main module the linker performs these steps:
 4. Dedup the closure's function types into the output type section
 5. Append the closure's bodies after the main module's local functions,
          rewriting every index-bearing instruction into the unified index space
+         (a copy of a 128-bit routine the output already has is left out)
 6. Remove the satisfied import and redirect the main module's calls
          from the old import index onto the merged body's new index
 ```
@@ -40,7 +41,8 @@ The output module defines a single function index space:
 
 ```text
 [0 .. main_local_count)          main module's local functions (imports removed)
-[main_local_count .. total)      merged external functions, in closure order
+[main_local_count .. total)      merged external functions, in closure order,
+                                 less the routines the output already had
 ```
 
 Every `call`, `ref.func`, and `call_indirect` type index in all copied bodies is
@@ -59,10 +61,33 @@ byte-identical to the input wherever no index changes.
 Two functions with identical signatures share one type entry in the output type
 section. The deduplication key is a byte-packed encoding of the parameter and
 result value types. This prevents the type section from growing with duplicate
-entries as more external closures are merged in. Only **type-section entries**
-(signature declarations) are deduplicated — function bodies are never
-deduplicated or dropped by this step. Unreachable functions are excluded earlier
-by the transitive closure walk, before any output index is committed.
+entries as more external closures are merged in. Function bodies are not
+deduplicated, however alike, except for the
+[shared routines](#shared-routines) below. Unreachable functions are excluded
+earlier by the transitive closure walk, before any output index is committed.
+
+### Shared Routines
+
+`infc` compiles `*`, `/` and `%` on `u128` and `i128` to calls to routines it adds
+to the module: `__inf_mul128_u`, `__inf_mul128_s`, `__inf_divmod128_u` and
+`__inf_divmod128_s`. A program and its libraries may each carry one. The merge
+keeps a single copy: a library's routine is left out, and its callers call the
+copy the output already has, when all of these hold (`src/routine.rs`):
+
+- its name is an identifier starting with `__inf_`, which no function of an
+  Inference program may be named with. A method such as `__inf_S.new` is not a
+  routine, nor is a body an earlier link named `mathlib::#__inf_mul128_u`;
+- its name, its signature and its body bytes, locals included, equal the copy's;
+- its body names no function, type, global, table or segment, so equal bytes mean
+  equal behaviour in every module.
+
+The program's copy is used first, unless the program lists it as a specification
+function, then the first library's. A library whose
+routine differs keeps its own copy, and so does one whose `name` section was
+stripped. Such a library may have been built by another version of `infc` or
+rewritten by an optimizer. The module is then larger, and still correct. A
+function that itself satisfies an import is never shared, because it is named
+after the import.
 
 ### Linear-Memory Reconciliation
 
@@ -200,6 +225,10 @@ named `Definition`s rather than opaque `func_<uuid>` placeholders:
   - A **nameless** inner callee (an external stripped of its name section) is
     given a deterministic fallback derived from its output index, in the same
     form: `mathlib::#func_<idx>`.
+- The exception is a [shared routine](#shared-routines) appended from a library.
+  It keeps its bare name, `__inf_divmod128_u`, when no other function of the
+  output has it and no obligation of the program applies it, and is named as an
+  inner callee otherwise.
 - If no function carries a name, the name section is omitted entirely.
 
 Four separations keep that half of the section unambiguous:
@@ -208,7 +237,9 @@ Four separations keep that half of the section unambiguous:
   name-section symbol is built from Inference identifiers joined by `.`, so it
   can never contain a `:` — a source module named `mathlib` and a linked logical
   module named `mathlib` therefore cannot collide, however deliberately the two
-  are made to match.
+  are made to match. A routine's bare name has no `::`; code generation refuses a
+  program function whose name starts with `__inf_`, and the linker checks the
+  names the program really carries.
 - The **module prefix** separates externals from each other: two bound under
   different logical modules may export — and internally call — functions of the
   same field, and an unprefixed scheme would drive the Rocq translator down its
@@ -325,10 +356,11 @@ The section has a second wire form, told apart by its leading version: version 1
 names the guarded functions, version 2 names none of them and says only that
 *some* function of the module carries a guard. The linker decodes both. An
 opaque input is read as guarded **everywhere** — every function that module
-contributed is a candidate — and a merge that absorbed one re-emits the opaque
-form rather than a list, since a list naming only the exact inputs' functions
-would state that the opaque input's bodies are unguarded. Code generation never
-writes version 2; `infs` does, and [the paragraph on post-build
+contributed is a candidate, bar a [shared routine](#shared-routines) that another
+module brings too and does answer for, by its own list or by having none — and a
+merge that absorbed one re-emits the opaque form rather than a list, since a list
+naming only the exact inputs' functions would state that the opaque input's bodies
+are unguarded. Code generation never writes version 2; `infs` does, and [the paragraph on post-build
 optimization](#post-build-optimization-and-the-sections-contract) says why.
 
 It differs from the other two on three points:
@@ -362,13 +394,15 @@ own having been refused already, which holds on the compiler driver — `P018`
 reports it against the source line that wrote the arithmetic, a better place to
 hear it than a link diagnostic naming two output functions — and does not hold
 on the public `link`, whose main bytes are whatever a caller handed over. The
-two phases still do not double-report: a library's closure can never call back
-into the program, because a closure reaching the external's own imports is
-already refused as needing a relocatable build, so a path from a specification
-to a guarded main body lies wholly inside the program and `P018` has already
-walked it. The message says which of the two cases it fired on, and names the
-logical module a library-supplied body was bound under rather than the library's
-own name for itself, because that is the name the program wrote.
+two phases still do not double-report: a library's closure never leads back into
+the program, because a closure reaching the external's own imports is already
+refused. The one function of the program it may call is a
+[shared routine](#shared-routines), which calls nothing and traps on no overflow.
+So a path from a specification to a guarded main body lies wholly inside the
+program and `P018` has already walked it. The message says which of the two cases
+it fired on, and names the logical module a library-supplied body was bound under
+rather than the library's own name for itself, because that is the name the program
+wrote.
 
 The walk itself is not narrowed to any module — it follows every edge, whichever
 module the body came from — because a path from the specification into a library
@@ -560,13 +594,14 @@ the program from an imported function uses stack this check does not count.
 
 ### Tier B — Memory Through Caller-Passed Pointers
 
-The closure loads or stores through addresses the caller supplies, but defines no
-static data of its own and names no table or element entry. Examples:
+The closure loads or stores through addresses the caller supplies, beside its own
+stack frames, but defines no static data of its own and names no table or element
+entry. Examples:
 `sort(ptr, len)`, `memcpy(dst, src, n)`.
 
 Merge cost: same as Tier A. The function shares the single linear memory the main
-module owns; no address relocation is required because all addresses are
-caller-supplied at runtime.
+module owns; no address relocation is required because every address is
+caller-supplied at runtime or lies in a frame on the stack both share.
 
 ```wat
 ;; Tier B: writes to a caller-supplied address — mergeable
@@ -578,10 +613,12 @@ caller-supplied at runtime.
 
 #### What Tier B guarantees — and what it does not
 
-Tier B proves **derivation**, not **containment**. Every address is shown to
-flow from a caller-supplied parameter; nothing shows it stays inside the region
-the caller intended to grant, and nothing can, because the analysis carries no
-sizes. All of these are admitted by design:
+Tier B proves **derivation**, not **containment**. Every address outside the
+closure's own stack frames is shown to flow from a caller-supplied parameter;
+nothing shows it stays inside the region the caller intended to grant, and nothing
+can, because no caller says how large that region is. An access to a stack frame is
+different: the frame's size is known, and the access is proven to stay inside it.
+All of these are admitted by design:
 
 | Admitted form | Where it actually lands |
 |---|---|
@@ -721,7 +758,8 @@ Any of three signals puts a candidate here: the module carries its own baked-in
 data segments (lookup tables, string constants) or an element segment that
 initializes a table; the closure names the table space (indirect calls,
 `table.*`, `ref.func`); or a memory access reaches an address the provenance
-analysis cannot trace back to a parameter of the exported function. The first two
+analysis can neither trace back to a parameter of the exported function nor place
+in one of the closure's stack frames. The first two
 would silently produce an incorrect module, because the absolute addresses and
 dispatch tables would alias unpredictably with the main module. The third is the
 same hazard arriving through a body rather than a section: an address the caller
@@ -847,9 +885,10 @@ that go to the main module's own pointer. Main's indices never shift, so its bod
 rewriting. Externals are appended in slice order, so the layout depends only on
 the input.
 
-Structurally identical globals are **not** deduplicated the way signatures are. A
-type is a description — two modules naming the same shape mean the same thing by
-it — but a global is a variable. Two externals that each declare
+Structurally identical globals are **not** deduplicated the way signatures and
+[routines](#shared-routines) are. A type is a description — two modules naming the
+same shape mean the same thing by it — and a routine keeps no state, so nothing can
+tell whose copy ran. A global is a variable. Two externals that each declare
 `(global (mut i32) (i32.const 0))` have a counter apiece, and collapsing them
 would splice two modules' independent state into one cell, where each module's
 writes silently become the other's reads.
@@ -931,9 +970,11 @@ let unified: Vec<u8> = link(
 pairs — each external tagged with the logical module name codegen emitted for
 it — and a third argument, `contracts: Option<&[ImportWriteSet]>`. It returns
 the unified module bytes, or a `LinkError` if any module fails to parse, a
-merged closure reaches a transitive host import, a closure is Tier C, or — in
+merged closure reaches a transitive host import, a closure is Tier C, a library's
+stack frames cannot be shown safe or do not fit the program's stack, or — in
 the checked mode — a Tier-B closure's write set is not covered by its
-declaration (`LinkError::UndeclaredExternWrite`).
+declaration (`LinkError::UndeclaredExternWrite`). See the
+[Error Reference](#error-reference) for the full list.
 
 `contracts` is an explicit mode rather than an optional slice, because `link`,
 `link_with_warnings` and `link_with_options` are the *only* entry points — every
@@ -987,6 +1028,10 @@ to a same-named `sum` exported by a different module.
 | `LinkError::UnsatisfiedImport { field }` | No external module exports a function named `field` |
 | `LinkError::TransitiveHostImport { module, field }` | A body inside the merged closure calls one of the external module's own imports; there is no body to copy for it |
 | `LinkError::RequiresRelocatableBuild { field, reasons }` | The closure for `field` is Tier C; `reasons` lists the specific signals |
+| `LinkError::LibraryFrameRefused { module, field, function, reason }` | `function` of the library has a stack frame, or moves `__stack_pointer`, in a way the linker cannot show to be safe. `reason` says what it does, and the message what to change |
+| `LinkError::StackBudgetExceeded { chain, needed, available }` | The merged module's deepest call chain, library frames included, needs more bytes of stack than the program has. `infc` adds the stack size that would fit |
+| `LinkError::StackUnbounded { cycle }` | A call cycle of the merged module uses stack, so its depth has no bound. Checked only when a library has a frame |
+| `LinkError::ProgramStackUnsupported(problem)` | A library has a frame, but the program's own stack cannot be read: it declares a memory and exports no `__stack_pointer` inside it, or one of its functions moves the pointer in a form `infc` does not emit |
 | `LinkError::UnsupportedConstruct(msg)` | A body contains an unmergeable construct: any floating-point instruction (diagnosed with the exact mnemonic, e.g. `floating-point instruction 'f32.add' is not supported`), a float or `v128` value type in a merged signature/local/block type, a reference-typed value, a tail call (`return_call`/`return_call_indirect`), a segment-indexed table op (`table.init`/`elem.drop`/`table.copy`), a verification-only non-det or uzumaki opcode in an external body, or the external module importing its environment (non-function imports). Also raised when the main module carries a section the merge cannot preserve: a start function, a table section, non-function imports, an element segment, or a data segment that is passive, targets a memory other than 0, or has an offset other than a lone `i32.const` (an active memory-0 `i32.const` segment is carried; see [Main-Module Data Segments](#main-module-data-segments)), and when a main body names a data segment with `memory.init`/`data.drop`. The message names the specific construct. |
 | `LinkError::UnsupportedWasmFeature { module, details }` | The external module is well-formed WASM but uses a feature outside the supported subset: any floating-point type or instruction, saturating float-to-int, reference types, SIMD, atomics, exceptions, `memory64`, multi-memory, multi-value, GC, or tail calls. The `details` field carries the validator's feature-named diagnostic. |
 | `LinkError::IncompatibleMemory { field, reason }` | No single linear memory satisfies the main module and the merged externals that address memory: an unsupported memory shape (`memory64`, `shared`, a custom page size), an external minimum above the main module's maximum, declarations no one memory satisfies onto a memoryless main, a growing external whose cap the shared memory would move, or growth against a pinned result. `field` is the import concerned; `reason` names the other module where one is involved, and the `[memory]` setting that resolves it. See [Linear-Memory Reconciliation](#linear-memory-reconciliation). |
@@ -1028,6 +1073,13 @@ The safety allow-list (`src/safety.rs`) provides an independent per-opcode backs
 - Only Tier-A and Tier-B external functions merge. Tier-C inputs produce a clear
   `RequiresRelocatableBuild` error until a follow-on adds relocation metadata
   support.
+- A library's stack frames link only in the form `infc` emits, with every access at
+  a constant position. A frame array indexed at run time is refused, and so is a
+  frame above 128 bytes in a library built without `bulk-memory`, a helper that
+  receives a pointer to a frame from one caller and a pointer from the program from
+  another, and a `memory.copy` between a frame and a pointer from the program. A
+  library that keeps its stack pointer to itself, as Rust and C toolchains do, is
+  refused when it addresses memory through it.
 - An external module that itself imports its host environment (non-function
   imports — memory, global, tag) is rejected as `UnsupportedConstruct`. A module
   importing only other functions from its host is rejected as
@@ -1075,6 +1127,7 @@ The safety allow-list (`src/safety.rs`) provides an independent per-opcode backs
 | `src/provenance/containment.rs` | `ParamWindows` — whether an access stays inside a stack frame. An access that does is admitted without deriving from a parameter |
 | `src/provenance/refusal.rs` | `frame_refusal` — which function a closure with a stack frame was refused for, and why |
 | `src/stack_budget.rs` | `check` — whether the merged module's deepest call chain fits its shadow stack. Run when a library has a frame |
+| `src/routine.rs` | `Routine` — whether a function is one of the compiler's 128-bit routines and which copies are equal — and `RoutineCopies`, the copies the output has and how an appended one is named |
 | `src/merge.rs` | `Plan::build` + `Plan::emit` — the full merge pass; index allocation, type dedup, body re-encoding, the main module's data segments, name section, `inference.spec_funcs` remap, `inference.hspecs` re-encode, the `inference.checked` remap and its reachability check, the `inference.bounds_elided` remap, and the external-specification policy (the dropped-obligations report, and the adoption of a library's universal obligations) |
 | `src/rewrite.rs` | `reencode_body` — operator-level re-encoding under a new index space; `call_edges` — the call targets of one body, read off the same operator stream |
 | `src/checked.rs` | The `inference.checked` custom section — the guarded-function list the reachability check in `src/merge.rs` reads — decoded through `src/func_list.rs` |
@@ -1082,6 +1135,8 @@ The safety allow-list (`src/safety.rs`) provides an independent per-opcode backs
 | `src/func_list.rs` | The function-index list codec both sections share, kept as a self-contained copy of `inference_wasm_codegen`'s encoders: an exact ascending list, or the opaque form a post-build optimizer's marker writes |
 | `src/spec_funcs.rs` | Codec for the `inference.spec_funcs` custom section — mirrors `inference_wasm_codegen`'s encoder as a self-contained copy rather than a cross-crate dependency (the sibling `inference.hspecs` section, by contrast, shares its codec via the `inference-hassert` crate) |
 | `tests/link.rs` | Integration tests: Tier A, Tier B, Tier C rejection, transitive closure, type dedup, name section, multiple externals, diamond closure |
+| `tests/shared_stack.rs` | Integration tests: libraries with stack frames, the refusals of each, and the stack budget |
+| `tests/shared_routines.rs` | Integration tests: which routines are shared, how the copies are named, and what the function lists say of a shared one |
 
 ## Testing
 
@@ -1114,7 +1169,7 @@ Test coverage includes:
   inside a memory a Tier-B external widened; a data-free merge emits no Data
   section; a passive segment, a segment over memory 1, a computed offset, and a
   main body using `data.drop` are each refused by name
-- **Merged globals** — a global-reading external links and its body names the *external's* remapped global, not main's; two externals' structurally identical globals stay distinct; a global-bearing external merges onto a globalless main; a global used to address memory is still rejected by provenance
+- **Merged globals** — a global-reading external links and its body names the *external's* remapped global, not main's; two externals' structurally identical globals stay distinct; a global-bearing external merges onto a globalless main; a global used to address memory is still rejected by provenance, unless it is the recognized stack pointer
 - **Tier C (indirect call)** — `call_indirect` use is rejected with a table/element reason
 - **Multiple externals** — `sum` from one library and `sub` from another; both satisfied
 - **Unsatisfied import** — missing `sub` fails with `UnsatisfiedImport`
@@ -1122,6 +1177,13 @@ Test coverage includes:
 - **Transitive host import** — a closure body that calls its own module's import is rejected
 - **Body re-encoding** — locals, value-typed blocks, mixed types, `return_call`, `call_indirect`
 - **Diamond closure** — two roots sharing one internal callee; merged exactly once
+- **Stack frames** — a library's frame does not overlap the program's or another
+  library's; every kind of refused frame has its exact message; a call chain that
+  exactly fills the stack links and one frame more does not
+- **Shared routines** — a program and its libraries keep one copy; a function that
+  differs in name, signature or body, or that names something of its module, keeps
+  its own; a root is never shared; every import order gives the same bodies and the
+  same results, though two different bodies may swap names
 - **Main globals** — main module globals and global exports survive the merge
 - **Environment import** — external module importing its host environment is rejected
 - **Memory reconciliation in either import order** — two memory-declaring providers linked behind a main importing them in both orders give the same memory and warnings, or the same refusal: the tightest fit onto a memoryless main, refusals for declarations no memory satisfies and for a growing provider whose cap would move, growth checked against a memory a later provider pins, and main's own maximum governing both, with the same warning from either order naming a growing provider whose declared maximum it raised in one case and lowered in another. The unit tests in `src/merge.rs` check the same property, memory and warning together, over every ordering of two and three imports drawn from a pool of limits, asserting that a memoryless or pinned main never warns, and check the warning over every ordering of eight imports

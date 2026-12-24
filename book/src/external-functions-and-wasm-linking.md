@@ -727,7 +727,9 @@ arith.wasm ────────────────┼──▶ inferenc
 After linking:
 - No `(import …)` referencing `arith` remains in the output.
 - The bodies of `sum` (and any functions it calls transitively) are appended after
-  `add_three` and called by index.
+  `add_three` and called by index. The routines behind 128-bit `*`, `/` and `%` are
+  the exception: the output keeps [one copy of
+  each](the-wasm-linker.md#one-copy-of-each-128-bit-routine).
 - The unified module passes validation and flows into `wasm-to-v` as an ordinary
   module whose merged functions translate to Rocq `Definition`s.
 
@@ -774,6 +776,15 @@ error: external function `lookup` requires a relocatable build:
 
 Build the library with a relocatable/position-independent toolchain to enable
 Tier-C support in a future release.
+
+A library written in Inference may keep structs and arrays in local variables,
+return them, and use `*`, `/` and `%` on `u128` and `i128`. Its functions then have
+stack frames, and the linker checks each one. It refuses a frame it cannot follow,
+such as one holding an array indexed at run time, and names the function and what
+to change. It also refuses a link whose deepest call chain does not fit the
+program's stack; give the program a larger one with `stack-size` in the `[memory]`
+table of `Inference.toml`, or with `infc --stack-size`. The rules are in
+[What Each Tier May Touch](the-wasm-linker.md#what-each-tier-may-touch).
 
 ## Current Restrictions
 

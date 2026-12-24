@@ -988,11 +988,11 @@ mod reserved_names {
 /// The `.v` a proof build translates to when its module carries routines:
 /// they are ordinary module functions, after the ones the obligations name.
 #[cfg(test)]
-mod proof_translation {
+pub(super) mod proof_translation {
     use crate::rocq_test_support::generate_v;
 
     /// The `mod_funcs` entries of `v`, in order.
-    fn module_funcs(v: &str) -> Vec<String> {
+    pub(in crate::codegen::wasm) fn module_funcs(v: &str) -> Vec<String> {
         let start = v.find("mod_funcs :=").unwrap_or_else(|| panic!("no `mod_funcs` in:\n{v}"));
         let rest = &v[start + "mod_funcs :=".len()..];
         let end = rest.find("nil").expect("the list ends in `nil`");
@@ -1062,21 +1062,32 @@ mod proof_translation {
     /// Asserts that proof mode prints, for each of `names`, the locals and
     /// instructions the fixture `tests/test_data/rocq/<fixture>` commits.
     fn assert_routines_print_their_committed_bodies(fixture: &str, names: [&str; 2]) {
+        let v = generate_v("spec_wide_routines.inf", "spec_wide_routines");
+        for name in names {
+            assert_routine_prints_its_committed_body(&v, fixture, name);
+        }
+    }
+
+    /// Asserts that `v` prints, for the routine `name`, the locals and
+    /// instructions the fixture `tests/test_data/rocq/<fixture>` commits.
+    #[track_caller]
+    pub(in crate::codegen::wasm) fn assert_routine_prints_its_committed_body(
+        v: &str,
+        fixture: &str,
+        name: &str,
+    ) {
         let path = crate::utils::get_test_data_path().join("rocq").join(fixture);
         let committed = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-        let v = generate_v("spec_wide_routines.inf", "spec_wide_routines");
-        for name in names {
-            let printed = routine_definition(&v, name);
-            assert!(printed.len() > 1000, "`{name}` has a body: {printed}");
-            assert_eq!(
-                printed,
-                routine_definition(&committed, name),
-                "`{name}` no longer prints the body {} commits; the wasm-verifier \
-                 specification of this routine is stated over that body and has to move \
-                 with it",
-                path.display()
-            );
-        }
+        let printed = routine_definition(v, name);
+        assert!(printed.len() > 1000, "`{name}` has a body: {printed}");
+        assert_eq!(
+            printed,
+            routine_definition(&committed, name),
+            "`{name}` no longer prints the body {} commits; the wasm-verifier \
+             specification of this routine is stated over that body and has to move \
+             with it",
+            path.display()
+        );
     }
 }

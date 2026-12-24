@@ -119,7 +119,9 @@ For each import in the main module:
    functions with identical signatures share one type entry; the key is a
    byte-packed encoding of the parameter and result value types).
 5. **Append** the closure's bodies after the main module's local functions,
-   rewriting every index-bearing instruction into the unified index space.
+   rewriting every index-bearing instruction into the unified index space. A copy
+   of a 128-bit routine the output already has is left out; see
+   [One Copy of Each 128-bit Routine](#one-copy-of-each-128-bit-routine).
 6. **Remove** the satisfied import and redirect the main module's calls from the
    old import index onto the merged body's new index.
 
@@ -129,7 +131,8 @@ The output defines one function index space, with no import section:
 
 ```text
 [0 .. main_local_count)       main module's local functions (imports removed)
-[main_local_count .. total)   merged external functions, in closure order
+[main_local_count .. total)   merged external functions, in closure order,
+                              less the routines the output already had
 ```
 
 ### Operator Re-encoding
@@ -147,6 +150,25 @@ The transitive closure walk collects only the functions actually reachable from
 each satisfied export. An `unused` function that the source module exports but
 that no satisfied import calls is never pulled into the closure, so it does not
 appear in the merged output.
+
+### One Copy of Each 128-bit Routine
+
+`infc` compiles `*`, `/` and `%` on `u128` and `i128` to calls to routines it adds
+to the module, such as `__inf_divmod128_u` (see [Arithmetic Overflow in WASM
+Codegen](arithmetic-overflow-in-wasm-codegen.md)). When a program and two
+libraries all divide 128-bit values, each of the three modules has its own copy.
+The linker keeps the program's copy, or the first library's when the program has
+none, and points every call at it.
+
+A library's routine is left out only when its name, signature and body bytes equal
+the copy's, and its body names no function, type, global, table or segment. Such a
+body does the same in any module. A library built by another version of `infc`, or
+rewritten by an optimizer, may have a different body; it then keeps its own copy.
+The module is larger, and still correct.
+
+Nothing else is shared this way. Two functions that people wrote stay two
+functions, even when their bodies are equal, because a specification may name each
+of them.
 
 ### The Shared Linear Memory
 
@@ -301,7 +323,7 @@ classifies each closure:
 |------|---------------------------|---------|---------------------|
 | A | None of the program's memory, no table access, no data segments — arithmetic, optionally over its own globals and stack frames | Yes | The operator allow-list; for a closure with stack frames, proof that every access stays inside them |
 | B | Linear memory **only through caller-supplied pointers**, and its own stack frames; no own data segments, no table access; its own globals as scalar state, never as addresses | Yes | Provenance proof: every memory address outside its own frames is parameter-derived (see below); the closure's may-write set is covered by the `external fn` declaration's `mut` parameters (see [The Declared Write-Set Check](#the-declared-write-set-check)) |
-| C | Own static data segments, or table/element use | No | Rejected with `LinkError::RequiresRelocatableBuild` |
+| C | Own static data segments, table/element use, or memory at an address that neither comes from the caller nor lies in a stack frame | No | Rejected with `LinkError::RequiresRelocatableBuild` |
 
 ### What Each Tier May Touch
 
@@ -321,7 +343,8 @@ Reading or writing a module global is **not** a Tier-C signal: the closure's
 globals are merged into the output alongside the main module's, with every
 `global.get` / `global.set` remapped onto the merged index space. A global used
 to *address* memory is still rejected, because the address it produces is not
-parameter-derived. Writing one is no such hazard: a `global.set` between
+parameter-derived; the stack pointer a library shares with the program, described
+below, is the one exception. Writing one is no such hazard: a `global.set` between
 computing an address and using it leaves that address's provenance intact.
 
 If no Tier-C signals are present, the closure is Tier B when any body does
@@ -383,7 +406,8 @@ index rewrite.
 A Tier-B function shares the output's single linear memory — the main module's own,
 or, for a main that declares none, one built from the linked modules' declarations
 (see [The Shared Linear Memory](#the-shared-linear-memory)). No address
-relocation is needed because every address is caller-supplied at runtime. However,
+relocation is needed because every address is caller-supplied at runtime or lies in
+one of the function's own frames, on the stack it shares with the program. However,
 the linker must *prove* this property — it cannot assume it from the section
 structure alone.
 
@@ -404,10 +428,11 @@ and performs an indirect call reports both signals in one diagnostic.
 
 The provenance analysis is the most novel part of the linker. Tier B's contract
 is that a merged external touches shared linear memory *only through addresses the
-caller passes in*. A function that fabricates an address from a constant or reads
-one from its own global would alias the host program's own linear memory at a
-fixed offset — a silent miscompile the section-inspection tier check cannot detect,
-because the function validates cleanly and its export signature matches.
+caller passes in*, its own stack frames apart. A function that fabricates an
+address from a constant or reads one from its own global would alias the host
+program's own linear memory at a fixed offset — a silent miscompile the
+section-inspection tier check cannot detect, because the function validates cleanly
+and its export signature matches.
 
 The linker proves the contract with a **sound, flow-sensitive, interprocedural
 abstract interpretation** over the whole closure.
@@ -480,9 +505,10 @@ rounds. The fixpoint handles self- and mutual recursion correctly. A function
 reachable only through the table (no direct call site) starts with the empty
 trusted set — a dereference of its parameter is rejected.
 
-Finally, every recorded memory access is verified: its address mask must be
-non-empty and a subset of its function's trusted set. A failure at any point
-rejects the whole closure as Tier C, never Tier B.
+Finally, every recorded memory access is verified: either it stays inside a stack
+frame, or its address mask must be non-empty and a subset of its function's trusted
+set. A failure at any point rejects the whole closure as Tier C, never Tier B, or
+with `LinkError::LibraryFrameRefused` when a stack frame is behind it.
 
 ```text
 root_params = {ptr, len}        (trusted by the external caller)
@@ -496,12 +522,29 @@ inner2(addr, count):
   count is i32.const 0x8000 → Const, mask = {} → mask ⊄ trusted → Tier C ✗
 ```
 
+### Accesses to Stack Frames
+
+A frame address comes from `__stack_pointer`, a global, so its tag is `NotParam`
+and the rules above would refuse it. A second, separate fact admits it. Beside its
+tag, a value may be known to be the function's frame pointer, or one of its
+parameters, plus an exact number of bytes. The frame's size is known from the
+function's prologue, so the linker can check that an access lies inside it.
+
+When a function passes a frame address to another function, the callee's parameter
+has a known number of bytes behind it, and an access through that parameter must
+stay within them at every call site.
+
+This is a stronger result than the one for addresses from the caller. Those are
+only shown to derive from a parameter; a frame access is shown to stay inside the
+frame. What the linker cannot follow it refuses, for example an array in a frame
+indexed at run time.
+
 ### The Declared Write-Set Check
 
-Tier-B admission proves that every memory address a closure computes *derives
-from* a caller-supplied parameter. It does not say *which* parameter licenses
-a given store, and it does not have to — until the closure is also held to a
-declared write set.
+Tier-B admission proves that every memory address a closure computes, outside its
+own stack frames, *derives from* a caller-supplied parameter. It does not say
+*which* parameter licenses a given store, and it does not have to — until the
+closure is also held to a declared write set.
 
 `mut` on an `external fn` parameter is the Inference-side declaration of that
 licence: it states that the foreign body may store through the address that
@@ -646,15 +689,20 @@ named `Definition`s rather than opaque `func_<idx>` placeholders:
     mark: `mathlib::#helper`.
   - A **nameless** inner callee (an external with no name section) receives a
     deterministic fallback derived from its output index: `mathlib::#func_<idx>`.
+- The exception is a [128-bit routine](#one-copy-of-each-128-bit-routine) taken
+  from a library. It keeps its bare name, `__inf_divmod128_u`, when no other
+  function of the output has it and no obligation of the program applies it, and is
+  named as an internal callee otherwise.
 
 The section is one namespace with two halves, and `::` is the boundary. A
 compiled function's name-section symbol is built from Inference identifiers
 joined by `.`, so it can never carry a `:`: a source module named `mathlib` and a
-linked logical module named `mathlib` are free to coexist. Within the merged
-half, the module prefix keeps two libraries that export the same field apart, and
-the internal mark keeps a module's private callees from shadowing its own roots —
-an inner debug name comes from the foreign module and is unconstrained, so it may
-be exactly an export field.
+linked logical module named `mathlib` are free to coexist. A routine's bare name
+carries no `::`, but no program function may be named with the `__inf_` prefix.
+Within the merged half, the module prefix keeps two libraries that export the same
+field apart, and the internal mark keeps a module's private callees from shadowing
+its own roots — an inner debug name comes from the foreign module and is
+unconstrained, so it may be exactly an export field.
 
 A WASM name map holds one name per function index. When one foreign body
 satisfies two imports (an export bound under two fields), the least of its root
@@ -753,6 +801,10 @@ in for it (see
 | `LinkError::UnsatisfiedImport { field }` | No external module tagged with the right logical module name exports a function named `field` |
 | `LinkError::TransitiveHostImport { module, field }` | A body inside the merged closure calls one of the external module's own imports; there is no body to copy for it |
 | `LinkError::RequiresRelocatableBuild { field, reasons }` | The closure for `field` is Tier C; `reasons` lists each signal (e.g. "defines or initializes its own static data segments") |
+| `LinkError::LibraryFrameRefused { module, field, function, reason }` | `function` of the library has a stack frame, or moves `__stack_pointer`, in a way the linker cannot show to be safe; the message says what it does and what to change |
+| `LinkError::StackBudgetExceeded { chain, needed, available }` | The merged module's deepest call chain, library frames included, needs more bytes of stack than the program has |
+| `LinkError::StackUnbounded { cycle }` | A recursive call cycle of the merged module uses stack, so its depth has no bound. Checked only when a library has a stack frame |
+| `LinkError::ProgramStackUnsupported(problem)` | A library has a stack frame, but the program declares a memory without exporting a `__stack_pointer` inside it, or moves the pointer in a form `infc` does not emit |
 | `LinkError::UnsupportedConstruct(msg)` | A body contains an unmergeable construct: any floating-point instruction (with the exact mnemonic), a proof-only non-det or uzumaki opcode in an external body, a tail call (`return_call` / `return_call_indirect`), a segment-indexed table op (`table.init` / `elem.drop` / `table.copy`), a float or `v128` value type in a merged signature or local, multi-memory access, or a main module section the merge cannot preserve (start function, table section, non-function imports — an imported memory among them, though `infc` refuses a linked binding beside one before the merge is reached, tracked under issue #546 — element segments, and data segments other than active ones over memory 0 at a lone `i32.const` offset — see [The Main Module's Data Segments](#the-main-modules-data-segments)), or a main body naming a data segment through `memory.init` / `data.drop` |
 | `LinkError::UnsupportedWasmFeature { module, details }` | The external module is well-formed WASM but uses a feature beyond the supported subset (floats, saturating float-to-int, reference types, SIMD, atomics, exceptions, `memory64`, multi-memory, multi-value, GC, or tail calls); `details` carries the validator's feature-named diagnostic |
 | `LinkError::AmbiguousImport { module, field }` | More than one supplied external exports a function of the same field name the import requests under the same logical module; the body to merge is ambiguous |
@@ -793,7 +845,9 @@ any body is copied.
 Once merged, every external function becomes an ordinary local function in the
 output module. The Rocq translator processes that module without knowing which
 functions originated externally: each merged body becomes a Rocq `Definition` in
-the `.v` file, exactly as a locally-defined function does.
+the `.v` file, exactly as a locally-defined function does. A 128-bit routine that
+the program and its libraries share is one `Definition`, such as
+`f_inf_divmod128_u`, so one proof about it serves them all.
 
 Verification therefore covers the actual deployed merged artifact, not a
 stand-in. A proof that `sort_demo` returns the expected value reasons about
@@ -839,7 +893,8 @@ and it walks the merged call graph from each retained `exists`/`unique`
 specification function to refuse a link in which one reaches a guarded body. A
 second wire form carries no indices and says only that some body of the module
 traps — what `infs` writes over an artifact a post-build optimizer has just
-renumbered — and the linker reads that as every function of that module.
+renumbered — and the linker reads that as every function of that module, bar a
+shared 128-bit routine that another module brings too and does answer for.
 
 A fourth, `inference.bounds_elided` (`src/bounds_elided.rs`), shares that wire
 format and is only carried. It lists the bodies of its module that hold an
@@ -911,8 +966,8 @@ Traditional `wasm-ld` (LLVM's WebAssembly linker) supports relocatable object
 files: each compiled translation unit emits relocation metadata (symbol tables,
 reloc sections), and `wasm-ld` patches absolute addresses and index references at
 link time. That model handles Tier-C inputs (static data, indirect-call tables),
-and globals that hold addresses such as a shadow-stack pointer, without a
-provenance proof, because the relocation metadata describes exactly what needs
+and globals that hold addresses, such as the shadow-stack pointer of any toolchain,
+without a provenance proof, because the relocation metadata describes exactly what needs
 patching.
 
 Inference cannot use `wasm-ld` for two reasons:
@@ -928,9 +983,11 @@ Inference cannot use `wasm-ld` for two reasons:
    cooperation is required for Tier-A and Tier-B inputs.
 
 The provenance analysis fills the gap: instead of relocation metadata, the linker
-*proves* that the merged function cannot produce an address the host program did
-not supply. A function passing that proof needs no relocation, because its memory
-accesses are bounded to whatever region the caller chose to expose.
+*proves* that every address the merged function uses either derives from one the
+host program supplied or lies in the function's own stack frame. A function passing
+that proof needs no relocation. The proof does not bound how far from the supplied
+address an access lands; see
+[The Declared Write-Set Check](#the-declared-write-set-check).
 
 | Concern | `wasm-ld` | Inference static merge |
 |---------|-----------|------------------------|

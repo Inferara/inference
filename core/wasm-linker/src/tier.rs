@@ -6,7 +6,8 @@
 //! - **Tier A** — no access to the program's linear memory: the closure
 //!   computes, may read or write its own module's globals, and loads and stores
 //!   only inside its own stack frames. Merge is a copy + re-index of functions,
-//!   types and globals.
+//!   types and globals, less the 128-bit routines the output already has a copy of
+//!   (see [`crate::routine`]).
 //! - **Tier B** — memory via caller-passed pointers, beside the closure's own
 //!   stack frames: the closure loads/stores through addresses the caller
 //!   supplies, but defines no static data of its own and names no table or
@@ -18,13 +19,15 @@
 //!   memory and is rejected as Tier C instead.
 //!   Tier B admission proves *derivation*, not *containment*: the addresses are
 //!   shown to flow from caller parameters, not to stay inside the region the
-//!   caller granted. `p + 1048576`, `p + q` and `2p` are all admitted, and a
+//!   caller granted. `p + 1048576` and `p + q` are both admitted, and a
 //!   loop may walk a caller pointer off the end of any buffer. See the "What
 //!   this proves, and what it does not" section of [`crate::provenance`] before
 //!   relying on Tier B for a bounds property; issue #420 tracks closing it.
-//! - **Tier C** — own static data or table/element use: merging would require
-//!   relocating data and rewriting absolute addresses, which needs relocation
-//!   metadata the static merge does not consume. Rejected with a clear error.
+//! - **Tier C** — own static data, table/element use, or a memory address that
+//!   neither comes from the caller nor lies in a stack frame: merging would
+//!   require relocating data and rewriting absolute addresses, which needs
+//!   relocation metadata the static merge does not consume. Rejected with a clear
+//!   error.
 //!
 //! Globals cut across the tiers rather than deciding one: a closure may read or
 //! write them at either tier, and [`crate::merge`] carries the global section of
@@ -174,7 +177,8 @@ pub(crate) enum Tier {
     /// gives the argument in full, including why merging globals is mutually
     /// exclusive with a future data-segment placement.
     A,
-    /// Memory through caller-passed pointers only.
+    /// Memory through caller-passed pointers, beside the closure's own stack
+    /// frames.
     B,
 }
 

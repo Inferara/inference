@@ -20,7 +20,9 @@
 //! 4. **dedups** the closure's function types into the output type section,
 //! 5. **appends** the closure's bodies after the main module's, rewriting every
 //!    internal index reference (`call`, `call_indirect` type, …) into the
-//!    unified index space,
+//!    unified index space. A copy of a 128-bit arithmetic routine the output
+//!    already has is left out, and calls to it go to that one (see the `routine`
+//!    module),
 //! 6. **removes** the satisfied import and redirects the main module's calls to
 //!    it onto the merged body.
 //!
@@ -32,8 +34,9 @@
 //!   frames. Merged onto the single shared linear memory; no address relocation
 //!   needed.
 //! - **Tier C** — the module declares a data or element segment, or the closure
-//!   names the table space. Merging would require relocation metadata the static
-//!   merge does not consume, so it is **rejected** with
+//!   names the table space or reaches memory at an address that neither comes from
+//!   the caller nor lies in a stack frame. Merging would require relocation
+//!   metadata the static merge does not consume, so it is **rejected** with
 //!   [`LinkError::RequiresRelocatableBuild`] rather than producing an unsound
 //!   module. A table the module merely *declares* and no body touches is inert
 //!   and is not a reason; see the `tier` module.
@@ -99,6 +102,7 @@ mod merge;
 mod parse;
 mod provenance;
 mod rewrite;
+mod routine;
 mod safety;
 mod spec_funcs;
 mod stack_budget;
@@ -915,10 +919,10 @@ fn render_adopted_unmerged_symbol(
 /// Renders [`LinkError::UnresolvedObligationSymbol`].
 ///
 /// The two subspaces of the merged `name` section fail for different reasons and
-/// have different repairs, and the symbol says which one it belongs to: a merged
-/// external body's name carries `::`, which no compiled Inference function's
-/// name can, because every segment of one is an identifier and the joiner is a
-/// dot.
+/// have different repairs, and the symbol says which one it belongs to: the name
+/// of a body that satisfies an import carries `::`, which no compiled Inference
+/// function's name can, because every segment of one is an identifier and the
+/// joiner is a dot.
 fn render_unresolved_obligation(symbol: &str, merged_roots: &[String]) -> String {
     if !symbol.contains(inference_fn_key::MERGED_SEPARATOR) {
         return format!(

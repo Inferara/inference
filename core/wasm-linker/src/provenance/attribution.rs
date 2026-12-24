@@ -2,8 +2,9 @@
 //! may *store* through.
 //!
 //! [`super::verify_param_addressing`] proves that every memory address in a
-//! closure derives from the root's parameters. It answers a yes/no question, and
-//! the dependence it reasons over ([`super::Linear`]) is expressed in the *enclosing*
+//! closure derives from the root's parameters or lies in a stack frame of the
+//! closure. It answers a yes/no question, and the dependence it reasons over
+//! ([`super::Linear`]) is expressed in the *enclosing*
 //! function's parameter space — so a store inside a helper three calls down from
 //! the root carries a mask nothing outside that helper can read. This module
 //! carries the answer the rest of the toolchain needs instead: **which root
