@@ -1,0 +1,37 @@
+// An `@` as an operand, in parentheses, as a condition and as an
+// aggregate's leaf. The type checker used to give each of these no type and
+// report nothing, and code generation panicked on it. Found by fuzzing.
+struct Pair {
+    left: i64;
+    right: u8;
+}
+
+fn same(n: i64) -> i64 {
+    return n;
+}
+
+pub fn main() -> i64 {
+    return same(1);
+}
+
+spec DrawnOperands {
+    fn under_operators() forall {
+        let negated: i64 = -(@ - 1);
+        let inverted: u8 = @ ^ 1;
+        let grouped: i32 = (@);
+        let flipped: bool = @ == true;
+        let sum: u32 = 1 + @;
+        let wide: u128 = @ - 1;
+        assert(negated == same(0 - @) || flipped || @);
+        assert(inverted < @ || grouped == @ || sum == @ || wide != @);
+    }
+
+    fn as_a_leaf_or_a_condition() exists {
+        let pair: Pair = Pair { left: @ ^ 1, right: @ };
+        let items: [i16; 2] = [@, (@)];
+        if @ {
+            assert(pair.left == same(@ | 1));
+        }
+        assert(items[0] != items[1] || pair.right == @);
+    }
+}

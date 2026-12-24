@@ -325,6 +325,8 @@ An expected `[T; N]` reaching an array literal is `T` expected of every element,
 
 The same propagation applies to uzumaki (`@`) leaves inside array literals. When the declared array element type is known, a `@` element receives that declared type, allowing constructs such as `let a: [i32; 2] = [0, @];` to type-check and reach codegen. Propagation recurses through nested array literals so that every `@` leaf in a multi-dimensional array literal is typed. A struct- or array-typed `@` element is typed by the same mechanism but is subsequently rejected by analysis rule A040 (`UzumakiOnCompoundArrayElement`), which enforces the codegen restriction that only scalar and enum elements may use uzumaki.
 
+A scalar or enum `@` takes an expected type anywhere a literal would, through parentheses, unary and binary operators, and from the other operand of a binary operator. It has no default type. One that reaches the end of inference untyped is recorded as it is met and reported as `CannotInferUzumakiType` once inference is over, only if nothing else was reported, so code generation never sees an `@` without a type.
+
 Struct literal fields follow an analogous pattern: when a field's declared type is known, a `@` value for that field receives the field's type. A compound-typed field `@` (struct or array) is typed but then rejected by analysis rule A038 (`UzumakiOnCompoundField`).
 
 ## Symbol Table Design

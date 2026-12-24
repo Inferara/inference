@@ -3479,7 +3479,7 @@ fn p012_rejects_an_anonymous_choice_in_a_unique_body_only() {
         spec S { fn f() unique { let n: i32 = @; assert(g(@) == n); } }");
     assert!(unique.contains("error[P012]"), "{unique}");
     assert!(
-        unique.contains("anonymous `@` argument in a `unique` spec function")
+        unique.contains("anonymous `@` in a `unique` spec function")
             && unique.contains("bind it first"),
         "{unique}"
     );
@@ -6059,7 +6059,7 @@ fn p012_rejects_an_anonymous_choice_directly_in_a_unique_block() {
     ));
     assert_eq!(e.matches("error[P012]").count(), 1, "{e}");
     assert!(
-        e.contains("anonymous `@` argument in a `unique` block")
+        e.contains("anonymous `@` in a `unique` block")
             && e.contains("bind it first (`let c: u8 = @;`) directly in the `unique` block"),
         "{e}"
     );
@@ -6320,7 +6320,7 @@ fn an_anonymous_choice_under_a_nested_exists_of_a_unique_function_is_accepted() 
     ));
     assert_eq!(direct.matches("error[P012]").count(), 1, "{direct}");
     assert!(
-        direct.contains("anonymous `@` argument in a `unique` spec function"),
+        direct.contains("anonymous `@` in a `unique` spec function"),
         "{direct}"
     );
 }
@@ -6368,7 +6368,7 @@ fn a_unique_block_in_a_reachability_body_keeps_its_refusals() {
     assert_eq!(anonymous.matches("error[").count(), 1, "{anonymous}");
     assert!(
         anonymous.contains("error[P012]")
-            && anonymous.contains("anonymous `@` argument in a `unique` block"),
+            && anonymous.contains("anonymous `@` in a `unique` block"),
         "{anonymous}"
     );
 
@@ -6774,6 +6774,100 @@ fn an_anonymous_narrow_argument_takes_its_domain_from_the_callee() {
             nz(eqs(app("g", vec![local(0)]), i32c(1)))
         )
     );
+}
+
+/// An `@` written as an operand, in parentheses, as a condition or as an
+/// aggregate's leaf states what binding it to a name first would: the draw is
+/// the same one, taken at the same type and read once. In the nested blocks the
+/// binder differs in scope, so the two spellings are compared in the universal
+/// mode, where a draw takes a slot whichever way it is written.
+#[test]
+fn an_unnamed_draw_states_what_the_named_one_does() {
+    let prelude = "struct P { x: i64; y: u8; }\nenum E { A, B, C }\n\
+                   fn g(x: i64) -> i64 {\n  return x;\n}";
+    for (ty, unnamed, named) in [
+        ("i64", "let n: i64 = 0 - @; assert(n > 0);", "let n: i64 = 0 - d; assert(n > 0);"),
+        ("u8", "let n: u8 = @ ^ 1; assert(n > 0);", "let n: u8 = d ^ 1; assert(n > 0);"),
+        ("i16", "let n: i16 = (@); assert(n > 0);", "let n: i16 = (d); assert(n > 0);"),
+        ("u32", "let n: u32 = 1 + @; assert(n * n > 0);", "let n: u32 = 1 + d; assert(n * n > 0);"),
+        ("bool", "let b: bool = @ && @; assert(b);", "let b: bool = d && @; assert(b);"),
+        ("i64", "assert(g(-(@ + 1)) == 1);", "assert(g(-(d + 1)) == 1);"),
+        ("E", "let e: E = (@); assert(e == E::A);", "let e: E = d; assert(e == E::A);"),
+        ("bool", "assert(@);", "assert(d);"),
+        ("bool", "if @ { assert(false); } else { assert(true == false); }",
+         "if d { assert(false); } else { assert(true == false); }"),
+        ("i64", "let p: P = P { x: @, y: 1 }; assert(p.x > p.x);",
+         "let p: P = P { x: d, y: 1 }; assert(p.x > p.x);"),
+        ("u8", "let a: [u8; 2] = [3, @ >> 1]; assert(a[1] > a[0]);",
+         "let a: [u8; 2] = [3, d >> 1]; assert(a[1] > a[0]);"),
+        ("u128", "let n: u128 = @ + 1; assert(n > 0);", "let n: u128 = d + 1; assert(n > 0);"),
+        ("i128", "let n: i128 = 1 - (@); assert(n > 0);", "let n: i128 = 1 - (d); assert(n > 0);"),
+    ] {
+        assert_eq!(
+            obligation_of(prelude, &format!("forall {{ {unnamed} }}")),
+            obligation_of(prelude, &format!("forall {{ let d: {ty} = @; {named} }}")),
+            "{unnamed}"
+        );
+    }
+}
+
+/// Every `@` is a draw of its own, so two of them in one expression are two
+/// independent choices and never one value read twice.
+#[test]
+fn two_unnamed_draws_in_one_expression_are_independent() {
+    let sub = bin(HNumType::I64, HBinop::Sub, local(0), local(1));
+    assert_eq!(
+        obligation_of("", "forall { let n: i64 = @ - @; assert(n == 0); }"),
+        imp(and(hastype(local(0), HNumType::I64), hastype(local(1), HNumType::I64)), nz(rel(HNumType::I64, HRelop::Eq, sub, i64c(0))))
+    );
+}
+
+/// Under `exists` an operand draw is a bounded binder of its own type.
+#[test]
+fn an_unnamed_operand_draw_binds_existentially() {
+    let sum = bin(HNumType::I32, HBinop::Add, lvar(0), i32c(1));
+    assert_eq!(
+        obligation_of("", "forall { exists { let k: i32 = 1; assert(@ + k == 7); } }"),
+        exd("i32", teq(sum, i32c(7)))
+    );
+}
+
+/// In an `exists` function the operand draw reads the choice parameter the
+/// compiled body takes for it, and is no part of what the function names.
+#[test]
+fn an_unnamed_operand_draw_reads_its_choice_parameter() {
+    let map = ok("spec S { fn f(x: i32) exists { assert(x == wrapping(@ + 1)); } }");
+    let entry = sole_entry(&map, "S");
+    assert_eq!(
+        entry.hassert,
+        teq(local(0), bin(HNumType::I32, HBinop::Add, local(1), i32c(1)))
+    );
+    assert_eq!(
+        entry.kind,
+        SpecKind::Exists(ReachMeta { entry_arity: 1, visible_locs: vec![0] })
+    );
+}
+
+/// `unique` compares the values it names, so an operand draw is refused there
+/// like an argument one.
+#[test]
+fn p012_rejects_an_unnamed_operand_draw() {
+    for source in [
+        "spec S { fn f() unique { let n: i32 = @ ^ 1; assert(n == 1); } }",
+        "spec S { fn f() forall { unique { let x: i32 = @; assert(x == (@ ^ 1)); } } }",
+    ] {
+        let e = err(source);
+        assert_eq!(e.matches("error[P012]").count(), 1, "{source}: {e}");
+        assert!(e.contains("bind it first (`let c: i32 = @;`)"), "{source}: {e}");
+    }
+}
+
+/// A struct or array is drawn by a `let`; a `const` holding one is not that.
+#[test]
+fn p006_rejects_an_aggregate_draw_outside_a_let() {
+    let e = err("spec S { fn f() forall { const C: [i32; 2] = @; assert(C[0] == 1); } }");
+    assert_eq!(e.matches("error[P006]").count(), 1, "{e}");
+    assert!(e.contains("can only be bound by a `let`"), "{e}");
 }
 
 /// The existential twin of the anonymous form: the binder is not *pinned* — a

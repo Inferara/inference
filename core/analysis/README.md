@@ -60,6 +60,9 @@ Errors, warnings, and informational findings are partitioned by severity. The `a
 | A006 | `UzumakiOutsideNonDetBlock` | error | uzumaki (`@`) must not appear outside a `forall`/`exists`/`assume`/`unique` block |
 | A007 | `MissingReturn` | error | non-void function must have a `return` statement on every branch (branch-aware) |
 | A008 | `StandaloneUzumaki` | error | uzumaki expression that is not assigned to a variable serves no purpose |
+| A060 | `NegatedUzumaki` | error | `-@`, `~@` and `!@` draw the same values as `@` |
+
+A060 refuses a unary operator applied directly to an `@`, through parentheses and arithmetic-mode annotations. `@` is one arbitrary value of its type and each unary operator maps that type onto itself, so `-@` can be exactly what `@` can be, yet it reads as "some negative number". A restriction is written `let x: i64 = @; assume { assert(x < 0); }`. An operator over a named draw (`-x`) relates two values and stays legal, as does any binary operator over an `@`.
 
 A003 and A005 require a single exit point per function to simplify formal verification. A002 prevents `break` from prematurely terminating path exploration in non-det blocks.
 
@@ -448,6 +451,7 @@ Test files are organized by rule group:
 | `rules_a057.rs` | A057 (assert that always fails) |
 | `rules_a058.rs` | A058 (static data that does not fit the memory), A036 against a stack constant data shrank, and following each finding's help |
 | `rules_a059.rs` | A059 (checked conversion of a constant its target cannot hold) |
+| `rules_a060.rs` | A060 (unary operator applied to an uzumaki) |
 | `walker_tests.rs` | `walk_function_bodies`, `WalkContext` depth tracking |
 
 ## Dependencies

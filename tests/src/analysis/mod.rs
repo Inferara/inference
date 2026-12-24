@@ -36,4 +36,5 @@ mod rules_a056;
 mod rules_a057;
 mod rules_a058;
 mod rules_a059;
+mod rules_a060;
 mod walker_tests;

@@ -261,6 +261,13 @@
 //!   conversion is left to the run-time guard. See
 //!   [`rules::conversion_always_traps`].
 //!
+//! ### Operators on `@` (A060)
+//!
+//! - A060: `-@`, `~@` and `!@` are rejected. Each can be exactly the values `@`
+//!   can be, so the operator changes nothing, while `-@` reads as a restriction
+//!   to negative numbers. A restriction is stated with `assume`. See
+//!   [`rules::negated_uzumaki`].
+//!
 //! ### Arithmetic-Mode Annotations (A053, A054)
 //!
 //! - A053: `checked(e)` and `wrapping(e)` must contain an operator to govern.
@@ -547,6 +554,7 @@ mod tests {
             AnalysisDiagnostic::AssertAlwaysFails { location: dummy_location() },
             AnalysisDiagnostic::StaticDataExceedsMemory { data: errors::ConstantData { items: Vec::new(), total: 0 }, refusal: inference_compiler_interface::StaticDataError { data_bytes: 0, stack_bytes: 0, stack_requested: false, pages: 1 }, chain_bytes: 0, layout: MemoryLayout::default(), location: dummy_location() },
             AnalysisDiagnostic::ConversionAlwaysTraps { expression: "X as u8".to_string(), operand_source: "X".to_string(), value: 300.into(), from: inference_type_checker::type_info::NumberType::U16, to: inference_type_checker::type_info::NumberType::U8, wrapped: 44.into(), location: dummy_location() },
+            AnalysisDiagnostic::NegatedUzumaki { op: "-", restriction: "x < 0", location: dummy_location() },
         ];
 
         let rules = rules::all_rules();

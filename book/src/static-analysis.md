@@ -345,9 +345,12 @@ proof — and the runtime — can always exhaust.
 | A038 | `@` on a struct- or array-typed struct-literal field is rejected |
 | A039 | a struct `@` cannot be used as a function argument |
 | A040 | `@` on a struct- or array-typed array-literal element is rejected |
+| A060 | a unary operator on `@` (`-@`, `~@`, `!@`) has no effect |
 
 An `@` outside a non-deterministic block (A006) has no set of execution paths
 to range over, and a standalone `@` (A008) selects a value nobody observes.
+A unary operator on an `@` (A060) draws what the `@` alone would: negating an
+arbitrary value gives an arbitrary value. To restrict a draw, use `assume`.
 The rest of the family protects a codegen invariant: a *compound* (struct- or
 array-typed) `@` lowers through a named stack slot, so every position that has
 no such slot — an argument list, a literal field or element, a reassignment —

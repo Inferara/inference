@@ -1,0 +1,14 @@
+// The program fuzzing found, reduced: a negated `@`. The type checker used to
+// give it no type and report nothing, and code generation panicked on it. It is
+// typed now, and A060 refuses it because `-@` draws the same values as `@`.
+pub fn main() -> i64 {
+    return 1;
+}
+
+spec NegatedDraw {
+    fn negated() forall {
+        let n: i64 = -@;
+        assume { assert(n > 4294967296); }
+        assert(n > 0);
+    }
+}

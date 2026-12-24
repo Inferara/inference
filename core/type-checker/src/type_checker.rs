@@ -196,6 +196,9 @@ pub(crate) struct TypeChecker {
     /// A skipped repeat is still a diagnostic for its site, so
     /// [`Self::diagnostics_raised`] counts it.
     suppressed_duplicate_errors: usize,
+    /// Every `@` that inference reached with no type to give it, with the file
+    /// it is written in, for [`Self::report_untyped_uzumakis`].
+    untyped_uzumakis: Vec<(Option<String>, ExprId)>,
     /// Type parameter names for the function/method body currently being inferred.
     /// Set before walking the body, cleared after. Used by `infer_statement` to
     /// pass type param context to `validate_type` and `TypeInfo::from_type_id_with_type_params`.
@@ -410,7 +413,34 @@ impl TypeChecker {
             }
         }
         self.exit_files();
+        self.report_untyped_uzumakis(ctx);
         (self.symbol_table.clone(), std::mem::take(&mut self.errors))
+    }
+
+    /// Refuses every `@` that inference left with no type, so that none reaches
+    /// code generation, which has nothing to draw for it.
+    ///
+    /// Runs last and only on a program with no other error. An `@` may be
+    /// visited before its type is known (the generic-argument pre-pass), so only
+    /// the end of inference can tell which stayed untyped; and one inside an
+    /// expression that was refused is not a second mistake.
+    fn report_untyped_uzumakis(&mut self, ctx: &TypedContext) {
+        let visited = std::mem::take(&mut self.untyped_uzumakis);
+        if self.diagnostics_raised() > 0 {
+            return;
+        }
+        let mut reported = FxHashSet::default();
+        for (file, expr_id) in visited {
+            if ctx.get_node_typeinfo(NodeId::Expr(expr_id)).is_none() && reported.insert(expr_id) {
+                cov_mark::hit!(type_checker_untyped_uzumaki_reported);
+                self.errors.push((
+                    file,
+                    TypeCheckError::CannotInferUzumakiType {
+                        location: ctx.arena()[expr_id].location,
+                    },
+                ));
+            }
+        }
     }
 
     fn infer_def(&mut self, def_id: DefId, ctx: &mut TypedContext) {
@@ -1560,6 +1590,11 @@ impl TypeChecker {
         {
             self.thread_array_uzumaki_types(ctx, value_id, const_type);
         }
+        // An `@` that is the whole initializer takes the constant's type, a
+        // struct or array one included, as it does in a `let`.
+        if let Expr::Uzumaki = &ctx.arena()[value_id].kind {
+            ctx.set_node_typeinfo(NodeId::Expr(value_id), const_type.clone());
+        }
         let source = TypeMismatchContext::VariableDefinition;
         let init_type = self.infer_expression_expecting(
             value_id,
@@ -2078,7 +2113,11 @@ impl TypeChecker {
             }
             Stmt::Expr(expr_id) => {
                 // Compound-return-in-expression-position check moved to analysis rule A016.
-                self.infer_expression(expr_id, ctx);
+                // An `@` that is the whole statement needs no type: analysis
+                // rule A008 refuses it for drawing a value nothing reads.
+                if !matches!(ctx.arena()[expr_id].kind, Expr::Uzumaki) {
+                    self.infer_expression(expr_id, ctx);
+                }
             }
             Stmt::Return { expr } => {
                 if let Expr::Uzumaki = &ctx.arena()[expr].kind {
@@ -2286,7 +2325,22 @@ impl TypeChecker {
         context: TypeMismatchContext,
         ctx: &mut TypedContext,
     ) {
-        let expr_type = self.infer_expression(expr_id, ctx);
+        let raised_before = self.diagnostics_raised();
+        let untyped_before = self.untyped_uzumakis.len();
+        let boolean = TypeInfo::boolean();
+        let expr_type = self.infer_expression_expecting(
+            expr_id,
+            Some(Expected::new(&boolean, &context)),
+            ctx,
+        );
+        // An `@` with no type is the mistake to name, and it is named once
+        // inference is over; saying that a `()` was found would hide it.
+        if expr_type.is_none()
+            && self.diagnostics_raised() == raised_before
+            && self.untyped_uzumakis.len() > untyped_before
+        {
+            return;
+        }
         if expr_type.is_none() || expr_type.as_ref().unwrap().kind != TypeInfoKind::Bool {
             self.push_error(TypeCheckError::TypeMismatch {
                 expected: TypeInfo::boolean(),
@@ -2304,32 +2358,34 @@ impl TypeChecker {
         self.infer_expression_expecting(expr_id, None, ctx)
     }
 
-    /// Whether `expr_id` is built entirely out of integer literals, so that a
-    /// type expected of it can reach every one of its leaves.
+    /// Whether `expr_id` is built entirely out of leaves that take their type
+    /// from where they are written, integer literals and `@`, so that a type
+    /// expected of it can reach every one of them. Such an expression is called
+    /// closed.
     ///
-    /// Closure is syntactic and needs no types: an integer literal is closed,
+    /// Closure is syntactic and needs no types: such a leaf is closed,
     /// and parentheses, an arithmetic-mode annotation, `-`, `~` and the
     /// arithmetic, bitwise and shift operators preserve closure. Nothing else
     /// does — `!` takes a boolean operand, and comparison, equality and logical
     /// operators produce `bool` whatever their operands are, so a type expected
     /// of them says nothing about the operands.
-    fn is_literal_closed(arena: &AstArena, expr_id: ExprId) -> bool {
+    fn takes_type_from_position(arena: &AstArena, expr_id: ExprId) -> bool {
         // The grouping forms come off through the shared arena query, so a
         // literal written inside `wrapping(…)` is as reachable as one written
         // inside plain parentheses.
         if let Some(inner) = arena.transparent_inner(expr_id) {
-            return Self::is_literal_closed(arena, inner);
+            return Self::takes_type_from_position(arena, inner);
         }
         match &arena[expr_id].kind {
-            Expr::NumberLiteral { .. } => true,
+            Expr::NumberLiteral { .. } | Expr::Uzumaki => true,
             Expr::PrefixUnary { expr, op } => {
                 matches!(op, UnaryOperatorKind::Neg | UnaryOperatorKind::BitNot)
-                    && Self::is_literal_closed(arena, *expr)
+                    && Self::takes_type_from_position(arena, *expr)
             }
             Expr::Binary { left, right, op } => {
                 Self::operator_preserves_operand_type(op)
-                    && Self::is_literal_closed(arena, *left)
-                    && Self::is_literal_closed(arena, *right)
+                    && Self::takes_type_from_position(arena, *left)
+                    && Self::takes_type_from_position(arena, *right)
             }
             _ => false,
         }
@@ -2354,25 +2410,27 @@ impl TypeChecker {
         )
     }
 
-    /// Infers both operands of a binary expression, peer-typing a
-    /// literal-closed operand against the other one.
+    /// Infers both operands of a binary expression, peer-typing a closed
+    /// operand (see [`Self::takes_type_from_position`]) against the other one.
     ///
-    /// A literal-closed operand has no type of its own to contribute, so it
+    /// A closed operand has no type of its own to contribute, so it
     /// takes the type of its peer — `a << 16` shifts an `i64` by an `i64` when
     /// `a` is `i64`. The peer is inferred first for that reason, and because it
     /// keeps the diagnostic for the ordinary mistake at the binding rather than
     /// at the operator: `let a: i32 = 3; let x: i64 = a + 1;` still reports the
     /// variable definition, not a mismatch between operand types.
     ///
-    /// When both operands are literal-closed neither can inform the other, and
-    /// the type expected of the whole expression is what fixes them — but only
-    /// for an operator that yields its operands' type. When neither is
-    /// literal-closed both operands already carry their own types.
+    /// When both operands are closed neither can inform the other, and the type
+    /// expected of the whole expression is what fixes them — but only for an
+    /// operator that yields its operands' type. When neither is closed both operands already carry their own types.
     ///
     /// A peer-typed operand is attributed to the operator rather than to
     /// whatever the surroundings expected, because the operator is what put its
     /// neighbour's type on it; an operand typed by descent keeps the outer
     /// attribution, which is where its type really came from.
+    ///
+    /// The logical operators need neither rule: their operands are `bool`
+    /// whatever surrounds them, which is what types an `@` there.
     fn infer_binary_operands(
         &mut self,
         left: ExprId,
@@ -2381,9 +2439,18 @@ impl TypeChecker {
         expected: Option<Expected<'_>>,
         ctx: &mut TypedContext,
     ) -> (Option<TypeInfo>, Option<TypeInfo>) {
+        if matches!(op, OperatorKind::And | OperatorKind::Or) {
+            let boolean = TypeInfo::boolean();
+            let source = TypeMismatchContext::BinaryOperation(op.clone());
+            let operand = Some(Expected::new(&boolean, &source));
+            return (
+                self.infer_expression_expecting(left, operand, ctx),
+                self.infer_expression_expecting(right, operand, ctx),
+            );
+        }
         let arena = ctx.arena();
-        let left_closed = Self::is_literal_closed(arena, left);
-        let right_closed = Self::is_literal_closed(arena, right);
+        let left_closed = Self::takes_type_from_position(arena, left);
+        let right_closed = Self::takes_type_from_position(arena, right);
         match (left_closed, right_closed) {
             (true, true) => {
                 let descended = expected
@@ -2398,7 +2465,6 @@ impl TypeChecker {
                 let peer_source = TypeMismatchContext::BinaryPeerOperand(op.clone());
                 let peer = right_type
                     .as_ref()
-                    .filter(|t| t.kind.is_number())
                     .map(|ty| Expected::new(ty, &peer_source));
                 let left_type = self.infer_expression_expecting(left, peer, ctx);
                 (left_type, right_type)
@@ -2408,7 +2474,6 @@ impl TypeChecker {
                 let peer_source = TypeMismatchContext::BinaryPeerOperand(op.clone());
                 let peer = left_type
                     .as_ref()
-                    .filter(|t| t.kind.is_number())
                     .map(|ty| Expected::new(ty, &peer_source));
                 let right_type = self.infer_expression_expecting(right, peer, ctx);
                 (left_type, right_type)
@@ -2509,7 +2574,7 @@ impl TypeChecker {
     /// integer literal: a literal, a literal in parentheses, or a literal
     /// under a spaced unary `-` (a glued `-1` is already one literal).
     ///
-    /// Narrower than [`Self::is_literal_closed`] on purpose: `1 + 2` and
+    /// Narrower than [`Self::takes_type_from_position`] on purpose: `1 + 2` and
     /// `wrapping(1)` are not literals, and refusing them as `as` operands would
     /// name a literal the author did not write.
     fn bare_literal_spelling(arena: &AstArena, expr_id: ExprId) -> Option<String> {
@@ -2541,6 +2606,10 @@ impl TypeChecker {
     /// literal, a call argument and the operand of `return` — pass it as
     /// `expected` and then run their ordinary post-inference mismatch check,
     /// which reports the one diagnostic when the value cannot denote that type.
+    ///
+    /// An `@` is the other expression with no type of its own, and takes one
+    /// from its position in the same way, except that it has no fallback and may
+    /// be a `bool` or an enum as well as an integer.
     ///
     /// An expected type descends unchanged through the forms that yield their
     /// operand's own type — `( e )`, `-e`, `~e`, and both operands of an
@@ -2934,7 +3003,15 @@ impl TypeChecker {
             }
             Expr::PrefixUnary { expr, op } => match op {
                 UnaryOperatorKind::Not => {
-                    let expression_type_op = self.infer_expression(expr, ctx);
+                    // The operand of `!` is a `bool` whatever is expected of the
+                    // whole, which is what types an `@` there.
+                    let boolean = TypeInfo::boolean();
+                    let source = TypeMismatchContext::Condition;
+                    let expression_type_op = self.infer_expression_expecting(
+                        expr,
+                        Some(Expected::new(&boolean, &source)),
+                        ctx,
+                    );
                     if let Some(expression_type) = expression_type_op {
                         if expression_type.is_bool() {
                             ctx.set_node_typeinfo(NodeId::Expr(expr_id), expression_type.clone());
@@ -3319,7 +3396,29 @@ impl TypeChecker {
                 }
                 Some(type_info)
             }
-            Expr::Uzumaki => ctx.get_node_typeinfo(NodeId::Expr(expr_id)),
+            Expr::Uzumaki => {
+                // The positions that accept a struct or array `@` record its type
+                // before inference reaches it, because each of them takes the `@`
+                // only when it is written there directly. An expected type that
+                // descends to this leaf came through an operator or a grouping
+                // form, where only a scalar can be drawn; a compound one is left
+                // untyped for `report_untyped_uzumakis` to refuse.
+                if let Some(recorded) = ctx.get_node_typeinfo(NodeId::Expr(expr_id)) {
+                    return Some(recorded);
+                }
+                let Some(expected) = expected.filter(|e| {
+                    matches!(
+                        e.ty.kind,
+                        TypeInfoKind::Number(_) | TypeInfoKind::Bool | TypeInfoKind::Enum(..)
+                    )
+                }) else {
+                    self.untyped_uzumakis
+                        .push((self.current_file_label.clone(), expr_id));
+                    return None;
+                };
+                ctx.set_node_typeinfo(NodeId::Expr(expr_id), expected.ty.clone());
+                Some(expected.ty.clone())
+            }
         }
     }
 
@@ -6036,21 +6135,21 @@ mod literal_closure_tests {
     fn a_bare_literal_is_closed() {
         let mut arena = AstArena::default();
         let literal = number(&mut arena);
-        assert!(TypeChecker::is_literal_closed(&arena, literal));
+        assert!(TypeChecker::takes_type_from_position(&arena, literal));
     }
 
     #[test]
     fn an_identifier_is_not_closed() {
         let mut arena = AstArena::default();
         let name = identifier(&mut arena);
-        assert!(!TypeChecker::is_literal_closed(&arena, name));
+        assert!(!TypeChecker::takes_type_from_position(&arena, name));
     }
 
     #[test]
     fn a_non_numeric_literal_is_not_closed() {
         let mut arena = AstArena::default();
         let literal = boolean(&mut arena);
-        assert!(!TypeChecker::is_literal_closed(&arena, literal));
+        assert!(!TypeChecker::takes_type_from_position(&arena, literal));
     }
 
     #[test]
@@ -6058,11 +6157,11 @@ mod literal_closure_tests {
         let mut arena = AstArena::default();
         let literal = number(&mut arena);
         let parenthesized = push(&mut arena, Expr::Parenthesized { expr: literal });
-        assert!(TypeChecker::is_literal_closed(&arena, parenthesized));
+        assert!(TypeChecker::takes_type_from_position(&arena, parenthesized));
 
         let name = identifier(&mut arena);
         let around_name = push(&mut arena, Expr::Parenthesized { expr: name });
-        assert!(!TypeChecker::is_literal_closed(&arena, around_name));
+        assert!(!TypeChecker::takes_type_from_position(&arena, around_name));
     }
 
     /// One wrapper of each grouping form around `inner`, in a fixed order:
@@ -6096,10 +6195,10 @@ mod literal_closure_tests {
     fn every_grouping_form_answers_closure_the_same_way() {
         let mut arena = AstArena::default();
         for (inner, expected) in [(number(&mut arena), true), (identifier(&mut arena), false)] {
-            assert_eq!(TypeChecker::is_literal_closed(&arena, inner), expected);
+            assert_eq!(TypeChecker::takes_type_from_position(&arena, inner), expected);
             for wrapper in each_grouping_form(&mut arena, inner) {
                 assert_eq!(
-                    TypeChecker::is_literal_closed(&arena, wrapper),
+                    TypeChecker::takes_type_from_position(&arena, wrapper),
                     expected,
                     "a grouping form changed the closure answer for {:?}",
                     arena[inner].kind,
@@ -6117,7 +6216,7 @@ mod literal_closure_tests {
             current = each_grouping_form(&mut arena, current)[1];
             current = each_grouping_form(&mut arena, current)[0];
         }
-        assert!(TypeChecker::is_literal_closed(&arena, current));
+        assert!(TypeChecker::takes_type_from_position(&arena, current));
     }
 
     #[test]
@@ -6127,9 +6226,9 @@ mod literal_closure_tests {
         let negated = unary(&mut arena, UnaryOperatorKind::Neg, literal);
         let complemented = unary(&mut arena, UnaryOperatorKind::BitNot, literal);
         let notted = unary(&mut arena, UnaryOperatorKind::Not, literal);
-        assert!(TypeChecker::is_literal_closed(&arena, negated));
-        assert!(TypeChecker::is_literal_closed(&arena, complemented));
-        assert!(!TypeChecker::is_literal_closed(&arena, notted));
+        assert!(TypeChecker::takes_type_from_position(&arena, negated));
+        assert!(TypeChecker::takes_type_from_position(&arena, complemented));
+        assert!(!TypeChecker::takes_type_from_position(&arena, notted));
     }
 
     #[test]
@@ -6151,7 +6250,7 @@ mod literal_closure_tests {
         ] {
             let expr = binary(&mut arena, left, op.clone(), right);
             assert!(
-                TypeChecker::is_literal_closed(&arena, expr),
+                TypeChecker::takes_type_from_position(&arena, expr),
                 "`{op:?}` should preserve literal closure"
             );
         }
@@ -6175,7 +6274,7 @@ mod literal_closure_tests {
         ] {
             let expr = binary(&mut arena, left, op.clone(), right);
             assert!(
-                !TypeChecker::is_literal_closed(&arena, expr),
+                !TypeChecker::takes_type_from_position(&arena, expr),
                 "`{op:?}` should not preserve literal closure"
             );
         }
@@ -6188,8 +6287,8 @@ mod literal_closure_tests {
         let name = identifier(&mut arena);
         let literal_left = binary(&mut arena, literal, OperatorKind::Add, name);
         let literal_right = binary(&mut arena, name, OperatorKind::Add, literal);
-        assert!(!TypeChecker::is_literal_closed(&arena, literal_left));
-        assert!(!TypeChecker::is_literal_closed(&arena, literal_right));
+        assert!(!TypeChecker::takes_type_from_position(&arena, literal_left));
+        assert!(!TypeChecker::takes_type_from_position(&arena, literal_right));
     }
 
     #[test]
@@ -6202,14 +6301,14 @@ mod literal_closure_tests {
         let negated = unary(&mut arena, UnaryOperatorKind::Neg, grouped);
         let three = number(&mut arena);
         let shifted = binary(&mut arena, negated, OperatorKind::Shl, three);
-        assert!(TypeChecker::is_literal_closed(&arena, shifted));
+        assert!(TypeChecker::takes_type_from_position(&arena, shifted));
 
         // One non-closed leaf anywhere breaks closure for the whole tree.
         let name = identifier(&mut arena);
         let tainted = binary(&mut arena, name, OperatorKind::Mul, three);
         let grouped_taint = push(&mut arena, Expr::Parenthesized { expr: tainted });
         let outer = binary(&mut arena, negated, OperatorKind::Add, grouped_taint);
-        assert!(!TypeChecker::is_literal_closed(&arena, outer));
+        assert!(!TypeChecker::takes_type_from_position(&arena, outer));
     }
 
     #[test]
@@ -6224,13 +6323,13 @@ mod literal_closure_tests {
                 index: literal,
             },
         );
-        assert!(!TypeChecker::is_literal_closed(&arena, indexed));
+        assert!(!TypeChecker::takes_type_from_position(&arena, indexed));
         let elements = push(
             &mut arena,
             Expr::ArrayLiteral {
                 elements: vec![literal],
             },
         );
-        assert!(!TypeChecker::is_literal_closed(&arena, elements));
+        assert!(!TypeChecker::takes_type_from_position(&arena, elements));
     }
 }

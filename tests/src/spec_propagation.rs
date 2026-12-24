@@ -267,21 +267,18 @@ mod scenario_2_export_gating {
 }
 
 // A spec body that builds and reads flat struct values now encodes them as
-// scalar leaf trees. What stays rejected in a literal is a field-position
-// uzumaki: `@` is an introduction form only where a `let` or a call argument
-// binds it, and a literal field is neither.
+// scalar leaf trees, a field-position uzumaki included: each `@` there is an
+// unnamed draw of the field's type.
 #[cfg(test)]
 mod spec_struct_values {
     use super::helpers::try_compile;
     use inference_wasm_codegen::CompilationMode;
 
-    /// A field-position `@` inside a struct literal is not an introduction
-    /// form — `@` is bound by a `let` or a call argument — so proof-mode
-    /// codegen rejects it with `P006`, whose message names both sanctioned
-    /// positions. (Bind the whole struct with `let p: Point = @;` to
-    /// quantify per leaf instead.)
+    /// A field-position `@` inside a struct literal draws one value of the
+    /// field's type, so the literal states the same claim as binding the whole
+    /// struct with `let p: Point = @;`, which quantifies one variable per leaf.
     #[test]
-    fn field_position_uzumaki_in_a_spec_literal_is_rejected() {
+    fn field_position_uzumaki_in_a_spec_literal_draws_each_field() {
         let source = r#"
             struct Point { x: i32; y: i32; }
             spec S {
@@ -291,13 +288,13 @@ mod spec_struct_values {
                 }
             }
         "#;
-        let err = try_compile(source, CompilationMode::Proof)
-            .expect_err("a field-position uzumaki has no binding to introduce it");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("P006"),
-            "expected a P006 rejection for the field-position uzumaki; got:\n{msg}"
-        );
+        let whole = source.replace("Point { x: @, y: @ }", "@");
+        let by_field = try_compile(source, CompilationMode::Proof)
+            .expect("a field-position uzumaki draws a value of the field's type");
+        let by_leaf = try_compile(&whole, CompilationMode::Proof)
+            .expect("a whole-struct uzumaki draws one value per leaf");
+        assert!(!by_field.hspecs().is_empty());
+        assert_eq!(by_field.hspecs(), by_leaf.hspecs());
     }
 
     /// The typed-let form (`let a: i32 = @; Point { x: a }`) is now fully
