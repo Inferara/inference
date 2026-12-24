@@ -231,12 +231,6 @@ pub fn twice(n: i32) -> i32 { return double(n); }
     /// node kind a compile error; this table is what covers the kinds that
     /// already exist, at the source level where they can be written down.
     ///
-    /// Two slots are covered in `core/ast`'s own tables instead of here, because
-    /// no source spells them: an `@` directly under `assert` has no type the
-    /// checker can give it and never reaches code generation, and a local
-    /// `const` whose initializer is non-deterministic is refused the same way.
-    /// Both arms are driven against a hand-built arena there.
-    ///
     /// The coverage mark is checked once per row rather than once for the test,
     /// so each row pins the gate as the site that refused it and not merely the
     /// sentence it was refused with.
@@ -262,7 +256,16 @@ pub fn twice(n: i32) -> i32 { return double(n); }
             ),
             (
                 "an uzumaki as an array index",
-                "pub fn ix() -> i32 { let xs: [i32; 2] = [1, 2]; return xs[@]; }",
+                "pub fn ix() -> i32 { let xs: [i32; 2] = [1, 2]; return xs[1 + id(@)]; } \
+                 fn id(n: i32) -> i32 { return n; }",
+            ),
+            (
+                "an uzumaki directly under an assert",
+                "pub fn claim() { assert(@); }",
+            ),
+            (
+                "an uzumaki in a local constant",
+                "pub fn constant() -> i32 { const N: i32 = @ + 1; return N; }",
             ),
             (
                 "an uzumaki in a struct literal field",

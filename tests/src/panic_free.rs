@@ -36,7 +36,7 @@
 //! missing; [`gate::every_panic_free_fixture_is_listed`] closes it in both
 //! directions so a file cannot escape the table by being added beside it.
 //!
-//! The three sources, 271 fixtures and 542 compilations between them:
+//! The three sources, 272 fixtures and 544 compilations between them:
 //!
 //! - `tests/test_data/inf/` — the language corpus, every `.inf` in the
 //!   directory: 58.
@@ -48,7 +48,7 @@
 //!   whose `use` clauses need a project driver this in-process pipeline does not
 //!   have.
 //! - `tests/test_data/panic_free/` — one minimal program per construct whose
-//!   verdict this sweep is written to pin, 57 of them; nine are stopped by
+//!   verdict this sweep is written to pin, 58 of them; nine are stopped by
 //!   the type checker and one by code generation, which refuses a function
 //!   named with the prefix reserved for the routines it synthesizes. Each is
 //!   a single offence, so that the stage it stops at is attributable to the
@@ -486,6 +486,12 @@ mod gate {
             why: "the prefix names the routines code generation synthesizes for 128-bit `*`, `/` \
                   and `%`, so a function of the program could share a routine's name; the \
                   refusal does not wait for the module to need the routine",
+        },
+        Shape {
+            stem: "drawn_operands",
+            declared: Module,
+            why: "an `@` takes its type from its position through operators and parentheses, so \
+                  every one of these reaches code generation typed",
         },
         Shape {
             stem: "call_of_a_literal",

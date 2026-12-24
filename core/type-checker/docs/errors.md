@@ -933,24 +933,38 @@ fn test() {
 
 ### `CannotInferUzumakiType`
 
-A `@` (uzumaki) expression was used in a context where the target variable has no known type.
-The type checker cannot determine what type the uzumaki expression should produce.
+An `@` (uzumaki) is written where nothing gives it a type. Like an integer literal, an `@` has no
+type of its own. It takes the type its position expects, through parentheses, `-`, `~`,
+`wrapping(...)`, `checked(...)` and the arithmetic, bitwise and shift operators, or the type of the
+other operand of a binary operator. Under `!`, `&&` and `||`, and as a whole condition, it is a
+`bool`. Unlike a literal it has no default type, so a literal beside it does not help.
+
+A struct or array `@` is typed only where it is written directly: `let p: Point = @;`, not
+`let p: Point = (@);`.
 
 **Example**:
 
 ```rust
 forall {
-    let x = @;  // Error: cannot infer type for uzumaki expression assigned to variable of unknown type
+    let a: [i32; 2] = @;
+    assert(@ == 1);       // Error: cannot infer a type for this `@`
+    assert(a[@] == 0);    // Error: an index is not expected to have one particular type
 }
 ```
 
-**Solution**: Add an explicit type annotation to the variable:
+**Solution**: Draw the value into a variable first, which gives it a type:
 
 ```rust
 forall {
-    let x: i32 = @;  // OK: uzumaki produces an i32
+    let a: [i32; 2] = @;
+    let x: i32 = @;       // OK: `@` is an `i32`
+    assert(x == 1);
+    assert(-@ == x);      // OK: `@` takes the type of `x`
 }
 ```
+
+The error is reported once per `@`, after inference, and only when the program has no other type
+error: an `@` inside an expression refused for another reason is not a second mistake.
 
 ### `RepeatedUzumaki`
 

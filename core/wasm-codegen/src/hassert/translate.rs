@@ -2230,12 +2230,19 @@ impl<'a> SpecFnTranslator<'a> {
                 self.unary(expr, inner, &op, mode)
             }
             Expr::FunctionCall { .. } => self.call_term(expr, mode),
+            // An unnamed draw, wherever a scalar value is read: the same free
+            // choice a call argument makes, translated the same way. A
+            // reachability body needs no check of its own, because the choice
+            // plan it reads is what refuses a compound `@` there.
+            Expr::Uzumaki if mode == Mode::Reach || self.expr_is_scalar(expr) => {
+                self.uzumaki_argument(expr, mode)
+            }
             Expr::Uzumaki => {
                 self.error(
                     PCode::P006,
                     self.arena[expr].location,
-                    "uzumaki (@) can only be bound by a `let` or passed as a call argument \
-                     inside a translated spec body"
+                    "a struct or array uzumaki (@) can only be bound by a `let` inside a \
+                     translated spec body"
                         .to_string(),
                 );
                 zero_sentinel()
@@ -2834,11 +2841,7 @@ impl<'a> SpecFnTranslator<'a> {
                 }
                 wide_sentinel()
             }
-            Expr::Uzumaki => {
-                // The one diagnostic `term` raises for a `@` in this position.
-                let _ = self.term(expr, mode);
-                wide_sentinel()
-            }
+            Expr::Uzumaki => self.wide_uzumaki_argument(mode),
             Expr::BoolLiteral { .. }
             | Expr::StringLiteral { .. }
             | Expr::UnitLiteral
@@ -3228,18 +3231,19 @@ impl<'a> SpecFnTranslator<'a> {
         }
     }
 
-    /// A `@` in call-argument position: an anonymous universal slot, a pending
+    /// An `@` that no `let` names — a call argument, an operand, a condition,
+    /// an aggregate's leaf: an anonymous universal slot, a pending
     /// binder (universal or existential, per the context) to be wrapped around
     /// the enclosing statement, or — in a reachability body — the choice
     /// parameter the pre-scan planned for it. An anonymous `@` has no
     /// annotation of its own, so both its guard width and its value domain come
-    /// from the type recorded for the argument — the callee's declared
-    /// parameter type.
+    /// from the type recorded for it — the callee's declared parameter type,
+    /// or the type its position expects or its neighbour has.
     ///
     /// Unlike a short-circuit witness, this binder is never *pinned*: `@` is
     /// the free choice itself, so fixing it to a value would be the opposite of
     /// what it means. Bounding it is a different act, and a necessary one — the
-    /// choice ranges over the argument's declared type, not over its machine
+    /// choice ranges over the recorded type, not over its machine
     /// class, so an existential binder carries that type's value domain as a
     /// conjunct and a nested-universal one carries it beside the typing guard,
     /// where both assume rather than demand.
@@ -4080,18 +4084,18 @@ impl<'a> SpecFnTranslator<'a> {
                     .map_or_else(|| "T".to_string(), |info| info.to_string());
                 let message = match scope {
                     UniqueScope::Block => format!(
-                        "anonymous `@` argument in a `unique` block: `unique` compares only the \
+                        "anonymous `@` in a `unique` block: `unique` compares only the \
                          values it names, so a second choice here would go unnoticed and the \
                          claim would silently weaken — bind it first (`let c: {rendered} = @;`) \
-                         directly in the `unique` block so the choice counts, or make the call \
+                         directly in the `unique` block so the choice counts, or move it \
                          inside a nested `exists` block if it should not count"
                     ),
                     UniqueScope::Body => format!(
-                        "anonymous `@` argument in a `unique` spec function has no \
+                        "anonymous `@` in a `unique` spec function has no \
                          source-visible face: `unique` compares source-visible exit states, and \
                          a choice nothing names cannot distinguish them — bind it first \
                          (`let c: {rendered} = @;`) so the choice participates in uniqueness, \
-                         or make the call inside a nested `exists` block if it should not"
+                         or move it inside a nested `exists` block if it should not"
                     ),
                 };
                 self.error(PCode::P012, arena[expr_id].location, message);
@@ -4276,6 +4280,13 @@ impl<'a> SpecFnTranslator<'a> {
     /// Whether a declared type is a 128-bit integer.
     fn type_is_wide(&self, ty: TypeId) -> bool {
         wide_scalar_leaf(&TypeInfo::from_type_id(self.arena, ty).kind).is_some()
+    }
+
+    /// Whether an expression's recorded type is a scalar of one machine word.
+    fn expr_is_scalar(&self, expr: ExprId) -> bool {
+        self.ctx
+            .get_node_typeinfo(node_expr(expr))
+            .is_some_and(|info| self.kind_is_scalar_in(&info.kind, self.module_path))
     }
 
     /// Whether an expression's recorded type is a 128-bit integer.

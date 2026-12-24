@@ -380,14 +380,12 @@ spec LibSpec {
 }
 
 #[test]
-fn field_position_uzumaki_with_qualified_cross_file_struct_is_rejected() {
+fn field_position_uzumaki_with_qualified_cross_file_struct_draws_each_field() {
     // A field-position uzumaki on a qualified cross-file struct type
     // (`lib::geom::Point { x: @, y: @ }`) inside a spec's `forall`: the
-    // qualified literal itself now resolves and binds a leaf value tree
-    // (cross-file struct types classify exactly like local ones), but `@` is
-    // an introduction form only where a `let` or a call argument binds it —
-    // a literal field is neither, so proof-mode codegen rejects each
-    // field-position `@` with `P006`.
+    // qualified literal resolves and binds a leaf value tree (cross-file struct
+    // types classify exactly like local ones), and each `@` draws a value of
+    // the field's type as the defining file spells it.
     let main = "\
 use lib::geom;
 
@@ -402,12 +400,14 @@ pub fn main() {}
 ";
     let geom = "pub struct Point { x: i32; y: i32; }";
 
-    let err = try_proof_codegen_multi_file(&[(vec![], main), (vec!["lib", "geom"], geom)])
-        .expect_err("a field-position uzumaki has no binding to introduce it");
-    assert!(
-        err.to_string().contains("P006"),
-        "expected a P006 rejection for each field-position uzumaki; got:\n{err}"
-    );
+    let whole = main.replace("lib::geom::Point { x: @, y: @ }", "@");
+    let compile = |main: &str| {
+        try_proof_codegen_multi_file(&[(vec![], main), (vec!["lib", "geom"], geom)])
+            .expect("a field-position uzumaki draws a value of the field's type")
+    };
+    let by_field = compile(main);
+    assert!(!by_field.hspecs().is_empty());
+    assert_eq!(by_field.hspecs(), compile(&whole).hspecs());
 }
 
 #[test]

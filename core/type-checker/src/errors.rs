@@ -1018,7 +1018,8 @@ pub enum TypeCheckError {
     },
 
     #[error(
-        "{location}: cannot infer type for uzumaki expression assigned to variable of unknown type"
+        "{location}: cannot infer a type for this `@`: it takes its type from where it is written\nnote: \
+         draw the value into a variable first, as in `let x: i32 = @;`"
     )]
     CannotInferUzumakiType { location: Location },
 
@@ -2528,7 +2529,8 @@ mod tests {
         };
         assert_eq!(
             err.to_string(),
-            "1:5: cannot infer type for uzumaki expression assigned to variable of unknown type"
+            "1:5: cannot infer a type for this `@`: it takes its type from where it is written\n\
+             note: draw the value into a variable first, as in `let x: i32 = @;`"
         );
     }
 

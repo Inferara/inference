@@ -78,7 +78,8 @@ pub(crate) enum PCode {
     /// of the module the obligations are about, so an application of one would
     /// name a function the verified module does not have.
     P005,
-    /// `@` outside a `let` right-hand side or a call-argument position.
+    /// `@` at a struct or array type outside a `let` right-hand side. A scalar
+    /// `@` is a draw wherever a value is read.
     P006,
     /// A `forall` block nested inside an `exists` context of an
     /// `exists`/`unique`-quantified body. Inside a universal body the same
@@ -107,10 +108,10 @@ pub(crate) enum PCode {
     /// callable predicate — and its compiled form carries hidden trailing
     /// choice parameters no call site supplies.
     P011,
-    /// An anonymous `@` (call-argument position) written directly in the body
-    /// of a `unique`-quantified spec function or in a `unique` block, rather
-    /// than under a nested `exists`. `unique` compares the values
-    /// it names, and a choice nothing names is excluded from that comparison,
+    /// An anonymous `@` (one that is not a `let`'s whole right-hand side)
+    /// written directly in the body of a `unique`-quantified spec function or in
+    /// a `unique` block, rather than under a nested `exists`. `unique` compares
+    /// the values it names, and a choice nothing names is excluded from that comparison,
     /// which would silently weaken the claim; binding it first
     /// (`let c: i32 = @;`) makes it count.
     P012,

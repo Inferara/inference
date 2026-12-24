@@ -772,7 +772,6 @@ fn a_conversion_without_a_kind_is_never_accepted() {
         "fn f(x: bool) -> u64 { return x as u64; }",
         "fn f(x: u64) -> u64 { return x as Foo; }",
         "spec S { fn f() exists { let r: bool = @ as bool; let s: u64 = (-@) as u64; } }",
-        "spec S { fn f() forall { let n: i32 = @; assert((@ + n) as i64 > 0); } }",
     ] {
         let (ctx, errors) = check(source);
         let unclassified = casts(&ctx)
@@ -812,6 +811,7 @@ fn every_conversion_in_an_accepted_program_has_a_kind() {
         [
             "spec S { fn f() exists { let n: u32 = @; let m: u64 = n as u64; } }",
             "spec S { fn f() forall { let n: i32 = @; assert(n as i64 >= -2147483648); } }",
+            "spec S { fn f() forall { let n: i32 = @; assert((@ + n) as i64 > 0); } }",
             "fn f(x: u64) -> u8 { return wrapping(x as u8 + 1); }",
             "fn f(x: i8) -> u64 { if x as i64 < 0 { return 0; } return x as u64; }",
             "fn h T'(v: T) -> T { return v; } fn f(x: u64) -> u32 { return h(x as u32); }",
