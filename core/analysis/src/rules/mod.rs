@@ -29,6 +29,7 @@ pub mod literal_out_of_range;
 pub mod method_call_chain_compound;
 pub mod method_never_accesses_self;
 pub mod missing_return;
+pub mod negated_uzumaki;
 pub mod nested_compound_depth;
 pub mod nondet_outside_spec;
 pub mod param_words_exceeded;
@@ -89,6 +90,7 @@ use literal_out_of_range::LiteralOutOfRange;
 use method_call_chain_compound::MethodCallChainCompound;
 use method_never_accesses_self::MethodNeverAccessesSelf;
 use missing_return::MissingReturn;
+use negated_uzumaki::NegatedUzumaki;
 use nested_compound_depth::NestedCompoundDepth;
 use nondet_outside_spec::NonDetOutsideSpec;
 use param_words_exceeded::ParamWordsExceeded;
@@ -180,5 +182,6 @@ pub fn all_rules() -> &'static [&'static dyn crate::rule::Rule] {
         &AssertAlwaysFails,
         &StaticDataExceedsMemory,
         &ConversionAlwaysTraps,
+        &NegatedUzumaki,
     ]
 }

@@ -959,12 +959,15 @@ forall {
     let a: [i32; 2] = @;
     let x: i32 = @;       // OK: `@` is an `i32`
     assert(x == 1);
-    assert(-@ == x);      // OK: `@` takes the type of `x`
+    assert(@ + 1 == x);   // OK: `@` takes the type of `x`
 }
 ```
 
 The error is reported once per `@`, after inference, and only when the program has no other type
 error: an `@` inside an expression refused for another reason is not a second mistake.
+
+`-@`, `~@` and `!@` are typed, and analysis rule A060 then refuses them: they draw the same values
+as `@`.
 
 ### `RepeatedUzumaki`
 

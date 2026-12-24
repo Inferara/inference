@@ -6786,22 +6786,22 @@ fn an_unnamed_draw_states_what_the_named_one_does() {
     let prelude = "struct P { x: i64; y: u8; }\nenum E { A, B, C }\n\
                    fn g(x: i64) -> i64 {\n  return x;\n}";
     for (ty, unnamed, named) in [
-        ("i64", "let n: i64 = -@; assert(n > 0);", "let n: i64 = -d; assert(n > 0);"),
-        ("u8", "let n: u8 = ~@; assert(n > 0);", "let n: u8 = ~d; assert(n > 0);"),
+        ("i64", "let n: i64 = 0 - @; assert(n > 0);", "let n: i64 = 0 - d; assert(n > 0);"),
+        ("u8", "let n: u8 = @ ^ 1; assert(n > 0);", "let n: u8 = d ^ 1; assert(n > 0);"),
         ("i16", "let n: i16 = (@); assert(n > 0);", "let n: i16 = (d); assert(n > 0);"),
         ("u32", "let n: u32 = 1 + @; assert(n * n > 0);", "let n: u32 = 1 + d; assert(n * n > 0);"),
-        ("bool", "let b: bool = !@; assert(b);", "let b: bool = !d; assert(b);"),
-        ("i64", "assert(g(-@) == 1);", "assert(g(-d) == 1);"),
+        ("bool", "let b: bool = @ && @; assert(b);", "let b: bool = d && @; assert(b);"),
+        ("i64", "assert(g(-(@ + 1)) == 1);", "assert(g(-(d + 1)) == 1);"),
         ("E", "let e: E = (@); assert(e == E::A);", "let e: E = d; assert(e == E::A);"),
         ("bool", "assert(@);", "assert(d);"),
         ("bool", "if @ { assert(false); } else { assert(true == false); }",
          "if d { assert(false); } else { assert(true == false); }"),
         ("i64", "let p: P = P { x: @, y: 1 }; assert(p.x > p.x);",
          "let p: P = P { x: d, y: 1 }; assert(p.x > p.x);"),
-        ("u8", "let a: [u8; 2] = [3, ~@]; assert(a[1] > a[0]);",
-         "let a: [u8; 2] = [3, ~d]; assert(a[1] > a[0]);"),
+        ("u8", "let a: [u8; 2] = [3, @ >> 1]; assert(a[1] > a[0]);",
+         "let a: [u8; 2] = [3, d >> 1]; assert(a[1] > a[0]);"),
         ("u128", "let n: u128 = @ + 1; assert(n > 0);", "let n: u128 = d + 1; assert(n > 0);"),
-        ("i128", "let n: i128 = -(@); assert(n > 0);", "let n: i128 = -(d); assert(n > 0);"),
+        ("i128", "let n: i128 = 1 - (@); assert(n > 0);", "let n: i128 = 1 - (d); assert(n > 0);"),
     ] {
         assert_eq!(
             obligation_of(prelude, &format!("forall {{ {unnamed} }}")),
@@ -6853,8 +6853,8 @@ fn an_unnamed_operand_draw_reads_its_choice_parameter() {
 #[test]
 fn p012_rejects_an_unnamed_operand_draw() {
     for source in [
-        "spec S { fn f() unique { let n: i32 = ~@; assert(n == 1); } }",
-        "spec S { fn f() forall { unique { let x: i32 = @; assert(x == ~@); } } }",
+        "spec S { fn f() unique { let n: i32 = @ ^ 1; assert(n == 1); } }",
+        "spec S { fn f() forall { unique { let x: i32 = @; assert(x == (@ ^ 1)); } } }",
     ] {
         let e = err(source);
         assert_eq!(e.matches("error[P012]").count(), 1, "{source}: {e}");

@@ -1517,7 +1517,7 @@ what "exactly one exiting state" distinguishes:
 - a **named choice** (`let x: i32 = @;`) is visible — hiding it would
   collapse distinct named outcomes into one observation and quietly
   degrade `unique` toward `exists`;
-- an **anonymous choice** (`f(@)`, `-@`) and every compiler temporary are
+- an **anonymous choice** (`f(@)`, `@ + 1`) and every compiler temporary are
   hidden; a `let` bound to a pure expression occupies no payload slot at
   all (its value is a function of the visible slots).
 
