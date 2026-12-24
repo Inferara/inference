@@ -750,7 +750,7 @@ mod tests {
             "6c8bb675c1ec5ce4fa254d1b7dcc01d23dfa0ef424865d7c1f49859b62651639",
             "d181589dbb0097619bc1d82378bdce96e0b2e0ca947c2b2655db1f9cc7d1f799",
             "0ba9090acd5688067161c8473dfe16d9d5c68219a27c0b49683126983a20c7e6",
-            "75ae2c28e9ad935f1ecb21badc63953dc2e39dc079c16fcbdc7a249201bbb85c",
+            "f01d2efc373c78d931a4fa9c2cb579f6d7d08a5ea53ee6dfd4dde0ab0e31fda6",
         ];
 
         let entries = exchange_names(exchange.path());

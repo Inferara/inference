@@ -304,10 +304,10 @@ asked for. `i128::MIN % -1` is `0` and does not trap.
 
 A routine uses its own locals only and contains no `unreachable`. Given an `out` address
 with 16 writable bytes for a product and 32 for a quotient and its remainder — which every
-call site provides from its own frame — no operand values make it trap: its two division
-instructions, one `i64.div_u` and one `i64.rem_u` on the one-word fast path, run only when
-the divisor is not zero. It terminates for every input: its one loop, which the fast path
-skips, runs exactly 128 times when it runs. Its body's bytes are the same in every module.
+call site provides from its own frame — no operand values make it trap: every `i64.div_u`
+and `i64.rem_u` runs only when the divisor's low word is not zero. It terminates for every
+input: its one loop, which every non-zero divisor below 2^64 skips, runs exactly 64 times
+when it runs. Its body's bytes are the same in every module.
 
 ## Drop Emission Rules
 
