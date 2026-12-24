@@ -1049,6 +1049,9 @@ The safety allow-list (`src/safety.rs`) provides an independent per-opcode backs
 | `src/tier.rs` | `classify` — Tier A/B/C feasibility decision, plus `check_write_contract`, the declared write-set check that gates Tier-B admission |
 | `src/provenance.rs` | `verify_param_addressing` — the address-provenance abstract interpretation proving Tier-B addresses are parameter-derived; also runs the root write-set attribution and returns it |
 | `src/provenance/attribution.rs` | `root_write_set` — the forward least-fixpoint pass computing, for a memory-touching closure, which of the *root export's* parameters each `Store` access's address may be attributed to |
+| `src/provenance/frame.rs` | `frame_form` — whether a function handles `__stack_pointer` exactly as `infc` does — and `Exact`, a value's constant distance from the frame pointer or a parameter |
+| `src/provenance/containment.rs` | `ParamWindows` — whether an access stays inside a stack frame. Computed in tests only: no access is admitted on it yet |
+| `src/stack_budget.rs` | `check` — whether a module's deepest call chain fits its shadow stack. Not run by any link yet |
 | `src/merge.rs` | `Plan::build` + `Plan::emit` — the full merge pass; index allocation, type dedup, body re-encoding, the main module's data segments, name section, `inference.spec_funcs` remap, `inference.hspecs` re-encode, the `inference.checked` remap and its reachability check, the `inference.bounds_elided` remap, and the external-specification policy (the dropped-obligations report, and the adoption of a library's universal obligations) |
 | `src/rewrite.rs` | `reencode_body` — operator-level re-encoding under a new index space; `call_edges` — the call targets of one body, read off the same operator stream |
 | `src/checked.rs` | The `inference.checked` custom section — the guarded-function list the reachability check in `src/merge.rs` reads — decoded through `src/func_list.rs` |

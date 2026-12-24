@@ -92,6 +92,11 @@ mod provenance;
 mod rewrite;
 mod safety;
 mod spec_funcs;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no link shares a stack between modules yet")
+)]
+mod stack_budget;
 mod tier;
 
 use std::fmt;

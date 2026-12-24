@@ -45,9 +45,11 @@
 //! that it is a bijective function of one of them, so the external cannot pin it
 //! to a location of its own choosing. Nothing here shows that an address stays
 //! *inside the region the caller meant to grant* — and nothing here can, because
-//! the analysis carries no sizes. The lattice records which parameters a value
-//! depends on and the *parity* of their coefficients, never a magnitude; it
-//! cannot represent "how far from `p`".
+//! no caller says how large that region is. The lattice records which parameters
+//! a value depends on and the *parity* of their coefficients, never a magnitude;
+//! it cannot represent "how far from `p`". (A second lattice beside it can, but
+//! only the closure's own stack frames have a known size to compare the distance
+//! with; see "Stack frames" below.)
 //!
 //! So all of these are admitted, by design:
 //!
@@ -297,6 +299,31 @@
 //! the same [`is_live`] predicate against its function's `trusted` set; any
 //! access that fails rejects the whole closure.
 //!
+//! ## Stack frames: a containment proof that admits nothing yet
+//!
+//! A library function with a stack frame addresses it through the
+//! `__stack_pointer` global, so the derivation proof refuses it. That refusal is
+//! needed as long as the library's pointer is merged as a global of its own: two
+//! pointers into one memory let the library's frames overlap the program's.
+//!
+//! What such an access can offer instead is *containment*, and the pass computes
+//! it. Beside its [`Prov`], every value carries an [`Exact`]: whether it is a
+//! constant distance from the function's frame pointer or from one of its own
+//! parameters, and which distance. Each [`Access`] and [`CallSite`] records it,
+//! each summary records the function's [`FrameForm`], and [`containment`] decides
+//! from those which accesses lie inside a frame.
+//!
+//! **No verdict reads any of that.** [`verify_param_addressing`] still accepts an
+//! access on [`is_live`] alone, and [`Prov`] is computed without looking at
+//! [`Exact`]. A loop's fixpoint does not wait for [`Exact`] either: its header
+//! keeps an exact base only for a local the loop never writes, which no
+//! iteration can change.
+//!
+//! Unlike [`Prov`], an [`Exact`] can rest on a fact about the whole function. A
+//! canonical function's frame pointer, and a parameter that nothing writes, hold
+//! one value wherever they are read, so `local.get` takes it from
+//! [`fixed_locals`] even where the flow state has lost the local.
+//!
 //! ## Reads, writes, and the root write set
 //!
 //! Derivation is proved for every memory operand alike, but *what* the operand
@@ -343,8 +370,16 @@ use crate::LinkError;
 use crate::parse::{FuncSig, ParsedModule};
 
 mod attribution;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no access is admitted on containment yet")
+)]
+mod containment;
+mod frame;
 
 pub(crate) use attribution::RootWriteSet;
+use frame::{Exact, Frame, Region, add_exact, i32_constant, sub_exact};
+pub(crate) use frame::{FrameForm, frame_form};
 
 /// A set of a single function's parameter indices, as a 64-bit bitset.
 ///
@@ -607,6 +642,37 @@ impl Prov {
     }
 }
 
+/// What is known about one value: an operand-stack slot or a local.
+///
+/// The two parts are independent. No transfer function of [`Prov`] reads
+/// `exact`, which is what keeps every verdict resting on `prov` alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Value {
+    prov: Prov,
+    exact: Exact,
+}
+
+impl Value {
+    /// A value nothing is known about, the fail-closed default.
+    const OPAQUE: Value = Value::of(Prov::NotParam);
+
+    /// A value with provenance `prov` and no exact base.
+    const fn of(prov: Prov) -> Value {
+        Value {
+            prov,
+            exact: Exact::Unknown,
+        }
+    }
+
+    /// The must-join of both parts.
+    fn join(self, other: Value) -> Value {
+        Value {
+            prov: self.prov.join(other.prov),
+            exact: self.exact.join(other.exact),
+        }
+    }
+}
+
 /// Whether `dep` provably moves with the host's arguments, given the parameters
 /// `trust` justifies in the function that computed it.
 ///
@@ -625,21 +691,21 @@ fn is_live(dep: Linear, trust: ParamMask, correlated: bool) -> bool {
     !dep.odd.is_empty() && dep.support.is_subset_of(trust) && (!correlated || dep.single_odd)
 }
 
-/// The abstract state at a program point: the provenance of every local and of
+/// The abstract state at a program point: what is known about every local and
 /// every operand-stack slot in the current block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct State {
-    /// Per-local provenance, length = the (capped) local count.
-    locals: Vec<Prov>,
+    /// One value per local, length = the (capped) local count.
+    locals: Vec<Value>,
     /// The abstract operand stack within the current structured block.
-    stack: Vec<Prov>,
+    stack: Vec<Value>,
 }
 
 impl State {
     /// Elementwise must-join of two states. The `locals` vectors always share
     /// one length. When the two operand stacks have equal height (the case at
     /// every real merge point a valid body produces) they join elementwise;
-    /// when they differ the merged stack is widened to all-`NotParam` of the
+    /// when they differ the merged stack is widened to all-opaque of the
     /// taller height — failing closed, never accepting a stale `Param`.
     fn join(&self, other: &State) -> State {
         let locals = self
@@ -656,20 +722,56 @@ impl State {
                 .map(|(a, b)| a.join(*b))
                 .collect()
         } else {
-            vec![Prov::NotParam; self.stack.len().max(other.stack.len())]
+            vec![Value::OPAQUE; self.stack.len().max(other.stack.len())]
         };
 
         State { locals, stack }
     }
+
+    /// The state at a loop's header, given the state `self` it is entered with
+    /// and the operators `body` it runs.
+    ///
+    /// The header keeps an exact base only for a local the body does not write.
+    /// Such a local holds the same value on every iteration, so its base needs no
+    /// fixpoint; see [`State::join_back_edge`].
+    fn into_loop_header(mut self, body: &[Operator]) -> State {
+        for op in body {
+            if let Operator::LocalSet { local_index } | Operator::LocalTee { local_index } = op
+                && let Some(local) = self.locals.get_mut(*local_index as usize)
+            {
+                local.exact = Exact::Unknown;
+            }
+        }
+        for slot in &mut self.stack {
+            slot.exact = Exact::Unknown;
+        }
+        self
+    }
+
+    /// Joins a back-edge into the loop header `self`, which
+    /// [`State::into_loop_header`] built.
+    ///
+    /// Provenance is joined as at any merge. The header's exact bases stand: they
+    /// belong to locals the loop leaves alone, whatever a widened state on the
+    /// back-edge still knows about them. The loop's fixpoint therefore turns on
+    /// provenance only.
+    fn join_back_edge(&self, back_edge: &State) -> State {
+        let mut joined = self.join(back_edge);
+        for (local, header) in joined.locals.iter_mut().zip(&self.locals) {
+            local.exact = header.exact;
+        }
+        joined
+    }
 }
 
 /// A direct `call` site recorded during a function's summary pass: the callee's
-/// global function index and the parameter dependence of each argument,
-/// expressed in the *calling* function's own parameter terms.
+/// global function index and, for each argument, its parameter dependence and its
+/// exact base, both expressed in the *calling* function's own terms.
 #[derive(Debug, Clone)]
 struct CallSite {
     callee: u32,
     arg_deps: Vec<Linear>,
+    arg_exacts: Vec<Exact>,
 }
 
 /// The dependence `call` passes in the callee's parameter position `index`.
@@ -707,11 +809,15 @@ enum AccessKind {
     Extent,
 }
 
-/// One recorded memory operand: what it is, and what it depends on.
+/// One recorded memory operand: what it is, what it depends on, and which bytes
+/// it touches.
 #[derive(Debug, Clone, Copy)]
 struct Access {
     kind: AccessKind,
     dep: Linear,
+    /// The bytes at the address or, for an extent, at the address the extent
+    /// belongs to.
+    region: Region,
 }
 
 /// The flow-sensitive summary of one function, computed *once* with each
@@ -722,9 +828,12 @@ struct Access {
 struct FunctionSummary {
     /// The number of leading locals that are parameters.
     param_count: usize,
+    /// How the function uses the stack pointer.
+    frame: FrameForm,
     /// One entry per memory operand the analysis must justify: every address
     /// (`memory.copy` records one each for its dest and src) and, for a
-    /// bulk-memory op, its **size / extent** as well. Such an op touches the
+    /// bulk-memory op, its **size / extent** as well, once per address so that
+    /// each entry carries the bytes touched there. Such an op touches the
     /// whole region `[address, address + size)`, so a caller-bounded start is
     /// not enough — a constant size could clobber an unbounded region above a
     /// caller pointer. A dependence with no proven odd coefficient can never
@@ -770,6 +879,7 @@ pub(crate) fn verify_param_addressing(
     field: &str,
 ) -> Result<RootWriteSet, LinkError> {
     let base = module.local_func_base();
+    let stack_pointer = module.stack_pointer().map(|pointer| pointer.index);
 
     // 1. Summarise every closure function once (param i seeded Param({i})).
     //    `summaries` is keyed by global function index, so both fixpoints walk
@@ -799,7 +909,7 @@ pub(crate) fn verify_param_addressing(
             })?;
         summaries.insert(
             func_idx,
-            summarize_function(module, &local.body, param_count)?,
+            summarize_function(module, stack_pointer, &local.body, param_count)?,
         );
     }
 
@@ -1027,29 +1137,40 @@ fn reject(field: &str, reason: &str) -> LinkError {
 
 /// Abstractly interprets one function body once, seeding each parameter `i` with
 /// `Param({i})`, and returns its [`FunctionSummary`]: the address mask of every
-/// memory access and the argument masks of every direct call site. A hard parse
-/// failure or adversarial deep nesting surfaces as an `Err`; an address the pass
-/// cannot prove parameter-derived is recorded as an empty access mask (which the
-/// verifier then rejects), never as a silent success.
+/// memory access and the argument masks of every direct call site, both with
+/// their exact bases, and how the body uses the module's `stack_pointer` global,
+/// if it has a recognized one. A hard parse failure or adversarial deep nesting
+/// surfaces as an `Err`; an address the pass cannot prove parameter-derived is
+/// recorded as an empty access mask (which the verifier then rejects), never as
+/// a silent success.
 fn summarize_function(
     module: &ParsedModule,
+    stack_pointer: Option<u32>,
     body: &[u8],
     param_count: usize,
 ) -> Result<FunctionSummary, LinkError> {
     let func_body = FunctionBody::new(BinaryReader::new(body, 0));
 
     let local_count = count_and_cap_locals(&func_body, param_count, body.len())?;
-    let mut locals = vec![Prov::NotParam; local_count];
+    let mut locals = vec![Value::OPAQUE; local_count];
     for (i, slot) in locals.iter_mut().take(param_count).enumerate() {
         // A parameter past the mask's 64-bit range has no representable
         // identity, so it stays the opaque default rather than seeding a
         // `Param` whose odd support cannot name it.
         if i < 64 {
-            *slot = Prov::Param(Linear::of_param(i));
+            slot.prov = Prov::Param(Linear::of_param(i));
         }
+        slot.exact = Exact::Param {
+            index: i,
+            offset: 0,
+        };
     }
 
     let ops = collect_operators(&func_body)?;
+    let frame = stack_pointer.map_or(FrameForm::Absent, |stack_pointer| {
+        frame_form(&ops, param_count, stack_pointer)
+    });
+    let fixed_locals = fixed_locals(&ops, param_count, local_count, frame);
 
     // A function body's operator stream ends with the function-terminating `End`.
     // That `End` closes the implicit function frame, not a structured block, so
@@ -1064,11 +1185,13 @@ fn summarize_function(
 
     let mut summary = FunctionSummary {
         param_count,
+        frame,
         ..FunctionSummary::default()
     };
     let mut interp = Interp {
         module,
         ops: &ops,
+        fixed_locals: &fixed_locals,
         summary: &mut summary,
     };
     let entry = State {
@@ -1089,9 +1212,41 @@ fn summarize_function(
         summary.accesses.push(Access {
             kind: AccessKind::Store,
             dep: Linear::default(),
+            region: Region::UNKNOWN,
         });
     }
     Ok(summary)
+}
+
+/// The exact value of each local that has the same one wherever the body reads
+/// it, and `Unknown` for every other local.
+///
+/// Two kinds of local qualify: a parameter no operator writes, and the frame
+/// pointer of a function in canonical form, which the body cannot read before the
+/// prologue sets it.
+fn fixed_locals(
+    ops: &[Operator],
+    param_count: usize,
+    local_count: usize,
+    frame: FrameForm,
+) -> Vec<Exact> {
+    let mut fixed = vec![Exact::Unknown; local_count];
+    for (index, slot) in fixed.iter_mut().take(param_count).enumerate() {
+        *slot = Exact::Param { index, offset: 0 };
+    }
+    for op in ops {
+        if let Operator::LocalSet { local_index } | Operator::LocalTee { local_index } = op
+            && let Some(slot) = fixed.get_mut(*local_index as usize)
+        {
+            *slot = Exact::Unknown;
+        }
+    }
+    if let FrameForm::Canonical(Frame { pointer, .. }) = frame
+        && let Some(slot) = fixed.get_mut(pointer as usize)
+    {
+        *slot = Exact::Frame { offset: 0 };
+    }
+    fixed
 }
 
 /// Single-function convenience used by the unit tests: runs [`summarize_function`]
@@ -1108,7 +1263,8 @@ fn function_is_param_addressing(
     body: &[u8],
     param_count: usize,
 ) -> Result<bool, LinkError> {
-    let summary = summarize_function(module, body, param_count)?;
+    let stack_pointer = module.stack_pointer().map(|pointer| pointer.index);
+    let summary = summarize_function(module, stack_pointer, body, param_count)?;
     let trusted = ParamMask::first_n(param_count);
     Ok(summary
         .accesses
@@ -1120,7 +1276,9 @@ fn function_is_param_addressing(
 /// already bounded by the parser's function-size cap, so this is a bounded
 /// allocation; an owned stream lets the structured walk re-run loop body regions
 /// to a fixpoint without re-decoding.
-fn collect_operators<'a>(body: &FunctionBody<'a>) -> Result<Vec<Operator<'a>>, LinkError> {
+pub(crate) fn collect_operators<'a>(
+    body: &FunctionBody<'a>,
+) -> Result<Vec<Operator<'a>>, LinkError> {
     body.get_operators_reader()
         .map_err(|e| LinkError::Parse(e.to_string()))?
         .into_iter()
@@ -1171,6 +1329,8 @@ struct Interp<'a, 'b> {
     module: &'b ParsedModule,
     /// The full operator stream of the function under analysis.
     ops: &'b [Operator<'a>],
+    /// What [`fixed_locals`] knows about each local, read by `local.get`.
+    fixed_locals: &'b [Exact],
     /// The summary being built: every memory access records its address mask and
     /// every direct `call` records its argument masks here. Loop bodies are
     /// re-interpreted to a fixpoint, so an access inside a loop can be recorded
@@ -1280,11 +1440,12 @@ impl<'a, 'b> Interp<'a, 'b> {
                 }
                 _ => {
                     if reachable {
-                        // Borrow the three disjoint fields explicitly so the
+                        // Borrow the disjoint fields explicitly so the
                         // straight-line step can record into `summary` while `op`
-                        // and `module`/`ops` stay borrowed immutably.
+                        // and the shared fields stay borrowed immutably.
                         match Self::step_straight_line(
                             self.module,
+                            self.fixed_locals,
                             self.summary,
                             op,
                             &mut state,
@@ -1369,7 +1530,9 @@ impl<'a, 'b> Interp<'a, 'b> {
         depth: usize,
     ) -> Result<Option<(State, Vec<Option<State>>)>, LinkError> {
         let (param_arity, result_arity) = self.block_arity(blockty);
-        let mut header_in = self.block_entry_state(outer, param_arity);
+        let mut header_in = self
+            .block_entry_state(outer, param_arity)
+            .into_loop_header(&self.ops[body_start..body_end]);
 
         let max_rounds = fixpoint_round_cap(
             header_in.locals.len() + header_in.stack.len(),
@@ -1387,7 +1550,7 @@ impl<'a, 'b> Interp<'a, 'b> {
             // Back-edges target the loop header (its own branch_acc[0]).
             let back = region.branch_acc.first().cloned().flatten();
             let next_header = match back {
-                Some(b) => header_in.join(&b),
+                Some(b) => header_in.join_back_edge(&b),
                 None => header_in.clone(),
             };
 
@@ -1506,11 +1669,13 @@ impl<'a, 'b> Interp<'a, 'b> {
     /// records its argument masks. Branches record their state into `branch_acc`
     /// at their target's relative depth.
     ///
-    /// An associated function (no `self`) so the caller can hand it the three
-    /// disjoint borrows it needs — `module` immutably, `summary` mutably, and the
-    /// borrowed `op` — without re-borrowing the whole interpreter.
+    /// An associated function (no `self`) so the caller can hand it the disjoint
+    /// borrows it needs — `module` and `fixed_locals` immutably, `summary`
+    /// mutably, and the borrowed `op` — without re-borrowing the whole
+    /// interpreter.
     fn step_straight_line(
         module: &ParsedModule,
+        fixed_locals: &[Exact],
         summary: &mut FunctionSummary,
         op: &Operator,
         state: &mut State,
@@ -1521,14 +1686,15 @@ impl<'a, 'b> Interp<'a, 'b> {
         match op {
             // -- Locals --
             LocalGet { local_index } => {
-                state.stack.push(local_prov(&state.locals, *local_index));
+                let value = read_local(&state.locals, fixed_locals, *local_index);
+                state.stack.push(value);
             }
             LocalSet { local_index } => {
                 let v = pop(state);
                 set_local(&mut state.locals, *local_index, v);
             }
             LocalTee { local_index } => {
-                let v = state.stack.last().copied().unwrap_or(Prov::NotParam);
+                let v = state.stack.last().copied().unwrap_or(Value::OPAQUE);
                 set_local(&mut state.locals, *local_index, v);
             }
 
@@ -1539,19 +1705,20 @@ impl<'a, 'b> Interp<'a, 'b> {
             //    coefficient; a float literal can be neither, so it records
             //    constancy alone. --
             I32Const { value } => {
-                state.stack.push(Prov::Const(Some(i64::from(*value))));
+                let constant = Prov::Const(Some(i64::from(*value)));
+                state.stack.push(Value::of(constant));
             }
             I64Const { value } => {
-                state.stack.push(Prov::Const(Some(*value)));
+                state.stack.push(Value::of(Prov::Const(Some(*value))));
             }
             F32Const { .. } | F64Const { .. } => {
-                state.stack.push(Prov::Const(None));
+                state.stack.push(Value::of(Prov::Const(None)));
             }
 
             // -- Sources that are neither parameter-derived nor proven constant:
             //    a global is runtime-mutable; an uzumaki is non-deterministic. --
             I32Uzumaki { .. } | I64Uzumaki { .. } | GlobalGet { .. } => {
-                state.stack.push(Prov::NotParam);
+                state.stack.push(Value::OPAQUE);
             }
 
             // -- A global write consumes its operand and nothing else. The value
@@ -1571,40 +1738,52 @@ impl<'a, 'b> Interp<'a, 'b> {
             //    Inference language has no float types and `safety::check_operator`
             //    rejects every float instruction before a body reaches this pass,
             //    so no input can produce a float access here. --
-            I32Load { .. }
-            | I64Load { .. }
-            | F32Load { .. }
-            | F64Load { .. }
-            | I32Load8S { .. }
-            | I32Load8U { .. }
-            | I32Load16S { .. }
-            | I32Load16U { .. }
-            | I64Load8S { .. }
-            | I64Load8U { .. }
-            | I64Load16S { .. }
-            | I64Load16U { .. }
-            | I64Load32S { .. }
-            | I64Load32U { .. } => {
+            I32Load { memarg }
+            | I64Load { memarg }
+            | F32Load { memarg }
+            | F64Load { memarg }
+            | I32Load8S { memarg }
+            | I32Load8U { memarg }
+            | I32Load16S { memarg }
+            | I32Load16U { memarg }
+            | I64Load8S { memarg }
+            | I64Load8U { memarg }
+            | I64Load16S { memarg }
+            | I64Load16U { memarg }
+            | I64Load32S { memarg }
+            | I64Load32U { memarg } => {
                 let addr = pop(state);
-                record_address(summary, AccessKind::Load, addr);
-                state.stack.push(Prov::NotParam);
+                record_address(
+                    summary,
+                    AccessKind::Load,
+                    addr,
+                    memarg.offset,
+                    access_width(op),
+                );
+                state.stack.push(Value::OPAQUE);
             }
 
             // -- Stores: pop value then address, record the address mask.
             //    `f32.store`/`f64.store` are unreachable for the same reason as
             //    the float loads above. --
-            I32Store { .. }
-            | I64Store { .. }
-            | F32Store { .. }
-            | F64Store { .. }
-            | I32Store8 { .. }
-            | I32Store16 { .. }
-            | I64Store8 { .. }
-            | I64Store16 { .. }
-            | I64Store32 { .. } => {
+            I32Store { memarg }
+            | I64Store { memarg }
+            | F32Store { memarg }
+            | F64Store { memarg }
+            | I32Store8 { memarg }
+            | I32Store16 { memarg }
+            | I64Store8 { memarg }
+            | I64Store16 { memarg }
+            | I64Store32 { memarg } => {
                 pop(state); // the stored value
                 let addr = pop(state);
-                record_address(summary, AccessKind::Store, addr);
+                record_address(
+                    summary,
+                    AccessKind::Store,
+                    addr,
+                    memarg.offset,
+                    access_width(op),
+                );
             }
 
             // -- Bulk memory: both the address AND the extent operand must be
@@ -1624,24 +1803,28 @@ impl<'a, 'b> Interp<'a, 'b> {
                 // byte (neither an address nor an extent) and is discarded. The
                 // destination is written.
                 let size = pop(state);
-                record_extent(summary, size);
+                let width = constant_size(size);
                 pop(state); // value (the fill byte)
                 let dest = pop(state);
-                record_address(summary, AccessKind::Store, dest);
+                record_extent(summary, size, dest, width);
+                record_address(summary, AccessKind::Store, dest, 0, width);
             }
             MemoryCopy { .. } => {
                 // Stack: [dest, src, size]; both dest and src are addresses and
                 // the size bounds the copied extent, so all three must be
-                // trusted. Each is recorded as its own access; the verifier
-                // rejects if any is empty or not a subset of the trusted set.
+                // trusted. Each is recorded as its own access, the size once per
+                // address; the verifier rejects if any is empty or not a subset
+                // of the trusted set.
                 // The copy reads `src` and writes `dest`, so only `dest`
                 // contributes to the write set.
                 let size = pop(state);
-                record_extent(summary, size);
+                let width = constant_size(size);
                 let src = pop(state);
                 let dest = pop(state);
-                record_address(summary, AccessKind::Store, dest);
-                record_address(summary, AccessKind::Load, src);
+                record_extent(summary, size, dest, width);
+                record_extent(summary, size, src, width);
+                record_address(summary, AccessKind::Store, dest, 0, width);
+                record_address(summary, AccessKind::Load, src, 0, width);
             }
             MemoryInit { .. } => {
                 // Stack: [dest, offset, size]; dest is the written address and
@@ -1649,21 +1832,22 @@ impl<'a, 'b> Interp<'a, 'b> {
                 // offset is a data-segment offset, not a linear-memory address,
                 // so it is discarded. (memory.init also implies a data segment ->
                 // already Tier C; this is defense-in-depth on the destination and
-                // extent.)
+                // extent, and why the region gets no width even for a constant
+                // size.)
                 let size = pop(state);
-                record_extent(summary, size);
                 pop(state); // offset (into the data segment, not linear memory)
                 let dest = pop(state);
-                record_address(summary, AccessKind::Store, dest);
+                record_extent(summary, size, dest, None);
+                record_address(summary, AccessKind::Store, dest, 0, None);
             }
 
             // -- memory.size / memory.grow yield page counts, never addresses --
             MemorySize { .. } => {
-                state.stack.push(Prov::NotParam);
+                state.stack.push(Value::OPAQUE);
             }
             MemoryGrow { .. } => {
                 pop(state); // delta
-                state.stack.push(Prov::NotParam);
+                state.stack.push(Value::OPAQUE);
             }
 
             // -- Parametric --
@@ -1686,10 +1870,11 @@ impl<'a, 'b> Interp<'a, 'b> {
             Call { function_index } => {
                 let sig = module.func_sig(*function_index).cloned();
                 if let Some(sig) = sig.as_ref() {
-                    let arg_deps = top_arg_deps(state, sig.params.len());
+                    let args = top_args(state, sig.params.len());
                     summary.calls.push(CallSite {
                         callee: *function_index,
-                        arg_deps,
+                        arg_deps: args.iter().map(|arg| arg.prov.dependence()).collect(),
+                        arg_exacts: args.iter().map(|arg| arg.exact).collect(),
                     });
                 }
                 apply_call(sig.as_ref(), state);
@@ -1742,22 +1927,34 @@ impl<'a, 'b> Interp<'a, 'b> {
             // -- Arithmetic: `add`, the constrained `sub`, and scaling by a
             //    constant propagate an affine form; every other binary and every
             //    unary op produces NotParam (each can cancel the caller
-            //    contribution). --
+            //    contribution). An exact base survives only `i32.add` and
+            //    `i32.sub` of a modeled constant: a value of another width is no
+            //    address in a 32-bit memory. --
             _ if is_add(op) => {
                 let a = pop(state);
                 let b = pop(state);
-                state.stack.push(add_prov(a, b));
+                let exact = match op {
+                    I32Add => add_exact(a, b),
+                    _ => Exact::Unknown,
+                };
+                let prov = add_prov(a.prov, b.prov);
+                state.stack.push(Value { prov, exact });
             }
             _ if is_sub(op) => {
                 // WASM stack for `b - a` is [b, a] with `a` (subtrahend) on top.
                 let a = pop(state); // subtrahend (top)
                 let b = pop(state); // minuend
-                state.stack.push(sub_prov(b, a));
+                let exact = match op {
+                    I32Sub => sub_exact(b, a),
+                    _ => Exact::Unknown,
+                };
+                let prov = sub_prov(b.prov, a.prov);
+                state.stack.push(Value { prov, exact });
             }
             I32Mul | I64Mul => {
                 let a = pop(state);
                 let b = pop(state);
-                state.stack.push(mul_prov(a, b));
+                state.stack.push(Value::of(mul_prov(a.prov, b.prov)));
             }
             // The two shift widths are separate arms because WebAssembly reduces
             // the count modulo the operand width, and which width applies decides
@@ -1766,21 +1963,25 @@ impl<'a, 'b> Interp<'a, 'b> {
                 // WASM stack for `v << s` is [v, s] with the count on top.
                 let count = pop(state);
                 let value = pop(state);
-                state.stack.push(shl_prov(value, count, 32));
+                state
+                    .stack
+                    .push(Value::of(shl_prov(value.prov, count.prov, 32)));
             }
             I64Shl => {
                 let count = pop(state);
                 let value = pop(state);
-                state.stack.push(shl_prov(value, count, 64));
+                state
+                    .stack
+                    .push(Value::of(shl_prov(value.prov, count.prov, 64)));
             }
             _ if is_other_binary(op) => {
                 pop(state);
                 pop(state);
-                state.stack.push(Prov::NotParam);
+                state.stack.push(Value::OPAQUE);
             }
             _ if is_unary(op) => {
                 pop(state);
-                state.stack.push(Prov::NotParam);
+                state.stack.push(Value::OPAQUE);
             }
 
             // -- Any operator whose precise stack effect the analysis does not
@@ -1864,8 +2065,8 @@ impl<'a, 'b> Interp<'a, 'b> {
 
     /// The post-block state when no path reaches the block's end. Control resumes
     /// after the block (carried by branches that skipped it), so the stack shape
-    /// must still be correct: pop the params, push `NotParam` results, and widen
-    /// every local to `NotParam` (no path's locals are known). Fail closed.
+    /// must still be correct: pop the params, push opaque results, and widen
+    /// every local to opaque (no path's locals are known). Fail closed.
     fn unreachable_exit_state(
         &self,
         outer: &State,
@@ -1876,9 +2077,9 @@ impl<'a, 'b> Interp<'a, 'b> {
         for _ in 0..param_arity.min(stack.len()) {
             stack.pop();
         }
-        stack.extend(std::iter::repeat_n(Prov::NotParam, result_arity));
+        stack.extend(std::iter::repeat_n(Value::OPAQUE, result_arity));
         State {
-            locals: vec![Prov::NotParam; outer.locals.len()],
+            locals: vec![Value::OPAQUE; outer.locals.len()],
             stack,
         }
     }
@@ -1960,35 +2161,88 @@ enum StepOutcome {
 /// [`AccessKind::Extent`] here would be a category error — use
 /// [`record_extent`].
 ///
-/// `memarg.offset` is deliberately not consulted: a `param + N` effective
-/// address still varies with the caller's pointer and can never reach a
+/// `memarg.offset` is deliberately no part of the dependence: a `param + N`
+/// effective address still varies with the caller's pointer and can never reach a
 /// caller-independent host location, so the offset cannot turn a trusted base
-/// into an untrusted one. A dependence with no proven odd coefficient is
-/// recorded as-is; the verifier rejects it.
-fn record_address(summary: &mut FunctionSummary, kind: AccessKind, addr: Prov) {
+/// into an untrusted one. It is recorded as part of the region the access
+/// touches, `width` bytes from there. A dependence with no proven odd coefficient
+/// is recorded as-is; the verifier rejects it.
+fn record_address(
+    summary: &mut FunctionSummary,
+    kind: AccessKind,
+    addr: Value,
+    offset: u64,
+    width: Option<u32>,
+) {
     debug_assert!(
         matches!(kind, AccessKind::Load | AccessKind::Store),
         "an address is either read or written"
     );
     summary.accesses.push(Access {
         kind,
-        dep: addr.dependence(),
+        dep: addr.prov.dependence(),
+        region: Region {
+            base: addr.exact,
+            offset,
+            width,
+        },
     });
 }
 
 /// Records a bulk-memory op's size operand, which bounds the region touched
 /// rather than naming it and so skips the correlation clause of [`is_live`].
-fn record_extent(summary: &mut FunctionSummary, size: Prov) {
+///
+/// `addr` is the address the size applies to. A size is not caller-derived when
+/// it is a constant, and then the region it bounds there is what can vouch for it.
+fn record_extent(summary: &mut FunctionSummary, size: Value, addr: Value, width: Option<u32>) {
     summary.accesses.push(Access {
         kind: AccessKind::Extent,
-        dep: size.dependence(),
+        dep: size.prov.dependence(),
+        region: Region {
+            base: addr.exact,
+            offset: 0,
+            width,
+        },
     });
 }
 
-/// The parameter dependence of the top `count` operand-stack slots,
-/// deepest-first (so index `j` is the `j`-th call argument). Underflow slots
-/// default to a dependence with no odd coefficient (fail closed).
-fn top_arg_deps(state: &State, count: usize) -> Vec<Linear> {
+/// The byte count a bulk-memory op's size operand holds, when it is a modeled
+/// constant. A size is unsigned.
+fn constant_size(size: Value) -> Option<u32> {
+    i32_constant(size.prov).map(i32::cast_unsigned)
+}
+
+/// The number of bytes a load or store touches, `None` for any other operator.
+fn access_width(op: &Operator) -> Option<u32> {
+    use Operator::*;
+    match op {
+        I32Load8S { .. }
+        | I32Load8U { .. }
+        | I64Load8S { .. }
+        | I64Load8U { .. }
+        | I32Store8 { .. }
+        | I64Store8 { .. } => Some(1),
+        I32Load16S { .. }
+        | I32Load16U { .. }
+        | I64Load16S { .. }
+        | I64Load16U { .. }
+        | I32Store16 { .. }
+        | I64Store16 { .. } => Some(2),
+        I32Load { .. }
+        | F32Load { .. }
+        | I64Load32S { .. }
+        | I64Load32U { .. }
+        | I32Store { .. }
+        | F32Store { .. }
+        | I64Store32 { .. } => Some(4),
+        I64Load { .. } | F64Load { .. } | I64Store { .. } | F64Store { .. } => Some(8),
+        _ => None,
+    }
+}
+
+/// The top `count` operand-stack slots, deepest-first (so index `j` is the `j`-th
+/// call argument). Underflow slots default to opaque (fail closed).
+fn top_args(state: &State, count: usize) -> Vec<Value> {
     let depth = state.stack.len();
     (0..count)
         .map(|j| {
@@ -1996,15 +2250,15 @@ fn top_arg_deps(state: &State, count: usize) -> Vec<Linear> {
             depth
                 .checked_sub(count - j)
                 .and_then(|idx| state.stack.get(idx))
-                .map(|prov| prov.dependence())
-                .unwrap_or_default()
+                .copied()
+                .unwrap_or(Value::OPAQUE)
         })
         .collect()
 }
 
-/// Pops a callee's parameters and pushes one `NotParam` per result, modeling a
+/// Pops a callee's parameters and pushes one opaque value per result, modeling a
 /// `call`/`call_indirect` whose results are never trusted. With no resolvable
-/// signature the stack is cleared (fail closed: later pops read `NotParam`).
+/// signature the stack is cleared (fail closed: later pops read opaque values).
 fn apply_call(sig: Option<&FuncSig>, state: &mut State) {
     match sig {
         Some(sig) => {
@@ -2012,7 +2266,7 @@ fn apply_call(sig: Option<&FuncSig>, state: &mut State) {
                 pop(state);
             }
             for _ in 0..sig.results.len() {
-                state.stack.push(Prov::NotParam);
+                state.stack.push(Value::OPAQUE);
             }
         }
         None => state.stack.clear(),
@@ -2028,25 +2282,28 @@ fn type_sig(module: &ParsedModule, type_index: u32) -> Option<&FuncSig> {
     }
 }
 
-/// Pops the top of the operand stack, reading the fail-closed `NotParam` on
+/// Pops the top of the operand stack, reading the fail-closed opaque value on
 /// underflow (which a valid body never produces, but the analysis must survive).
-fn pop(state: &mut State) -> Prov {
-    state.stack.pop().unwrap_or(Prov::NotParam)
+fn pop(state: &mut State) -> Value {
+    state.stack.pop().unwrap_or(Value::OPAQUE)
 }
 
-/// The provenance of a local, reading the fail-closed `NotParam` for an
-/// out-of-range index (which a valid body never produces).
-fn local_prov(locals: &[Prov], index: u32) -> Prov {
-    locals
-        .get(index as usize)
-        .copied()
-        .unwrap_or(Prov::NotParam)
+/// The value of a local, reading the fail-closed opaque value for an
+/// out-of-range index (which a valid body never produces). An exact base that
+/// `fixed_locals` knows takes precedence over the flow state's, which control
+/// flow may have widened.
+fn read_local(locals: &[Value], fixed_locals: &[Exact], index: u32) -> Value {
+    let value = locals.get(index as usize).copied().unwrap_or(Value::OPAQUE);
+    match fixed_locals.get(index as usize).copied() {
+        None | Some(Exact::Unknown) => value,
+        Some(exact) => Value { exact, ..value },
+    }
 }
 
-/// Writes `prov` to a local, ignoring an out-of-range index.
-fn set_local(locals: &mut [Prov], index: u32, prov: Prov) {
+/// Writes `value` to a local, ignoring an out-of-range index.
+fn set_local(locals: &mut [Value], index: u32, value: Value) {
     if let Some(slot) = locals.get_mut(index as usize) {
-        *slot = prov;
+        *slot = value;
     }
 }
 
@@ -2092,13 +2349,13 @@ fn merge_outer(outer: &mut Vec<Option<State>>, inner: Vec<Option<State>>) {
 }
 
 /// The top `result_arity` slots of `stack` (the block's result values), padded
-/// with `NotParam` when the stack is shorter than the declared arity (fail
+/// with opaque values when the stack is shorter than the declared arity (fail
 /// closed).
-fn result_tail(stack: &[Prov], result_arity: usize) -> Vec<Prov> {
+fn result_tail(stack: &[Value], result_arity: usize) -> Vec<Value> {
     if stack.len() >= result_arity {
         stack[stack.len() - result_arity..].to_vec()
     } else {
-        let mut v = vec![Prov::NotParam; result_arity - stack.len()];
+        let mut v = vec![Value::OPAQUE; result_arity - stack.len()];
         v.extend_from_slice(stack);
         v
     }

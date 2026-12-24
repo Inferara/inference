@@ -842,12 +842,12 @@ fn every_admitted_operator_reaching_provenance_is_modeled() {
         }
 
         let mut state = State {
-            locals: vec![Prov::NotParam; 3],
-            stack: vec![Prov::NotParam; DEPTH],
+            locals: vec![Value::OPAQUE; 3],
+            stack: vec![Value::OPAQUE; DEPTH],
         };
         let mut summary = FunctionSummary::default();
         let mut branch_acc = Vec::new();
-        Interp::step_straight_line(&m, &mut summary, &op, &mut state, &mut branch_acc)
+        Interp::step_straight_line(&m, &[], &mut summary, &op, &mut state, &mut branch_acc)
             .expect("an admitted operator steps");
         assert!(
             !state.stack.is_empty(),
@@ -2426,7 +2426,7 @@ fn w17_a_body_the_analysis_cannot_walk_records_a_store() {
     // here rather than left to the rejection to hide.
     let wat = deeply_nested_load_module(super::MAX_ANALYSIS_DEPTH + 50);
     let m = ParsedModule::default();
-    let summary = summarize_function(&m, &first_body(&wat), 1).expect("analysis runs");
+    let summary = summarize_function(&m, None, &first_body(&wat), 1).expect("analysis runs");
     assert_eq!(
         summary.accesses.len(),
         1,
@@ -2557,8 +2557,12 @@ fn w21_memory_init_attributes_its_destination() {
 fn summary_with_access(param_count: usize, kind: AccessKind, dep: Linear) -> FunctionSummary {
     FunctionSummary {
         param_count,
-        accesses: vec![Access { kind, dep }],
-        calls: Vec::new(),
+        accesses: vec![Access {
+            kind,
+            dep,
+            region: Region::UNKNOWN,
+        }],
+        ..FunctionSummary::default()
     }
 }
 
@@ -2663,13 +2667,15 @@ fn w22_one_unattributed_store_widens_even_beside_an_attributed_one() {
                 Access {
                     kind: AccessKind::Store,
                     dep: Linear::of_param(0),
+                    region: Region::UNKNOWN,
                 },
                 Access {
                     kind: AccessKind::Store,
                     dep: Linear::default(),
+                    region: Region::UNKNOWN,
                 },
             ],
-            calls: Vec::new(),
+            ..FunctionSummary::default()
         },
     )]);
 
@@ -2691,11 +2697,12 @@ fn w23_a_call_site_arity_mismatch_contributes_nothing() {
             0u32,
             FunctionSummary {
                 param_count: 2,
-                accesses: Vec::new(),
                 calls: vec![CallSite {
                     callee: 1,
                     arg_deps: vec![Linear::of_param(0)],
+                    arg_exacts: vec![Exact::Unknown],
                 }],
+                ..FunctionSummary::default()
             },
         ),
         (
@@ -2706,4 +2713,58 @@ fn w23_a_call_site_arity_mismatch_contributes_nothing() {
 
     let w = super::attribution::root_write_set(&summaries, 0, 2);
     assert!(w.is_unattributed());
+}
+
+// ---------------------------------------------------------------------------
+// Exact bases beside provenance.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exact_bases_that_would_outlast_the_round_cap_reject_nothing() {
+    // Every local starts at p0 and stays derived from it, so provenance settles
+    // at once. A fixpoint over the exact bases would not: the body moves the last
+    // local, and the change travels down one local per round, past the clamped
+    // cap.
+    const LOCALS: usize = MAX_FIXPOINT_ROUNDS + 50;
+    let mut wat = String::from("(module (memory 1) (func (export \"f\") (param i32) (local");
+    wat.push_str(&" i32".repeat(LOCALS));
+    wat.push_str(") ");
+    for local in 1..=LOCALS {
+        wat.push_str(&format!("local.get 0 local.set {local} "));
+    }
+    wat.push_str("loop local.get 1 i32.const 0 i32.store ");
+    for local in 1..LOCALS {
+        wat.push_str(&format!("local.get {} local.set {local} ", local + 1));
+    }
+    wat.push_str(&format!(
+        "local.get 0 i32.const 4 i32.add local.set {LOCALS} local.get 0 br_if 0 end))"
+    ));
+    assert!(accepts(&wat, 1));
+}
+
+#[test]
+fn a_contained_frame_access_is_still_refused() {
+    // Every access stays inside the frame, and one of them is in a helper that
+    // reaches it through its parameter. The containment proof has no say in the
+    // verdict, which rests on the caller's parameters alone.
+    let m = module(
+        r#"(module (memory 1)
+             (global $sp (export "__stack_pointer") (mut i32) (i32.const 65536))
+             (func (export "f") (param i32) (local i32)
+               global.get $sp i32.const 16 i32.sub local.tee 1 global.set $sp
+               local.get 1 i32.const 0 i32.store
+               local.get 1 call 1
+               local.get 1 i32.const 16 i32.add global.set $sp)
+             (func (param i32) local.get 0 i32.load drop))"#,
+    );
+    assert_eq!(containment::tests::module_containment(&m), [[true], [true]]);
+
+    let refusal = verify_param_addressing(&m, &[0, 1], 0, "f").expect_err("refused");
+    assert_eq!(
+        refusal.to_string(),
+        "external function `f` requires a relocatable build: accesses memory at an address not \
+         derived from the exported function's parameters (a constant, a module-internal address, \
+         or an argument a caller never supplied); a relocatable build is required to place its \
+         data safely"
+    );
 }
