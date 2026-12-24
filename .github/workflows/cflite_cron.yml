@@ -26,6 +26,11 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           language: rust
-          fuzz-seconds: 600
+          # A limit for all targets together: each gets an equal share of the time
+          # left, so another target shortens every share. A target that exceeds
+          # its share fails the run, and the targets after it are not pruned. Two
+          # hours still ends before the next batch run, which must not overlap:
+          # the pruned corpus replaces whatever is stored when it is uploaded.
+          fuzz-seconds: 7200
           mode: 'prune'
           output-sarif: true
