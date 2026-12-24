@@ -3,13 +3,15 @@
 //! against the same host, wasmi configuration and validation a Stellar
 //! validator runs.
 //!
-//! Five things live here. `envelope` pins what the host accepts and refuses of
+//! Six things live here. `envelope` pins what the host accepts and refuses of
 //! a module's *shape* — the mandatory metadata section, the declared protocol,
 //! floats, multi-value, an exported mutable global, and the two tooling
 //! sections it never reads. `wrappers` measures the `Val` marshalling
 //! instruction sequences themselves: each shape is assembled, executed and
 //! round-tripped, and the sequence that actually works is recorded in
-//! `MEASURED_ABI.md` beside this file. `contracts` leaves hand assembly
+//! `MEASURED_ABI.md` beside this file. `wide_wrappers` measures the same for the
+//! 128-bit integers, which cross in two forms and need host functions for one of
+//! them. `contracts` leaves hand assembly
 //! behind: it compiles `.inf` fixtures through the same three steps
 //! `infc --target stellar` runs, invokes them on the host, and requires each to
 //! answer exactly what the default build answers under `wasmtime`. `spec`
@@ -29,4 +31,5 @@ mod contracts;
 mod envelope;
 mod spec;
 mod support;
+mod wide_wrappers;
 mod wrappers;

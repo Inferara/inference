@@ -36,9 +36,9 @@ gate over the export descriptor, and the host-import refusal. Each reads the
 program and emits nothing, so the Stellar bytes are the Wasm32 bytes — which
 is what makes *prove the Wasm32 build, deploy the Stellar build* a theorem
 rather than a hope: the marshalling layer is a post-link pass over an
-artifact that has already been verified, and the wrappers it appends contain
-no arithmetic, no memory access, and no control flow beyond one guard per
-argument.
+artifact that has already been verified, and the wrappers it appends only
+marshal. They compute nothing the program declared and touch no memory but the
+sixteen bytes of stack a 128-bit result comes back through.
 
 ## The rewrite
 
@@ -51,11 +51,14 @@ argument.
    another or is another parameter's CLI flag alias), the source-level gate's
    order too; the first refusal ends the pass and nothing is written
 4. Synthesize one wrapper per exported function: a deduplicated
-   (i64 x n) -> i64 type entry, a function entry, and a code body
+   (i64 x n) -> i64 type entry, a function entry, and a code body; collect the
+   host functions the 128-bit integers in the signatures need
 5. Rebuild: every untouched section copied through by byte range; the type,
    function and code sections keep their entries and gain the new ones; the
    export section moves only the targets of wrapped methods
-6. Append the wrappers AFTER every existing function, so no index moves
+6. Append the wrappers AFTER every existing function, so they move no index;
+   when there are host functions to import, add the import section and move
+   every function index past them
 7. Extend the name section, when there is one, with one entry per wrapper
 8. Append the contractspecv0 and contractmetav0 custom sections, then the
    contractenvmetav0 custom section LAST
@@ -71,15 +74,27 @@ directions and fails closed on either mismatch: an exported function with no
 descriptor would ship as a method that is reachable and always broken, and a
 descriptor with no export would ship a contract silently missing a method.
 
-### Appended, never renumbered
+### Appended, and renumbered only for imports
 
-The module carries records naming raw function indices that this crate does
-not decode: `inference.checked`, the overflow-guard record,
-`inference.bounds_elided`, the record of functions that omit a bounds guard, and
-the name section's function names. Appending leaves the first two byte-identical
-and lets the third be extended. It is also the truthful arrangement: a wrapper
-holds no guardable arithmetic and indexes no array, so its absence from both
-records is accurate rather than merely convenient.
+The module carries records naming raw function indices: `inference.checked`, the
+overflow-guard record, `inference.bounds_elided`, the record of functions that
+omit a bounds guard, and the name section's function names. Appending leaves the
+first two byte-identical and lets the third be extended. It is also the truthful
+arrangement: a wrapper holds no guardable arithmetic and indexes no array, so its
+absence from both records is accurate rather than merely convenient.
+
+A contract with a `u128` or `i128` in a method's signature imports host
+functions, and WebAssembly numbers imported functions before defined ones. Every
+function then moves up by the number of imports, at most six, and
+`src/renumber.rs` rewrites what names one: the operand of each `call`, the two
+records, and the function, local and label names. Everything around those indices
+is copied byte for byte. A stale index would still resolve, to the wrong
+function, so whatever may hold one and is not understood — an element section, an
+unknown custom section, an unknown version of a known one — is refused as
+`CannotRenumber`. The toolchain builds no such module.
+
+A contract without a 128-bit integer in a signature imports nothing and takes
+none of this path.
 
 ## The custom sections
 
@@ -142,6 +157,24 @@ from those definitions.
 | `Void` | 2 | none |
 | `U32Val` | 4 | the 32-bit payload in bits 32..64 |
 | `I32Val` | 5 | the 32-bit payload in bits 32..64, two's complement |
+| `U128Small` | 10 | the value in bits 8..64 |
+| `I128Small` | 11 | the value in bits 8..64, two's complement |
+| `U128Object` | 68 | a handle to a value the host holds |
+| `I128Object` | 69 | a handle to a value the host holds |
+
+A 128-bit integer crosses in the small form when it fits — `0` to `2^56 - 1` for
+`u128`, `-2^55` to `2^55 - 1` for `i128` — and as an object otherwise. An unwrap
+accepts either form for any value; a wrap writes the small one whenever it can, as
+the host's own conversion does. Objects are read and made by six host functions
+of the module `i` (`src/host.rs`), and a contract imports only those its
+signatures need: two to take a type as a parameter, one to return it. All six are
+available at protocol 20, the one a contract declares.
+
+Inference passes the value as two `i64` words, low first, and returns it through a
+hidden leading pointer. The wrapper points that at sixteen bytes it takes off the
+shadow stack, below which the method's own frame goes. Analysis rule A036 charges
+those bytes at this target, so a contract that fits its stack still fits it when
+deployed.
 
 Every instruction sequence this crate emits was executed against
 `soroban-env-host` 28.0.2 and is recorded byte for byte in
@@ -163,9 +196,8 @@ Two of those measurements are load-bearing and easy to lose:
 
 ## What it refuses
 
-The admissible set is the scalar set the Val ABI encodes without a host
-object: `u32`, `i32` and `bool` parameters, those three or nothing as a
-return. Every parameter is named, in at most 30 bytes, because a
+The admissible set is `u32`, `i32`, `u128`, `i128` and `bool` parameters,
+those five or nothing as a return. Every parameter is named, in at most 30 bytes, because a
 caller reaches it by that name: `stellar contract invoke` takes each argument
 as a `--<name>` flag. The CLI also gives each parameter an alias, the name
 in kebab case (`inference_wasm_codegen::stellar_cli_flag_alias`, a
@@ -192,13 +224,15 @@ is a `StellarAbiError` variant naming the export and the offending element:
 | a `__`-prefixed name | `ReservedExportName` |
 | a name outside `[A-Za-z0-9_]` | `ExportNameNotASymbol` |
 | more than 32 parameters | `TooManyParameters` |
-| `i64`, `u64`, `i128`, `u128`, a narrow integer, a struct, an array or an enum parameter | `UnsupportedParameter` |
-| the same as a return — an `i128` or `u128` return included, although it is passed through a hidden pointer | `UnsupportedReturn` |
+| `i64`, `u64`, a narrow integer, a struct, an array or an enum parameter | `UnsupportedParameter` |
+| the same as a return, when it is not passed through a hidden pointer | `UnsupportedReturn` |
 | a struct or array return, passed through a hidden pointer | `CompoundReturn` |
 | a parameter with no name — written `_`, or empty in a hand-built descriptor — which `contractspecv0` cannot record | `UnnamedParameter` |
 | a parameter name over 30 bytes, the width of the `contractspecv0` section's input-name field | `ParameterNameTooLong` |
 | a parameter name that is another parameter's CLI flag alias, such as `x` beside `_x`, `X` or `x_`, or a name repeated in a hand-built descriptor — two parameters claiming one flag | `ParameterNamesCollide` |
-| a surviving import | `ImportsUnsupported` |
+| a 128-bit return from a module exporting no `__stack_pointer`, which only a hand-built one lacks | `NoResultSlot` |
+| an import the program declared | `ImportsUnsupported` |
+| something that may hold a function index, when indices have to move | `CannotRenumber` |
 | a start section | `StartSectionPresent` |
 | a module already carrying `contractspecv0`, `contractmetav0` or `contractenvmetav0` | `AlreadyAContract` |
 | more than one `name` custom section | `MultipleNameSections` |

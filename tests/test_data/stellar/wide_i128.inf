@@ -1,0 +1,8 @@
+// `i128` in both positions, with a sign that has to cross in each direction.
+pub fn echo(value: i128) -> i128 {
+    return value;
+}
+
+pub fn difference(a: i128, b: i128) -> i128 {
+    return a - b;
+}

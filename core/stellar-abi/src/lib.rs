@@ -24,8 +24,9 @@
 //! Wasm32 bytes — which is what makes "prove the Wasm32 build, deploy the
 //! Stellar build" a theorem rather than a hope: the marshalling layer is a
 //! post-link pass over an artifact that has already been verified, and the
-//! wrappers it appends contain no arithmetic, no memory access and no control
-//! flow beyond one guard per argument.
+//! wrappers it appends only marshal. They compute nothing the program declared
+//! and touch no memory but the sixteen bytes of stack a 128-bit result comes
+//! back through.
 //!
 //! # The rewrite
 //!
@@ -46,18 +47,23 @@
 //! 4. One wrapper is synthesized per exported function: a deduplicated
 //!    `(i64 × n) -> i64` type entry, a function entry, and a body that unwraps
 //!    each argument, calls the function that holds the real code, and wraps the
-//!    result.
+//!    result. When a signature has a 128-bit integer, the host functions that
+//!    read or make one are collected, and only those.
 //! 5. The module is rebuilt. Every untouched section is copied through by byte
 //!    range; the type, function and code sections keep their existing entries
 //!    verbatim and gain the new ones; the export section keeps its names, kinds
 //!    and order and moves only the targets of the wrapped methods.
-//! 6. The wrappers go **after** every existing function, so no existing index
-//!    moves. That is what keeps the `inference.checked` overflow-guard record
-//!    and the `inference.bounds_elided` record of omitted bounds guards — lists
-//!    of raw function indices this crate does not decode — correct with no
-//!    remap. It is also true: a wrapper holds no guardable arithmetic and
-//!    indexes no array, so its absence from both lists is the accurate
-//!    statement.
+//! 6. The wrappers go **after** every existing function, so they move no
+//!    existing index, and the `inference.checked` overflow-guard record and the
+//!    `inference.bounds_elided` record of omitted bounds guards — lists of raw
+//!    function indices — stay correct as they are. It is also true: a wrapper
+//!    holds no guardable arithmetic and indexes no array, so its absence from
+//!    both lists is the accurate statement.
+//!
+//!    A contract that imports host functions is the one exception.
+//!    WebAssembly numbers imports first, so every function moves up by their
+//!    count, and the calls, both records and the name section are rewritten to
+//!    follow. Anything else that may hold a function index is refused.
 //! 7. The name section, when there is one, gains one function-name entry per
 //!    wrapper. Then three custom sections are appended: `contractspecv0`,
 //!    `contractmetav0`, and the environment metadata section
@@ -99,12 +105,11 @@
 //!
 //! # What it refuses
 //!
-//! The admissible set is the scalar set the Val ABI encodes without a host
-//! object: `u32`, `i32` and `bool` parameters, those three or nothing as a
-//! return. Everything else is a [`StellarAbiError`] naming the
-//! export and the offending element rather than a guess — a 64-bit integer, a
-//! narrow integer, a struct, an array, an enum, a compound return, an
-//! unreachable method name, a surviving import, a start function.
+//! The admissible set is `u32`, `i32`, `u128`, `i128` and `bool` parameters,
+//! those five or nothing as a return. Everything else is a [`StellarAbiError`]
+//! naming the export and the offending element rather than a guess — a 64-bit
+//! integer, a narrow integer, a struct, an array, an enum, a compound return, an
+//! unreachable method name, an import the program declared, a start function.
 //!
 //! A parameter must also have a name the contract spec can record, because the
 //! name is how a caller reaches it: `stellar contract invoke` takes each
@@ -180,7 +185,9 @@
 #![warn(clippy::pedantic)]
 
 mod error;
+mod host;
 mod meta;
+mod renumber;
 mod rewrite;
 mod spec;
 mod val;

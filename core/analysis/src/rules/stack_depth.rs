@@ -26,6 +26,17 @@
 //! maximum and emits a compile-time error naming the offending chain when it
 //! exceeds the budget.
 //!
+//! # The Stellar contract wrapper
+//!
+//! At [`TargetName::Stellar`] each exported function is called by a wrapper that
+//! is added after code generation, so it is no node of this graph. The wrapper
+//! of a method returning a 128-bit integer lowers the stack pointer by
+//! [`STELLAR_RESULT_SLOT_BYTES`] and lends the method those bytes to store its
+//! result in. The rule charges them as a frame of their own ahead of the
+//! method's, on a chain that starts at the method and on no other: a call from
+//! inside the program does not go through the wrapper. Every other wrapper
+//! uses no linear memory.
+//!
 //! # Soundness
 //!
 //! The per-function weight is a conservative **upper bound** on codegen's real
@@ -84,8 +95,10 @@
 use std::collections::HashSet;
 
 use inference_ast::arena::AstArena;
-use inference_ast::ids::{BlockId, ExprId, NodeId};
-use inference_ast::nodes::{ArgData, ArgKind, Def, Expr, Location, OperatorKind, Stmt};
+use inference_ast::ids::{BlockId, DefId, ExprId, NodeId};
+use inference_ast::nodes::{
+    ArgData, ArgKind, Def, Expr, Location, OperatorKind, Stmt, Visibility,
+};
 use inference_fn_key::FnKey;
 use inference_type_checker::type_info::{NumberType, TypeInfo, TypeInfoKind};
 use inference_type_checker::StructInfo;
@@ -95,7 +108,7 @@ use crate::call_graph::{build_call_graph, resolve_adjacency, FnNode, BLACK, GRAY
 use crate::errors::{AnalysisDiagnostic, LabeledDiagnostic, StackChain, StackFrame};
 use crate::rule::TypedContext;
 use crate::walker;
-use inference_compiler_interface::MemoryLayout;
+use inference_compiler_interface::{MemoryLayout, STELLAR_RESULT_SLOT_BYTES, TargetName};
 
 /// Stack frame alignment in bytes.
 ///
@@ -144,7 +157,7 @@ crate::rule! {
             .with_static_data(ctx.static_data().size())
             .unwrap_or(options.layout);
         let nodes = build_call_graph(ctx);
-        check_stack_depth(ctx, &nodes, layout)
+        check_stack_depth(ctx, &nodes, layout, options.target)
     }
 }
 
@@ -156,8 +169,9 @@ fn check_stack_depth(
     ctx: &TypedContext,
     nodes: &[FnNode],
     layout: MemoryLayout,
+    target: TargetName,
 ) -> Vec<LabeledDiagnostic> {
-    let Some((chain, first)) = deepest_chain_of(ctx, nodes) else {
+    let Some((chain, first)) = deepest_chain_of(ctx, nodes, target) else {
         return Vec::new();
     };
     if chain.total() <= layout.stack_size() {
@@ -176,13 +190,17 @@ fn check_stack_depth(
 /// The deepest call chain in the program, itemized by frame, or `None` for a
 /// program with no functions. A058 reads it to tell whether a smaller stack
 /// would still hold the program.
-pub(crate) fn deepest_chain(ctx: &TypedContext) -> Option<StackChain> {
-    deepest_chain_of(ctx, &build_call_graph(ctx)).map(|(chain, _)| chain)
+pub(crate) fn deepest_chain(ctx: &TypedContext, target: TargetName) -> Option<StackChain> {
+    deepest_chain_of(ctx, &build_call_graph(ctx), target).map(|(chain, _)| chain)
 }
 
 /// The deepest weighted path through `nodes` as an itemized chain, with the
 /// index of its first node.
-fn deepest_chain_of(ctx: &TypedContext, nodes: &[FnNode]) -> Option<(StackChain, usize)> {
+fn deepest_chain_of(
+    ctx: &TypedContext,
+    nodes: &[FnNode],
+    target: TargetName,
+) -> Option<(StackChain, usize)> {
     if nodes.is_empty() {
         return None;
     }
@@ -190,18 +208,58 @@ fn deepest_chain_of(ctx: &TypedContext, nodes: &[FnNode]) -> Option<(StackChain,
         .iter()
         .map(|n| estimate_frame_size(ctx, n))
         .collect();
+    let entries = wrapper_frame_sizes(ctx, nodes, target);
     let adj = resolve_adjacency(nodes);
-    let (_, path) = deepest_path(&adj, &weights)?;
+    let (_, path) = deepest_path(&adj, &weights, &entries)?;
+    let first = path[0];
+    let wrapper = (entries[first] > 0).then(|| StackFrame {
+        function: format!("contract wrapper of {}", nodes[first].key),
+        bytes: entries[first],
+    });
+    let frames = path.iter().map(|&i| StackFrame {
+        function: nodes[i].key.to_string(),
+        bytes: weights[i],
+    });
     let chain = StackChain {
-        frames: path
-            .iter()
-            .map(|&i| StackFrame {
-                function: nodes[i].key.to_string(),
-                bytes: weights[i],
-            })
-            .collect(),
+        frames: wrapper.into_iter().chain(frames).collect(),
     };
-    Some((chain, path[0]))
+    Some((chain, first))
+}
+
+/// The shadow stack the contract wrapper of each node uses: the slot it lends a
+/// method returning a 128-bit integer, and nothing for any other function or at
+/// any target but Stellar. See the module documentation.
+///
+/// The methods are the functions code generation exports, the `pub fn`s that are
+/// direct definitions of the entry file; struct and spec functions nest.
+fn wrapper_frame_sizes(ctx: &TypedContext, nodes: &[FnNode], target: TargetName) -> Vec<u32> {
+    if target != TargetName::Stellar {
+        return vec![0; nodes.len()];
+    }
+    let arena = ctx.arena();
+    let top_level: HashSet<DefId> = ctx
+        .source_files()
+        .filter(|source_file| source_file.is_entry())
+        .flat_map(|source_file| source_file.defs.iter().copied())
+        .collect();
+    nodes
+        .iter()
+        .map(|node| match &arena[node.def_id].kind {
+            Def::Function {
+                vis: Visibility::Public,
+                returns: Some(returns),
+                ..
+            } if top_level.contains(&node.def_id)
+                && matches!(
+                    TypeInfo::from_type_id(arena, *returns).kind,
+                    TypeInfoKind::Number(NumberType::I128 | NumberType::U128)
+                ) =>
+            {
+                STELLAR_RESULT_SLOT_BYTES
+            }
+            _ => 0,
+        })
+        .collect()
 }
 
 /// Returns the maximum total weight over all root-to-leaf paths and the node
@@ -211,7 +269,14 @@ fn deepest_chain_of(ctx: &TypedContext, nodes: &[FnNode]) -> Option<(StackChain,
 /// and cycle-safe: a GRAY (back-edge) target is not descended into, leaving the
 /// recursion diagnostic to A035. Because every node may be a root (see the
 /// module limitation), the global maximum is taken over all start nodes.
-fn deepest_path(adj: &[Vec<(usize, Location)>], weights: &[u32]) -> Option<(u32, Vec<usize>)> {
+///
+/// `entries[u]` is what a path costs on top when it *starts* at `u`: the frame
+/// of a caller outside the graph, which a path passing through `u` never pays.
+fn deepest_path(
+    adj: &[Vec<(usize, Location)>],
+    weights: &[u32],
+    entries: &[u32],
+) -> Option<(u32, Vec<usize>)> {
     let n = weights.len();
     if n == 0 {
         return None;
@@ -228,7 +293,10 @@ fn deepest_path(adj: &[Vec<(usize, Location)>], weights: &[u32]) -> Option<(u32,
     }
 
     (0..n)
-        .filter_map(|i| best[i].clone())
+        .filter_map(|i| {
+            let (bytes, path) = best[i].clone()?;
+            Some((bytes.saturating_add(entries[i]), path))
+        })
         .max_by_key(|(bytes, _)| *bytes)
 }
 
@@ -837,7 +905,7 @@ mod tests {
     fn single_node_path_is_its_own_weight() {
         let weights = vec![100];
         let adj = adj(&[&[]]);
-        let (bytes, path) = deepest_path(&adj, &weights).unwrap();
+        let (bytes, path) = deepest_path(&adj, &weights, &vec![0; weights.len()]).unwrap();
         assert_eq!(bytes, 100);
         assert_eq!(path, vec![0]);
     }
@@ -847,7 +915,7 @@ mod tests {
         // 0 -> 1 -> 2, weights 10 + 20 + 30 = 60.
         let weights = vec![10, 20, 30];
         let adj = adj(&[&[1], &[2], &[]]);
-        let (bytes, path) = deepest_path(&adj, &weights).unwrap();
+        let (bytes, path) = deepest_path(&adj, &weights, &vec![0; weights.len()]).unwrap();
         assert_eq!(bytes, 60);
         assert_eq!(path, vec![0, 1, 2]);
     }
@@ -858,7 +926,7 @@ mod tests {
         // 0:5, 1:1, 2:1, 3:2, 4:100 => 0->2->4 = 106.
         let weights = vec![5, 1, 1, 2, 100];
         let adj = adj(&[&[1, 2], &[3], &[4], &[], &[]]);
-        let (bytes, path) = deepest_path(&adj, &weights).unwrap();
+        let (bytes, path) = deepest_path(&adj, &weights, &vec![0; weights.len()]).unwrap();
         assert_eq!(bytes, 106);
         assert_eq!(path, vec![0, 2, 4]);
     }
@@ -869,10 +937,21 @@ mod tests {
         // across both branches into 3.
         let weights = vec![10, 20, 30, 40];
         let adj = adj(&[&[1, 2], &[3], &[3], &[]]);
-        let (bytes, path) = deepest_path(&adj, &weights).unwrap();
+        let (bytes, path) = deepest_path(&adj, &weights, &vec![0; weights.len()]).unwrap();
         // 0 -> 2 -> 3 = 10 + 30 + 40 = 80 (heavier than 0->1->3 = 70).
         assert_eq!(bytes, 80);
         assert_eq!(path, vec![0, 2, 3]);
+    }
+
+    /// An entry charge counts at the start of a path and nowhere else: 1 is
+    /// reached from 0, so its charge competes with 0's frame and is never added
+    /// to it.
+    #[test]
+    fn an_entry_charge_is_paid_only_by_the_path_that_starts_there() {
+        let adj = adj(&[&[1], &[]]);
+        assert_eq!(deepest_path(&adj, &[10, 20], &[0, 16]), Some((36, vec![1])));
+        assert_eq!(deepest_path(&adj, &[17, 20], &[0, 16]), Some((37, vec![0, 1])));
+        assert_eq!(deepest_path(&adj, &[10, 20], &[16, 16]), Some((46, vec![0, 1])));
     }
 
     #[test]
@@ -881,7 +960,7 @@ mod tests {
         // gray ancestor is skipped, so traversal terminates.
         let weights = vec![10, 20, 30];
         let adj = adj(&[&[1], &[2], &[0]]);
-        let result = deepest_path(&adj, &weights);
+        let result = deepest_path(&adj, &weights, &vec![0; weights.len()]);
         assert!(result.is_some(), "cycle traversal must terminate with a result");
         let (bytes, _) = result.unwrap();
         // The deepest acyclic walk visits all three nodes once: 10+20+30 = 60.
@@ -892,7 +971,7 @@ mod tests {
     fn self_loop_is_cycle_safe() {
         let weights = vec![42];
         let adj = adj(&[&[0]]);
-        let (bytes, path) = deepest_path(&adj, &weights).unwrap();
+        let (bytes, path) = deepest_path(&adj, &weights, &vec![0; weights.len()]).unwrap();
         assert_eq!(bytes, 42);
         assert_eq!(path, vec![0]);
     }
@@ -903,7 +982,7 @@ mod tests {
         // longest-path that stays under budget.
         let weights = vec![1000, 2000];
         let adj = adj(&[&[1], &[]]);
-        let (bytes, _) = deepest_path(&adj, &weights).unwrap();
+        let (bytes, _) = deepest_path(&adj, &weights, &vec![0; weights.len()]).unwrap();
         assert!(bytes <= crate::AnalysisOptions::default().layout.stack_size());
     }
 
@@ -911,7 +990,7 @@ mod tests {
     fn over_budget_chain_is_detected() {
         let weights = vec![40_000, 40_000];
         let adj = adj(&[&[1], &[]]);
-        let (bytes, path) = deepest_path(&adj, &weights).unwrap();
+        let (bytes, path) = deepest_path(&adj, &weights, &vec![0; weights.len()]).unwrap();
         assert!(bytes > crate::AnalysisOptions::default().layout.stack_size());
         assert_eq!(bytes, 80_000);
         assert_eq!(path, vec![0, 1]);

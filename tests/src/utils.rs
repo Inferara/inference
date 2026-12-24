@@ -468,6 +468,36 @@ pub(crate) fn codegen_attempt_with_layout_no_analysis(
     )
 }
 
+/// Generates code for the Stellar target with a `stack_size`-byte shadow stack,
+/// without running analysis.
+pub(crate) fn stellar_codegen_with_stack_no_analysis(
+    source_code: &str,
+    stack_size: u32,
+) -> inference_wasm_codegen::CodegenOutput {
+    let layout = inference_analysis::MemoryLayout::resolve(
+        inference_analysis::MemoryRequest {
+            pages: None,
+            max_pages: None,
+            stack_size: Some(stack_size),
+            import: false,
+        },
+        inference_wasm_codegen::MemoryLayoutSource::Flag,
+    )
+    .expect("a layout a build can request");
+    let target = inference_wasm_codegen::Target::Stellar;
+    codegen_impl_with_options(
+        source_code,
+        AnalysisMode::Skip,
+        inference_wasm_codegen::CodegenOptions {
+            target,
+            opt_level: target.default_opt_level(),
+            layout,
+            ..Default::default()
+        },
+    )
+    .expect("the program is admissible at the Stellar target")
+}
+
 /// Builds a multi-file arena from `(module_path, source)` pairs, type-checks,
 /// analyzes, and generates WASM — the multi-file analogue of [`wasm_codegen`].
 ///

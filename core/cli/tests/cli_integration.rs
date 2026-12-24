@@ -1082,7 +1082,8 @@ fn proof_mode_is_refused_at_the_stellar_target_in_both_spellings() {
 /// The static-merge linker renumbers functions, so the export descriptor's
 /// indices are stale by the time the rewriter runs — which is why the rewriter
 /// matches an export by *name*. That is load-bearing and nothing before this
-/// exercises it: every other Stellar fixture links nothing, so no index moves.
+/// exercises it: every other Stellar fixture links nothing, so the linker moves
+/// no index.
 ///
 /// The fixture is the committed foreign-toolchain artifact, an unmodified
 /// `cargo build --target wasm32-unknown-unknown` output whose function

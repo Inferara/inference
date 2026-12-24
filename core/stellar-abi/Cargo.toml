@@ -18,5 +18,6 @@ wasm-encoder.workspace = true
 # the sections its rewrite appends to and rebuilds.
 wasmparser = { workspace = true }
 inference-wasm-codegen.workspace = true
+inference-compiler-interface.workspace = true
 inference-target-conformance.workspace = true
 thiserror.workspace = true

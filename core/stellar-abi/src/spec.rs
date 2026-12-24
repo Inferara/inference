@@ -50,7 +50,7 @@
 use wasm_encoder::CustomSection;
 
 use crate::rewrite::MAX_EXPORT_NAME_BYTES;
-use crate::val::{ValReturn, ValScalar};
+use crate::val::{ValReturn, ValScalar, WideInt};
 
 /// Name of the custom section describing the contract's methods.
 ///
@@ -118,6 +118,16 @@ const SC_SPEC_TYPE_U32: u32 = 4;
 /// `SC_SPEC_TYPE_I32`, `enum SCSpecType` in `Stellar-contract-spec.x`.
 const SC_SPEC_TYPE_I32: u32 = 5;
 
+/// `SC_SPEC_TYPE_U128`, `enum SCSpecType` in `Stellar-contract-spec.x`.
+///
+/// The spec has one code for the type, whichever of its two `Val` forms a
+/// given value crosses in; this and the next agree with the tags of the small
+/// forms.
+const SC_SPEC_TYPE_U128: u32 = 10;
+
+/// `SC_SPEC_TYPE_I128`, `enum SCSpecType` in `Stellar-contract-spec.x`.
+const SC_SPEC_TYPE_I128: u32 = 11;
+
 /// `SC_META_V0`, `enum SCMetaKind` in `Stellar-contract-meta.x`: the
 /// `SCMetaEntry` union arm holding one key-value pair.
 const SC_META_V0: u32 = 0;
@@ -132,6 +142,8 @@ pub(crate) fn spec_type(scalar: ValScalar) -> u32 {
         ValScalar::Bool => SC_SPEC_TYPE_BOOL,
         ValScalar::U32 => SC_SPEC_TYPE_U32,
         ValScalar::I32 => SC_SPEC_TYPE_I32,
+        ValScalar::Wide(WideInt::U128) => SC_SPEC_TYPE_U128,
+        ValScalar::Wide(WideInt::I128) => SC_SPEC_TYPE_I128,
     }
 }
 
@@ -339,6 +351,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_128_bit_integer_is_type_code_ten_or_eleven_in_both_positions() {
+        let entry = function_entry(
+            "add",
+            &[
+                ("u", ValScalar::Wide(WideInt::U128)),
+                ("i", ValScalar::Wide(WideInt::I128)),
+            ],
+            ValReturn::Scalar(ValScalar::Wide(WideInt::U128)),
+        );
+        assert_eq!(
+            hex(&entry),
+            "00 00 00 00 00 00 00 00 00 00 00 03 61 64 64 00 00 00 00 02 \
+             00 00 00 00 00 00 00 01 75 00 00 00 00 00 00 0a \
+             00 00 00 00 00 00 00 01 69 00 00 00 00 00 00 0b \
+             00 00 00 01 00 00 00 0a"
+        );
+    }
+
     /// The widest method there can be: `inputs<>` is unbounded, so all
     /// thirty-two parameters are described, each in its declared position.
     #[test]
@@ -420,14 +451,14 @@ mod tests {
             AbiType::Bool => Some(SC_SPEC_TYPE_BOOL),
             AbiType::U32 => Some(SC_SPEC_TYPE_U32),
             AbiType::I32 => Some(SC_SPEC_TYPE_I32),
+            AbiType::U128 => Some(SC_SPEC_TYPE_U128),
+            AbiType::I128 => Some(SC_SPEC_TYPE_I128),
             AbiType::I8
             | AbiType::U8
             | AbiType::I16
             | AbiType::U16
             | AbiType::I64
             | AbiType::U64
-            | AbiType::I128
-            | AbiType::U128
             | AbiType::Enum { .. }
             | AbiType::Struct { .. }
             | AbiType::Array { .. } => None,
@@ -466,8 +497,15 @@ mod tests {
             assert_eq!(ValScalar::from_abi(&ty).map(spec_type), expected_code(&ty), "{ty:?}");
         }
         assert_eq!(
-            [SC_SPEC_TYPE_BOOL, SC_SPEC_TYPE_VOID, SC_SPEC_TYPE_U32, SC_SPEC_TYPE_I32],
-            [1, 2, 4, 5],
+            [
+                SC_SPEC_TYPE_BOOL,
+                SC_SPEC_TYPE_VOID,
+                SC_SPEC_TYPE_U32,
+                SC_SPEC_TYPE_I32,
+                SC_SPEC_TYPE_U128,
+                SC_SPEC_TYPE_I128
+            ],
+            [1, 2, 4, 5, 10, 11],
             "the published codes"
         );
     }

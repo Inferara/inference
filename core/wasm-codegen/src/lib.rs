@@ -900,8 +900,8 @@ const STELLAR_MAX_INPUT_NAME_BYTES: usize = 30;
 /// The set an exported function may be built from at the Stellar target, as
 /// every refusal restates it.
 const STELLAR_SCALAR_SET: &str = "This target currently carries only the scalar set: an \
-     exported parameter is 'u32', 'i32' or 'bool', and an exported return is one of those \
-     or unit.";
+     exported parameter is 'u32', 'i32', 'u128', 'i128' or 'bool', and an exported return is \
+     one of those or unit.";
 
 /// Why a compound type cannot cross the contract boundary, and where the work
 /// that would let it is tracked.
@@ -916,12 +916,14 @@ const STELLAR_COMPOUND_NEXT_STEP: &str = "A compound value crosses the contract 
      this target refuses a host binding, because the Soroban host-call convention is not \
      bound here yet, and issue #324 is where that work is tracked.";
 
-/// Why a 64-bit integer cannot cross it either. Same machinery, different
-/// reason for needing it, and the same reason for naming the refusal.
-const STELLAR_WIDE_NEXT_STEP: &str = "A 64-bit integer needs the same machinery: the host's \
-     word is 64 bits wide and spends part of it on a tag, so no 64-bit value fits in one, \
-     and it travels as a host object built through host functions this target refuses to \
-     import, their call convention not being bound here yet — issue #324.";
+/// Why a 64-bit integer cannot cross it either, and what carries one meanwhile.
+///
+/// The 128-bit types cross by the same means a 64-bit one would, so the wider
+/// declaration is a repair the author can make today.
+const STELLAR_WIDE_NEXT_STEP: &str = "A 64-bit integer does not fit the host's word, which is \
+     64 bits wide and spends part of it on a tag, and mapping it to Soroban's own 64-bit \
+     values is not implemented yet — issue #324. Declare it 'u128' or 'i128', which a \
+     contract method can carry, and convert it with 'as' in the body.";
 
 /// Why an integer narrower than 32 bits is held back, which is not the reason
 /// the others are.
@@ -929,12 +931,6 @@ const STELLAR_NARROW_NEXT_STEP: &str = "An integer narrower than 32 bits is held
      different reason: the host has no narrower word, so what an exported 'u8' does with a \
      caller-supplied 300 is a language question rather than a layout one, and it is not \
      settled. Widen the declaration to 'u32' or 'i32'.";
-
-/// Why a 128-bit integer cannot cross the contract boundary in the shape this
-/// compiler gives it.
-const STELLAR_128_NEXT_STEP: &str = "Inference passes a 128-bit integer as its two raw 'i64' \
-     words, and returns one through a hidden pointer; mapping it to Soroban's 'U128' and \
-     'I128' values is not implemented yet — tracked under issue #566.";
 
 /// The other way out of a type or parameter-name refusal, since not every
 /// `pub fn` is meant to be a contract method.
@@ -950,10 +946,9 @@ const STELLAR_UNEXPORT_HINT: &str = "If the function is not meant to be a contra
 /// classification it gets is the one the message reports.
 fn stellar_refusal_reason(ty: &AbiType) -> Option<&'static str> {
     match ty {
-        AbiType::Bool | AbiType::I32 | AbiType::U32 => None,
+        AbiType::Bool | AbiType::I32 | AbiType::U32 | AbiType::I128 | AbiType::U128 => None,
         AbiType::I8 | AbiType::U8 | AbiType::I16 | AbiType::U16 => Some(STELLAR_NARROW_NEXT_STEP),
         AbiType::I64 | AbiType::U64 => Some(STELLAR_WIDE_NEXT_STEP),
-        AbiType::I128 | AbiType::U128 => Some(STELLAR_128_NEXT_STEP),
         AbiType::Enum { .. } | AbiType::Struct { .. } | AbiType::Array { .. } => {
             Some(STELLAR_COMPOUND_NEXT_STEP)
         }
@@ -1117,7 +1112,10 @@ fn check_stellar_export_types(signature: &ExportSignature) -> anyhow::Result<()>
     }
 
     match &signature.ret {
-        AbiReturn::Unit => Ok(()),
+        // A 128-bit result travels through the same hidden pointer a compound
+        // one does, but it is one value the host has a word for: the contract
+        // wrapper reads it back from the pointer and encodes it.
+        AbiReturn::Unit | AbiReturn::Sret(AbiType::I128 | AbiType::U128) => Ok(()),
         AbiReturn::Scalar(ty) => {
             let Some(next_step) = stellar_refusal_reason(ty) else {
                 return Ok(());
@@ -1127,18 +1125,6 @@ fn check_stellar_export_types(signature: &ExportSignature) -> anyhow::Result<()>
             Err(anyhow::anyhow!(
                 "Stellar target: exported function '{name}' cannot be a contract method \
                  because it returns '{declared}'. {STELLAR_SCALAR_SET} {next_step} \
-                 {STELLAR_UNEXPORT_HINT}"
-            ))
-        }
-        // A 128-bit result travels through the same hidden pointer a compound
-        // one does, but the reason it cannot cross is its width, not the
-        // pointer, so it is refused with the reason its type has.
-        AbiReturn::Sret(ty @ (AbiType::I128 | AbiType::U128)) => {
-            cov_mark::hit!(wasm_codegen_stellar_gate_wide_integer_return);
-            let declared = render_abi_type(ty);
-            Err(anyhow::anyhow!(
-                "Stellar target: exported function '{name}' cannot be a contract method \
-                 because it returns '{declared}'. {STELLAR_SCALAR_SET} {STELLAR_128_NEXT_STEP} \
                  {STELLAR_UNEXPORT_HINT}"
             ))
         }
@@ -2276,6 +2262,8 @@ mod stellar_gate_tests {
                 AbiParam::named("a", AbiType::U32),
                 AbiParam::named("b", AbiType::I32),
                 AbiParam::named("c", AbiType::Bool),
+                AbiParam::named("d", AbiType::U128),
+                AbiParam::named("e", AbiType::I128),
             ],
             AbiReturn::Scalar(AbiType::U32),
         )
@@ -2301,6 +2289,8 @@ mod stellar_gate_tests {
             AbiReturn::Scalar(AbiType::U32),
             AbiReturn::Scalar(AbiType::I32),
             AbiReturn::Scalar(AbiType::Bool),
+            AbiReturn::Sret(AbiType::U128),
+            AbiReturn::Sret(AbiType::I128),
         ] {
             let sig = signature("method", admissible().params, ret.clone());
             assert!(gate(&[sig]).is_ok(), "{ret:?} must be admissible");
@@ -2407,13 +2397,13 @@ mod stellar_gate_tests {
             )]),
             "Stellar target: exported function 'transfer' cannot be a contract method \
              because parameter 2 'amount' is declared 'u64'. This target currently carries only \
-             the scalar set: an exported parameter is 'u32', 'i32' or 'bool', and an exported \
-             return is one of those or unit. A 64-bit integer needs the same machinery: the \
-             host's word is 64 bits wide and spends part of it on a tag, so no 64-bit value \
-             fits in one, and it travels as a host object built through host functions this \
-             target refuses to import, their call convention not being bound here yet — \
-             issue #324. If the function is not meant to be a contract method, remove 'pub': \
-             only an entry-file top-level 'pub fn' is exported."
+             the scalar set: an exported parameter is 'u32', 'i32', 'u128', 'i128' or 'bool', \
+             and an exported return is one of those or unit. A 64-bit integer does not fit the \
+             host's word, which is 64 bits wide and spends part of it on a tag, and mapping it \
+             to Soroban's own 64-bit values is not implemented yet — issue #324. Declare it \
+             'u128' or 'i128', which a contract method can carry, and convert it with 'as' in \
+             the body. If the function is not meant to be a contract method, remove 'pub': only \
+             an entry-file top-level 'pub fn' is exported."
         );
     }
 

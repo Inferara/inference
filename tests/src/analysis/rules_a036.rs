@@ -1008,6 +1008,65 @@ mod analysis_rules_tests {
         );
     }
 
+    /// The slot a Stellar contract's wrapper lends a method returning a 128-bit
+    /// integer is stack no function of the program uses. The frame of `f` fills
+    /// a 16-byte stack, so the build holds at every target but Stellar, where the
+    /// deployed contract would trap:
+    /// `a_128_bit_result_needs_sixteen_bytes_of_stack_beyond_the_methods_frame`
+    /// in the Soroban tier runs it.
+    #[test]
+    fn the_wrapper_of_a_128_bit_result_is_charged_at_stellar() {
+        use inference_analysis::TargetName;
+        const BODY: &str = "{ let table: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9]; \
+                            if index < 0 || index >= 9 { return 0; } \
+                            return table[index] as TYPE; }";
+        let excess = |signature: &str, ty: &str, stack: u32, target: TargetName| {
+            let ctx = type_check(&format!("{signature} {}", BODY.replace("TYPE", ty)));
+            let result = inference_analysis::analyze_with_options(
+                &ctx,
+                inference_analysis::AnalysisOptions {
+                    layout: stack_layout(stack, 1),
+                    target,
+                    ..inference_analysis::AnalysisOptions::default()
+                },
+            );
+            result.err().map(|errors| {
+                let [error] = errors.errors() else { panic!("one finding, not {errors}") };
+                assert_eq!(error.rule_id(), "A036");
+                error.to_string()
+            })
+        };
+
+        for ty in ["u128", "i128"] {
+            let public = format!("pub fn f(index: i32) -> {ty}");
+            let refusal = excess(&public, ty, 16, TargetName::Stellar)
+                .expect("the wrapper's slot does not fit under the frame");
+            assert!(
+                refusal.contains(
+                    "maximum stack depth contract wrapper of f -> f uses 32 bytes, exceeding the \
+                     16-byte stack by 16 bytes"
+                ),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains("16 bytes for `contract wrapper of f` and 16 bytes for `f`"),
+                "{refusal}"
+            );
+            assert_eq!(excess(&public, ty, 32, TargetName::Stellar), None, "32 bytes hold both");
+            for target in [TargetName::Wasm32, TargetName::SpaceWasm] {
+                assert_eq!(excess(&public, ty, 16, target), None, "{target:?} adds no wrapper");
+            }
+            // Nothing outside the contract calls a private function.
+            let private = format!("fn f(index: i32) -> {ty}");
+            assert_eq!(excess(&private, ty, 16, TargetName::Stellar), None);
+        }
+        // A narrow result comes back on the operand stack.
+        assert_eq!(
+            excess("pub fn f(index: i32) -> u32", "u32", 16, TargetName::Stellar),
+            None
+        );
+    }
+
     // Part C: cross-file frames
     //
     // A036's soundness assumes the call graph is whole-program: a cross-file

@@ -110,9 +110,17 @@ byte — and the value ABI is applied afterwards, to the linked artifact, by a
 rewriter. Per exported method the rewriter appends one wrapper function that
 unwraps each argument, calls the original body, and wraps the result; the export
 section is retargeted onto the wrappers, and every existing function keeps its
-index and its bytes. That ordering is the whole point of the design: **the module
-you prove is the module you deploy, minus a marshalling shell that contains no
-arithmetic, no memory access and no control flow beyond one guard per argument.**
+body. That ordering is the whole point of the design: **the module you prove is
+the module you deploy, plus a marshalling shell that computes nothing the program
+declared.** The shell reads memory in one case only, to pick up a 128-bit result.
+
+Most words hold their value. A `u128` or `i128` does not always fit one: the word
+leaves 56 bits, enough for a `u128` below `2^56` and an `i128` from `-2^55` to
+`2^55 - 1`. A larger value travels as a handle to an object the host holds, and
+the wrapper reads or makes that object by calling the host. The contract then
+imports the functions it calls, from the host module `i`, and only those: two for
+a type it takes, one for a type it returns. The compiler picks the form, and a
+caller or a program never sees which one was used.
 
 An argument whose tag is wrong traps. It is worth knowing what that looks like
 from the caller's side: a wrong tag, a wrong argument type and an out-of-range
@@ -133,28 +141,23 @@ the wrappers.
 #### What an exported function may declare
 
 An exported function is a contract method, and a contract method is confined to
-the scalars the convention encodes without a host object:
+the scalars this target maps to a host value:
 
 | Position | Admitted |
 |----------|----------|
-| Parameter | `u32`, `i32`, `bool` — at most 32 of them |
-| Return | `u32`, `i32`, `bool`, or nothing |
+| Parameter | `u32`, `i32`, `u128`, `i128`, `bool` — at most 32 of them |
+| Return | `u32`, `i32`, `u128`, `i128`, `bool`, or nothing |
 | Name | 1–32 bytes of `[A-Za-z0-9_]`, not `__`-prefixed |
 | Parameter name | any name but a lone `_`, at most 30 bytes, and no name that another parameter's kebab-case CLI flag alias spells (`x` beside `_x`, `X` or `x_`); a leading underscore is kept (`_x` is the flag `--_x`, and the CLI accepts its alias `--x` too, which is why `x` beside `_x` is refused at build time) |
 
 Everything else is refused at code generation, before any byte exists, naming the
 function and the offending element. The refusals differ because the reasons do:
 
-- **A 64-bit integer** (`u64`, `i64`): *"…the host's word is 64 bits wide and
-  spends part of it on a tag, so no 64-bit value fits in one, and it travels as a
-  host object built through host functions this target refuses to import, their
-  call convention not being bound here yet — issue #324."*
-- **A 128-bit integer** (`u128`, `i128`): *"…Inference passes a 128-bit integer
-  as its two raw 'i64' words, and returns one through a hidden pointer; mapping
-  it to Soroban's 'U128' and 'I128' values is not implemented yet — tracked
-  under issue #566."* This applies to the contract boundary only: a contract
-  method may compute with 128-bit values internally and take and return the
-  admitted scalars.
+- **A 64-bit integer** (`u64`, `i64`): *"A 64-bit integer does not fit the host's
+  word, which is 64 bits wide and spends part of it on a tag, and mapping it to
+  Soroban's own 64-bit values is not implemented yet — issue #324. Declare it
+  'u128' or 'i128', which a contract method can carry, and convert it with 'as' in
+  the body."*
 - **A narrow integer** (`u8`, `i8`, `u16`, `i16`): *"…the host has no narrower
   word, so what an exported `u8` does with a caller-supplied 300 is a language
   question rather than a layout one, and it is not settled. Widen the declaration
@@ -254,9 +257,9 @@ un-uploadable to any network still behind it.
 
 That constant is not permanent. It is the *minimum* the contract needs, and it
 must become the maximum of the minimum protocols of the host functions the
-contract imports once host imports are admitted at this target (issue #324).
-Until then this target refuses every host import, so a contract imports nothing
-and the floor is the whole answer.
+contract imports once a program may declare host imports at this target (issue
+#324). Until then the only imports are the six 128-bit conversions the wrappers
+use, which are available at protocol 20, so the floor is the whole answer.
 
 **`contractspecv0`.** The XDR description of every method the contract exports:
 each method's name, each input's name and type, and what it returns. Read by
@@ -272,11 +275,12 @@ in export order, each the `FunctionV0` arm with an empty doc string, the
 method's name, one input per parameter — an empty doc string, the parameter's
 name exactly as the source spells it (a leading underscore included), and its
 type code — and the outputs. The type codes are `SC_SPEC_TYPE_BOOL = 1`,
-`SC_SPEC_TYPE_U32 = 4` and `SC_SPEC_TYPE_I32 = 5`, published in
+`SC_SPEC_TYPE_U32 = 4`, `SC_SPEC_TYPE_I32 = 5`, `SC_SPEC_TYPE_U128 = 10` and
+`SC_SPEC_TYPE_I128 = 11`, published in
 `Stellar-contract-spec.x` at the stellar-xdr revision
 `9c9c145953e80990d6ff1ae3a6a973a0ce6d0694` (`core/stellar-abi/src/spec.rs`
 records the provenance beside each constant). A method that returns nothing is
-described by an **empty** outputs vector, not by a fourth code,
+described by an **empty** outputs vector, not by a code of its own,
 `SC_SPEC_TYPE_VOID = 2`: that is what `soroban-sdk` writes for a function with
 no return, and what the CLI expects.
 
@@ -399,8 +403,9 @@ before it emitted them — the same CLI panics on `info interface` and offers
   binding to build a contract, or build for `wasm32`, where a host import is
   supported. Issue #324 is where binding that convention is tracked. Everything
   below follows from it.
-- **Compound types and 64-bit integers at the contract boundary.** Both travel as
-  host objects, which are built and read through those same imports.
+- **Compound types and 64-bit integers at the contract boundary.** Nothing here
+  maps them to a host value yet. A `u128` or `i128` parameter or return is
+  admitted, and carries any 64-bit value.
 - **Proof mode.** `--mode proof` fails the build, and so does `--mode compile -v`
   — see the next section for why the second one is refused rather than allowed.
 - **`--wasm-features`.** `permits_bulk_memory()` is `false` for this target, so
@@ -454,10 +459,16 @@ cargo test -p inference-tests --lib \
 ```
 
 To see the relationship in the artifacts themselves, disassemble both. Every
-function of the `wasm32` module appears in the Stellar module at the same index
+function of the `wasm32` module appears in the Stellar module in the same order
 with the same body; what the Stellar module adds is one `(param i64 …)
 (result i64)` wrapper per exported method, appended after them, and the three
 custom sections at the end, the environment metadata last.
+
+A contract with a `u128` or `i128` in a method's signature adds an import section
+too. WebAssembly numbers imported functions first, so with `N` imports function
+`k` of the `wasm32` module is function `k + N` of the contract, and each `call`
+names its target by the new number. That is the only difference inside a body.
+Without such a signature the indices are equal as well.
 
 **What the host accepts** — the runtime's wasmi configuration. This is the envelope a
 module is admitted against, not a description of what Inference puts in one:
@@ -504,8 +515,12 @@ are therefore properties of code generation:
   link-time flag. `[memory] max-pages` / `--max-memory-pages` lets the contract's memory grow up
   to a declared bound. The contract defines that memory and exports it; it never imports one.
   `[memory] import` / `--import-memory` is refused at this target, because the value-ABI rewrite
-  every artifact goes through accepts no import, so a contract importing `env.memory` could not be
-  deployed.
+  every artifact goes through accepts no import from the program, so a contract importing
+  `env.memory` could not be deployed.
+- **A 128-bit result takes 16 bytes of that stack**, which the wrapper lends the method to store it
+  in. They are not the program's own, so A036 counts them at this target and no other, as the frame
+  of `contract wrapper of <method>`. A contract that uses its whole stack may therefore build for
+  `wasm32` and be asked for a larger `stack-size` here.
 
 ### SpaceWasm
 

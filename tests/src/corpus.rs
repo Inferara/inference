@@ -155,6 +155,25 @@ pub fn compile_for_stellar(source: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("this fixture must compile for the Stellar target: {e}"))
 }
 
+/// [`compile_for_stellar`] with the shadow stack set to `stack_size` bytes and
+/// analysis skipped, so a contract analysis would refuse for its stack can be
+/// run to see what the refusal prevents.
+///
+/// # Panics
+///
+/// Panics if the layout is not one a build can request, or a step refuses.
+#[must_use]
+pub fn compile_for_stellar_with_stack_no_analysis(source: &str, stack_size: u32) -> Vec<u8> {
+    let output = crate::utils::stellar_codegen_with_stack_no_analysis(source, stack_size);
+    let linked = inference::link(output.wasm(), &[], None).expect("the build links");
+    inference_stellar_abi::rewrite(
+        &linked,
+        output.export_signatures(),
+        inference_stellar_abi::STELLAR_ENV_PROTOCOL,
+    )
+    .expect("the build becomes a contract")
+}
+
 /// [`try_compile_for_stellar`], keeping the output of its one code generation
 /// run beside the contract: the export descriptor that output carries is the
 /// one the rewrite consumed.

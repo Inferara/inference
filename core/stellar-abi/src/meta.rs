@@ -20,9 +20,9 @@ use wasm_encoder::CustomSection;
 /// target (#324): it becomes the maximum introduction protocol over every host
 /// function the contract imports.** A contract that imports a function
 /// introduced in protocol 22 and declares 20 is claiming to run on a host where
-/// that import does not resolve. A host binding is refused at this target
-/// today, so a contract imports nothing and there is nothing to bound, which is
-/// the only reason the floor is usable.
+/// that import does not resolve. A program's own host binding is refused at this
+/// target today, and the 128-bit conversions a wrapper imports are all in the
+/// interface at protocol 20, which is the only reason the floor is usable.
 pub const STELLAR_ENV_PROTOCOL: u32 = 20;
 
 /// The pre-release number this toolchain declares.

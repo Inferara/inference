@@ -3,19 +3,22 @@
 Every sequence below was assembled with `wasm-encoder`, uploaded to
 `soroban-env-host` 28.0.2 with `testutils`, and invoked. Nothing here is derived
 from reading the host's source: each byte column and each measured verdict is
-what a passing test in `wrappers.rs`, `envelope.rs`, `contracts.rs` and
-`spec.rs` executed — except the [CLI measurement](#cli-measurement) chapter, a
+what a passing test in `wrappers.rs`, `wide_wrappers.rs`, `envelope.rs`,
+`contracts.rs` and `spec.rs` executed — except the [CLI measurement](#cli-measurement) chapter, a
 manual run with the external `stellar` CLI, recorded with its date and tool
 versions — and the passages that cite the tooling's source instead say so where
 they do. The byte columns are pinned by
-`wrappers::measured_sequences_encode_to_the_recorded_bytes`, and the two
+`wrappers::measured_sequences_encode_to_the_recorded_bytes` and
+`wide_wrappers::wide_sequences_encode_to_the_recorded_bytes`, and the two
 contract-spec runs by
 `spec::the_add_and_tick_entries_are_the_runs_the_measured_record_annotates`,
-so neither can go stale without a test going red.
+so none of them can go stale without a test going red.
 
 Measured on 2026-09-12, macOS aarch64, `soroban-env-host = "=28.0.2"`,
 `wasm-encoder = "0.254.0"`, host ledger protocol 28. The contract spec and meta
-sections were measured on 2026-09-24, with `soroban-spec = "=28.0.0"` added.
+sections were measured on 2026-09-24, with `soroban-spec = "=28.0.0"` added, and
+[128-bit integers](#128-bit-integers) on 2026-12-24, Linux x86_64, with the same
+host and spec versions.
 
 **Headline: every sequence derived from the written ABI description is correct as
 written.** All seven shapes round-trip through the real host, both trap forms behave
@@ -236,6 +239,189 @@ i64.const 2
 Matches the written description exactly. The inner function has no result and the
 wrapper still returns one `i64`.
 
+## 128-bit integers
+
+Measured by `wide_wrappers.rs` on hand-assembled modules. A 128-bit integer does
+not fit the word, so it has two forms, told apart by the tag:
+
+| Tag | Value | Body |
+|---|---|---|
+| `U128Small` | 10 | the value itself in bits 8..64, unsigned: `0` to `2^56 - 1` |
+| `I128Small` | 11 | the value itself in bits 8..64, two's complement: `-2^55` to `2^55 - 1` |
+| `U128Object` | 68 | a handle to a value the host holds |
+| `I128Object` | 69 | a handle to a value the host holds |
+
+The small form fills all 56 bits of the body, unlike `U32Val`, whose payload
+starts at bit 32. The host's own conversion uses it exactly when the value fits:
+`the_derived_words_are_the_ones_the_host_encodes` compares the form for every
+value below, and for the small ones the whole word.
+
+An object is read and made through host functions, which a contract imports from
+the module `i` under one-character names. Every parameter and result is an
+`i64`:
+
+| Import | Documented name | Takes | Returns |
+|---|---|---|---|
+| `"i" "3"` | `obj_from_u128_pieces` | high word, low word | `U128Object` |
+| `"i" "4"` | `obj_to_u128_lo64` | `U128Object` | low word |
+| `"i" "5"` | `obj_to_u128_hi64` | `U128Object` | high word |
+| `"i" "6"` | `obj_from_i128_pieces` | high word, low word | `I128Object` |
+| `"i" "7"` | `obj_to_i128_lo64` | `I128Object` | low word |
+| `"i" "8"` | `obj_to_i128_hi64` | `I128Object` | high word |
+
+**The high word comes first.** Inference keeps the low word first, on the stack
+and in memory, so the two are swapped on the way into `3` and `6`. A contract
+declaring protocol 20 may import all six. In the byte runs below they are
+functions 0 to 5 in the table's order.
+
+### UNWRAP — `u128` parameter at local `i`
+
+Leaves the low word, then the high word: the two `i64` arguments Inference
+passes.
+
+```wat
+local.get i  i64.const 255  i64.and  i64.const 10  i64.eq   ;; Tag::U128Small
+if (result i64)
+  local.get i  i64.const 8  i64.shr_u
+else
+  local.get i  i64.const 255  i64.and  i64.const 68  i64.ne ;; Tag::U128Object
+  if
+    unreachable
+  end
+  local.get i  call $obj_to_u128_lo64
+end
+local.get i  i64.const 255  i64.and  i64.const 10  i64.eq
+if (result i64)
+  i64.const 0
+else
+  local.get i  call $obj_to_u128_hi64
+end
+```
+
+```
+20 00 42 ff 01 83 42 0a 51 04 7e 20 00 42 08 88 05 20 00 42 ff 01 83 42 c4 00 52 04 40 00 0b 20 00 10 01 0b 20 00 42 ff 01 83 42 0a 51 04 7e 42 00 05 20 00 10 02 0b
+```
+
+The guard is written once: the second half's object arm is reached only by a
+word that passed it. Both blocks consume nothing but their own condition, so
+operands pushed by earlier unwraps survive, as they do for the 32-bit scalars.
+
+### UNWRAP — `i128` parameter at local `i`
+
+The tags are 11 and 69, the calls are `7` and `8`, the low word's shift is
+signed, and the small form's high word is the sign, `local.get i  i64.const 63
+i64.shr_s`, in place of zero.
+
+```
+20 00 42 ff 01 83 42 0b 51 04 7e 20 00 42 08 87 05 20 00 42 ff 01 83 42 c5 00 52 04 40 00 0b 20 00 10 04 0b 20 00 42 ff 01 83 42 0b 51 04 7e 20 00 42 3f 87 05 20 00 10 05 0b
+```
+
+### The result slot
+
+Inference returns a 128-bit value by storing it through a hidden leading `i32`
+pointer, low word at `+0` and high word at `+8`, so the wrapper has to supply
+sixteen bytes of linear memory. The measured wrapper takes them from the shadow
+stack: it lowers `__stack_pointer` before the unwraps, passes it as the first
+argument, and after the call loads both words into locals and raises it again.
+
+```
+23 00 41 10 6b 24 00                                           ;; open
+23 00 29 03 00 21 01 23 00 29 03 08 21 02 23 00 41 10 6a 24 00 ;; close, into locals 1 and 2
+```
+
+A method that takes a 128-bit value and returns something else needs neither the
+slot nor a memory (`a_wide_parameter_alone_needs_no_memory`).
+
+### WRAP — `u128` return, words in locals `lo` and `hi`
+
+```wat
+local.get lo  i64.const 56  i64.shr_u  local.get hi  i64.or  i64.eqz
+if (result i64)
+  local.get lo  i64.const 8  i64.shl  i64.const 10  i64.or
+else
+  local.get hi  local.get lo  call $obj_from_u128_pieces
+end
+```
+
+```
+20 01 42 38 88 20 02 84 50 04 7e 20 01 42 08 86 42 0a 84 05 20 02 20 01 10 00 0b
+```
+
+### WRAP — `i128` return, words in locals `lo` and `hi`
+
+```wat
+local.get lo  i64.const 55  i64.shr_s  local.get hi  i64.xor
+local.get lo  i64.const 63  i64.shr_s  local.get hi  i64.xor
+i64.or  i64.eqz
+if (result i64)
+  local.get lo  i64.const 8  i64.shl  i64.const 11  i64.or
+else
+  local.get hi  local.get lo  call $obj_from_i128_pieces
+end
+```
+
+```
+20 01 42 37 87 20 02 85 20 01 42 3f 87 20 02 85 84 50 04 7e 20 01 42 08 86 42 0b 84 05 20 02 20 01 10 03 0b
+```
+
+Both comparisons are needed. The value fits when bits 55 to 127 all agree. The
+shift by 55 alone would also accept `5 * 2^64 + 5 * 2^55`, whose high word
+equals the low word's top bits without being their sign.
+
+### What was round-tripped
+
+`both_types_round_trip_in_both_positions` sends each value in and requires it
+back in the form the table gives it:
+
+- `u128`: 0, 1, `2^56 - 2`, `2^56 - 1`, `2^56`, `2^64 - 1`, `2^64`, `2^64 + 5`,
+  `2^127`, and the maximum and the value below it.
+- `i128`: 0, 1, -1, `2^55 - 1`, `2^55`, `-2^55`, `-2^55 - 1`, `2^63 - 1`,
+  `2^63`, `-2^63`, `-2^63 - 1`, `2^64 - 1`, `5 * 2^64 + 5 * 2^55`, `2^64`,
+  `-2^64`, and the maximum and the minimum.
+
+`wide_parameters_marshal_beside_other_types` does the same through `f(a: u32, b:
+i128, c: bool, d: u128) -> i128`, whose neighbours differ in width from the
+128-bit parameters on both sides.
+
+### The form is a choice the host does not enforce
+
+| Case | Outcome |
+|---|---|
+| an argument that is an object holding a value the small form fits | delivered to the contract, and read correctly |
+| a result that is an object holding `5` | accepted; `obj_cmp` against the small `5` answers 0 |
+
+So an unwrap has to accept both forms whatever the value is. The wrap writes the
+small form when the value fits because the host's own conversion does, and
+because it costs no object.
+
+### What is refused
+
+| Situation | Error | Message |
+|---|---|---|
+| an argument of another tag: `Void`, `U32Val`, `I32Val`, `True`, or either form of the other 128-bit type | `(WasmVm, InvalidAction)` | `VM call trapped: UnreachableCodeReached` |
+| the same word given to `obj_to_u128_lo64` with no guard | `(Value, InvalidInput)` | `VM call trapped with HostError` |
+| a `U128Small` given to `obj_to_u128_lo64` | `(Value, InvalidInput)` | `VM call trapped with HostError` |
+| an object tag over a handle that names nothing | `(Value, InvalidInput)` | `unknown object reference`, before dispatch |
+| an import under an unknown module or field, the documented name included | `(WasmVm, InvalidAction)` at upload | `MissingDefinition` |
+| an import with another signature | `(WasmVm, InvalidAction)` at upload | `FuncTypeMismatch` |
+
+The second row is why the unwrap keeps a guard the conversion could stand in
+for: with it, a mistyped 128-bit argument fails exactly as a mistyped 32-bit one
+does. The third is why the two forms have to be told apart before the call. The
+last two mean a wrong import cannot ship quietly: the host resolves every import
+at upload, whether or not a method calls it.
+
+### In the contract spec
+
+`SC_SPEC_TYPE_U128 = 10` and `SC_SPEC_TYPE_I128 = 11`. The entry for
+`f(a: u128, b: i128) -> i128`, as `stellar-xdr` writes it and
+`soroban_spec::read::parse_raw` reads it back
+(`the_spec_type_codes_are_ten_and_eleven`):
+
+```
+00 00 00 00 00 00 00 00 00 00 00 01 66 00 00 00 00 00 00 02 00 00 00 00 00 00 00 01 61 00 00 00 00 00 00 0a 00 00 00 00 00 00 00 01 62 00 00 00 00 00 00 0b 00 00 00 01 00 00 00 0b
+```
+
 ## The metadata section — exact bytes
 
 The one byte sequence the rewriter must reproduce verbatim and cannot derive
@@ -299,7 +485,7 @@ mirrors `Spec::new` with the same readers and the same depth limit rather than
 taking `soroban-spec-tools` as a second dependency.
 
 **What is asserted, for every compiled fixture** (`spec.rs`; the fixtures are
-the fourteen of [Compiled contracts](#compiled-contracts), read off the same
+the seventeen of [Compiled contracts](#compiled-contracts), read off the same
 case table):
 
 | Test | Asserts |
@@ -328,7 +514,7 @@ admitted and one of 33 refused — but nothing there ties those numbers to the
 XDR field widths. No fixture comes near either width: the longest names there
 are `passthrough` and `index`. Three tests hold the copies against the
 original, with an inline contract rather than a fixture, so the counts of
-[Compiled contracts](#compiled-contracts), fourteen fixtures and twenty-five
+[Compiled contracts](#compiled-contracts), seventeen fixtures and thirty-nine
 invocations, stay as they are:
 
 | Test | Asserts |
@@ -401,8 +587,9 @@ emitted by nothing. That is what the Soroban SDK writes: its `derive_spec_fn.rs`
 has `ReturnType::Default => vec![]` (read from source, not executed, in
 `soroban-sdk-macros` 27.0.6 — the SDK release in this machine's registry;
 the CLI itself locks 28.0.0-rc.1). And it is what `soroban-spec` decodes
-back from `zero_parameter` and `params_only` here. Three codes are emitted:
-`SC_SPEC_TYPE_BOOL = 1`, `SC_SPEC_TYPE_U32 = 4`, `SC_SPEC_TYPE_I32 = 5`.
+back from `zero_parameter` and `params_only` here. Five codes are emitted:
+`SC_SPEC_TYPE_BOOL = 1`, `SC_SPEC_TYPE_U32 = 4`, `SC_SPEC_TYPE_I32 = 5`,
+`SC_SPEC_TYPE_U128 = 10`, `SC_SPEC_TYPE_I128 = 11`.
 
 **Provenance.** Read from source, not executed: the entry kind, the type codes
 and the two name bounds (`SCSymbol<32>` for a method, `string name<30>` for an
@@ -539,10 +726,11 @@ and always fail, so dropping them is the better default.
 ## Linear memory and data segments
 
 Linear memory is **conditional**: the emitter declares it for a program that
-uses a compound value and for no other, so most of the fixtures in
-[Compiled contracts](#compiled-contracts) carry no memory section at all and
-their export sections hold nothing but functions.
-`array_local.inf` is the one that does — an exported signature inside the
+uses a compound value or returns a 128-bit integer, and for no other, so most of
+the fixtures in [Compiled contracts](#compiled-contracts) carry no memory section
+at all and their export sections hold nothing but functions. The three `wide_`
+fixtures carry one for their results.
+`array_local.inf` is the one that carries it for a compound value — an exported signature inside the
 scalar set over a body holding an array local — and the contract it compiles
 to is 320 bytes carrying one memory of minimum 1 page and maximum 1 page, the
 exports `pick` (function), `memory` (memory) and `__stack_pointer` (global).
@@ -622,8 +810,29 @@ with it, a method reading a module constant table out of the one active data
 segment the host writes at instantiation, a private function sitting ahead of
 the exported ones so the exported indices are neither zero-based nor
 contiguous, and a `main` beside another method, `main` being the one export the
-emitter reaches through a branch of its own. Fourteen fixtures and twenty-five
-invocations in all; every invocation returns the value the source says it must.
+emitter reaches through a branch of its own.
+
+The last three carry 128-bit integers in their signatures. `wide_u128` and
+`wide_i128` echo a value and compute with two; `wide_mixed` puts both types
+beside a `u32`, an `i32` and a `bool`, returns them from methods with a frame and
+a constant table of their own, and calls a private function and another method, so
+every kind of index the imports move is exercised. Seventeen fixtures and
+thirty-nine invocations in all; every invocation returns the value the source says
+it must.
+
+`contracts::both_builds_echo_every_128_bit_boundary_value` sends every value of
+[What was round-tripped](#what-was-round-tripped) through the two `echo` methods,
+as the word the host would use and again as an object, and through the default
+build. `contracts::a_compiled_contract_imports_only_the_conversions_it_calls` reads
+the import sections: three functions for a type in both positions, and none for
+the fourteen fixtures with no 128-bit signature.
+
+**The result slot needs its sixteen bytes.**
+`contracts::a_128_bit_result_needs_sixteen_bytes_of_stack_beyond_the_methods_frame`
+compiles a method whose 16-byte frame fills a 16-byte stack. The contract traps:
+the wrapper has moved the stack pointer down first, and the frame lands below
+address zero. With a 32-byte stack it answers. Analysis rule A036 charges the slot
+at this target and refuses the first build.
 
 Both counts are pinned by
 `contracts::the_measured_record_states_the_counts_this_table_holds`, and the
@@ -635,7 +844,7 @@ the first cannot see a method added to a fixture that already has a case.
 Measured: appending one exported method to `u32_methods.inf` and no case for it
 leaves every other test in this binary green and turns exactly that one red.
 
-**Every fixture's spec decodes and matches.** The same fourteen contracts are
+**Every fixture's spec decodes and matches.** The same seventeen contracts are
 read back the way the tooling reads them, in `spec.rs`: each one's
 `contractspecv0` section decodes with `soroban-spec` into exactly the methods
 the export descriptor lists — the names in order, every parameter's name and
@@ -1200,6 +1409,21 @@ Two tests deliberately stayed green under the dropped normalization —
 because their inner functions return exactly 0 or 1 and so never exercise it.
 That is the reason `bool_wrap_normalizes_a_nonzero_that_is_not_one` exists as a
 separate test with an inner function returning 42.
+
+The 128-bit sequences were neutralized on 2026-12-24, when this binary held 70
+tests, one change to `wide_wrappers.rs` at a time, each reverted. The byte pin
+fails under every one; beside it:
+
+- Testing the `i128` small range with a shift by 56 instead of 55: **2 of 70
+  fail**, the round trip being the other.
+- Leaving the high word out of the `u128` small test: **2 of 70 fail**, the
+  round trip again.
+- Zero-extending the small `i128`'s sign: **3 of 70 fail**, the round trip and
+  the mixed-parameter test.
+- Passing the two words to the object constructor low first: **3 of 70 fail**,
+  the same two.
+- Inverting the object tag guard: **6 of 70 fail**, every test that hands a
+  guarded unwrap an object, and the mistyped-argument test.
 
 The envelope tests cannot be neutralized the same way — the code under test is
 the host, not this crate — so each negative there is paired with a positive that

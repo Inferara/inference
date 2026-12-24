@@ -5,16 +5,24 @@
 //!
 //! # Why the wrappers go at the end
 //!
-//! Every existing function keeps its index. Nothing is renumbered, so nothing
-//! that names a function index has to be remapped — and the module carries such
-//! records that this crate does not decode: `inference.checked`, the list of
-//! functions whose arithmetic traps on overflow, `inference.bounds_elided`, the
-//! list of functions holding an array access emitted without its bounds guard,
-//! and the name section's function names. Appending leaves the first two
-//! byte-identical and lets the third be extended rather than rewritten. It is
-//! also *true*: a wrapper contains no arithmetic that could overflow and indexes
-//! no array, so its absence from both lists is the correct statement rather than
-//! a convenient one.
+//! So that they move no existing function's index. The module carries records
+//! that name functions by index: `inference.checked`, the list of functions
+//! whose arithmetic traps on overflow, `inference.bounds_elided`, the list of
+//! functions holding an array access emitted without its bounds guard, and the
+//! name section's function names. Appending leaves the first two byte-identical
+//! and lets the third be extended rather than rewritten. It is also *true*: a
+//! wrapper contains no source arithmetic that could overflow and indexes no
+//! array, so its absence from both lists is the correct statement rather than a
+//! convenient one.
+//!
+//! # When indices move all the same
+//!
+//! A contract with a 128-bit integer in a method's signature imports the host
+//! functions that read or make one, and WebAssembly numbers imported functions
+//! first. Every function then moves up by the number of imports, and
+//! `renumber.rs` rewrites what names one. A contract without such a signature
+//! imports nothing and takes none of that path: its sections are copied, not
+//! decoded and written again.
 //!
 //! # Why an export is matched by name
 //!
@@ -27,31 +35,39 @@
 //! always broken, and a descriptor with no export would ship a contract silently
 //! missing a method.
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 use inference_target_conformance::check_wasm1;
 use inference_wasm_codegen::{
     AbiParam, AbiReturn, AbiType, ExportSignature, stellar_flag_collision,
 };
-use wasm_encoder::{Encode, ExportKind, ExportSection, Instruction, Module, RawSection};
+use wasm_encoder::{
+    CustomSection, Encode, ExportKind, ExportSection, Instruction, Module, RawSection,
+};
 use wasmparser::{
     CompositeInnerType, ExternalKind, ImportSectionReader, Parser, Payload, SubType, TypeRef,
     ValType,
 };
 
 use crate::error::StellarAbiError;
+use crate::host::{HostFunction, HostImports};
 use crate::meta::{
     ENV_META_SECTION_NAME, STELLAR_ENV_PRE_RELEASE, STELLAR_ENV_PROTOCOL, metadata_payload,
     metadata_section,
+};
+use crate::renumber::{
+    FUNCTION_NAMES_SUBSECTION, carries_no_index, read_u32_leb, shift_code_entries,
+    shift_custom_section, shift_name_section,
 };
 use crate::spec::{
     CONTRACT_META_SECTION_NAME, CONTRACT_META_TOOLCHAIN_VERSION, MAX_INPUT_NAME_BYTES,
     SPEC_SECTION_NAME, contract_meta_payload, contract_meta_section, function_entry,
     spec_section,
 };
-use crate::val::{ValReturn, ValScalar, encode, render_return, render_type, unwrap_parameter,
-    wrap_return};
+use crate::val::{
+    ResultSlot, ValReturn, ValScalar, WideInt, encode, render_return, render_type,
+    unwrap_parameter, wrap_return,
+};
 
 /// The most parameters a contract method may take.
 ///
@@ -85,8 +101,9 @@ const CONTRACT_SECTION_NAMES: [&str; 3] = [
 /// The name of the standard WebAssembly name section.
 const NAME_SECTION_NAME: &str = "name";
 
-/// The name-section subsection holding function names.
-const FUNCTION_NAMES_SUBSECTION: u8 = 1;
+/// The export naming the shadow-stack global a 128-bit result's memory is taken
+/// from.
+const STACK_POINTER_EXPORT: &str = "__stack_pointer";
 
 /// The suffix a wrapper's name-section entry carries, so a disassembly tells the
 /// wrapper apart from the function whose export name it took.
@@ -96,11 +113,13 @@ const WRAPPER_NAME_SUFFIX: &str = "$val";
 /// section.
 const FUNC_TYPE_PREFIX: u8 = 0x60;
 
-/// The `i64` value type, the only one a Val-ABI wrapper mentions.
+/// The `i64` value type, the only one a wrapper's signature, its locals and the
+/// host functions mention.
 const VAL_TYPE_I64: u8 = 0x7e;
 
 /// Section ids, named where they are spliced rather than passed as literals.
 const TYPE_SECTION_ID: u8 = 1;
+const IMPORT_SECTION_ID: u8 = 2;
 const FUNCTION_SECTION_ID: u8 = 3;
 const CODE_SECTION_ID: u8 = 10;
 const CUSTOM_SECTION_ID: u8 = 0;
@@ -124,8 +143,9 @@ pub fn rewrite(
     check_wasm1(wasm).map_err(|reason| StellarAbiError::InputNotWasm1 { reason })?;
 
     let module = ParsedModule::parse(wasm)?;
-    let wrappers = plan_wrappers(&module, exports)?;
-    let rewritten = assemble(wasm, &module, &wrappers, protocol);
+    let methods = check_exports(&module, exports)?;
+    let layout = Layout::new(&module, methods)?;
+    let rewritten = assemble(wasm, &module, &layout, protocol)?;
 
     check_wasm1(&rewritten).map_err(|reason| StellarAbiError::RewrittenNotWasm1 { reason })?;
     Ok(rewritten)
@@ -149,10 +169,13 @@ fn check_protocol(protocol: u32) -> Result<(), StellarAbiError> {
 ///
 /// The four sections the rewrite splices into are placeholders: they are rebuilt
 /// from their own bytes plus the new entries, so every pre-existing entry
-/// survives verbatim. Everything else is a byte range copied through untouched.
+/// survives verbatim but for the indices a contract with imports has to move.
+/// Everything else is a byte range copied through untouched, with the custom
+/// sections apart because some of those hold function indices too.
 #[derive(Debug)]
-enum Piece {
+enum Piece<'a> {
     Raw { id: u8, range: Range<usize> },
+    Custom { name: &'a str, data: &'a [u8] },
     Types,
     Functions,
     Exports,
@@ -171,7 +194,7 @@ struct ExportEntry<'a> {
 /// What the parse pass learned about the module being rewritten.
 #[derive(Debug)]
 struct ParsedModule<'a> {
-    pieces: Vec<Piece>,
+    pieces: Vec<Piece<'a>>,
     /// The type section's entries, without the leading count, and how many.
     types: Entries<'a>,
     /// The function section's entries, without the leading count, and how many.
@@ -185,10 +208,10 @@ struct ParsedModule<'a> {
     /// WebAssembly puts imports first in the function index space, so this is
     /// the base every defined function's index is measured from. It is zero for
     /// every module that gets past [`ParsedModule::parse`], which refuses an
-    /// import — but the two places that read it, [`ParsedModule::signature_of`]
-    /// and the wrapper index in [`plan_wrappers`], are the only two in this
-    /// crate, and both are correct for a nonzero base the day this target admits
-    /// host imports.
+    /// import the program declared — but the two places that read it,
+    /// [`ParsedModule::signature_of`] and [`ParsedModule::function_count`], are
+    /// correct for a nonzero base the day this target admits one. The imports
+    /// this pass adds itself are [`Layout::imports`].
     imported_functions: u32,
     exports: Vec<ExportEntry<'a>>,
     /// The parameter and result types of every type-section entry, in index
@@ -200,6 +223,19 @@ struct ParsedModule<'a> {
 }
 
 impl ParsedModule<'_> {
+    /// How many functions the module has, imported and defined.
+    fn function_count(&self) -> Option<u32> {
+        self.imported_functions.checked_add(self.functions.count)
+    }
+
+    /// The index of the shadow-stack global, if the module exports it.
+    fn stack_pointer(&self) -> Option<u32> {
+        self.exports
+            .iter()
+            .find(|entry| entry.kind == ExportKind::Global && entry.name == STACK_POINTER_EXPORT)
+            .map(|entry| entry.index)
+    }
+
     /// The index of an existing `(i64 × arity) -> i64` type entry, if the module
     /// already carries one.
     fn val_wrapper_type(&self, arity: usize) -> Option<u32> {
@@ -308,7 +344,10 @@ impl<'a> ParsedModule<'a> {
                         name_section = section.as_ref().map(|(_, range)| &wasm[range.clone()]);
                         pieces.push(Piece::Names);
                     } else {
-                        push_raw(&mut pieces, section);
+                        pieces.push(Piece::Custom {
+                            name: reader.name(),
+                            data: reader.data(),
+                        });
                     }
                 }
                 _ => push_raw(&mut pieces, section),
@@ -357,7 +396,7 @@ fn imported_function_count(reader: &ImportSectionReader<'_>) -> Result<u32, Stel
 }
 
 /// Records a section this pass does not touch, by the byte range it occupies.
-fn push_raw(pieces: &mut Vec<Piece>, section: Option<(u8, Range<usize>)>) {
+fn push_raw(pieces: &mut Vec<Piece<'_>>, section: Option<(u8, Range<usize>)>) {
     if let Some((id, range)) = section {
         pieces.push(Piece::Raw { id, range });
     }
@@ -409,48 +448,48 @@ fn split_count<'a>(
     })
 }
 
-/// Reads one unsigned LEB128 `u32` at `offset`, advancing it.
-fn read_u32_leb(bytes: &[u8], offset: &mut usize) -> Result<u32, StellarAbiError> {
-    let mut result = 0u32;
-    let mut shift = 0u32;
-    loop {
-        let byte = *bytes
-            .get(*offset)
-            .ok_or_else(|| StellarAbiError::MalformedModule {
-                reason: "a section ended in the middle of a LEB128 value".to_string(),
-            })?;
-        *offset += 1;
-        result |= u32::from(byte & 0x7f)
-            .checked_shl(shift)
-            .ok_or_else(|| StellarAbiError::MalformedModule {
-                reason: "a LEB128 value does not fit in 32 bits".to_string(),
-            })?;
-        if byte & 0x80 == 0 {
-            return Ok(result);
-        }
-        shift += 7;
-    }
-}
-
-/// One wrapper to synthesize, and the method the contract spec describes it as.
+/// One exported function that passed every check, as the contract method it
+/// becomes.
 ///
 /// The spec entry is built from these same fields, so it describes exactly what
 /// the wrapper marshals: a parameter's scalar here is both the tag its unwrap
 /// demands and the type code the spec publishes for it.
 #[derive(Debug)]
-struct Wrapper {
+struct Method {
     /// The contract method name, which the wrapper takes over from the function
     /// it wraps.
     export_name: String,
-    /// The function the wrapper calls, in the input's index space, which is also
-    /// the output's.
+    /// The function the wrapper calls, in the input's index space.
     inner: u32,
-    /// The wrapper's own index, past every existing function.
+    params: Vec<WrapperParam>,
+    ret: ValReturn,
+}
+
+impl Method {
+    /// The host functions this method's wrapper calls.
+    fn host_functions(&self) -> impl Iterator<Item = HostFunction> + '_ {
+        let unwraps = self
+            .params
+            .iter()
+            .filter_map(|param| param.scalar.wide())
+            .flat_map(WideInt::unwrap_functions);
+        let wrap = self.ret.wide().map(WideInt::wrap_function);
+        unwraps.chain(wrap)
+    }
+}
+
+/// One wrapper to synthesize.
+#[derive(Debug)]
+struct Wrapper {
+    method: Method,
+    /// The function the wrapper calls, in the output's index space.
+    inner: u32,
+    /// The wrapper's own index in the output, past every existing function.
     index: u32,
     /// The type index of its `(i64 × n) -> i64` signature.
     type_index: u32,
-    params: Vec<WrapperParam>,
-    ret: ValReturn,
+    /// Where a 128-bit result is stored and read back from.
+    result_slot: Option<ResultSlot>,
 }
 
 /// One parameter of a wrapped method.
@@ -463,8 +502,8 @@ struct WrapperParam {
     scalar: ValScalar,
 }
 
-/// Checks every exported function against its descriptor and lays out the
-/// wrappers, or returns the first refusal.
+/// Checks every exported function against its descriptor and returns the methods
+/// they become, in export order, or the first refusal.
 ///
 /// The rules run in one order, export by export: the method name, the
 /// parameter count, every parameter's type, the return, every parameter's
@@ -474,10 +513,10 @@ struct WrapperParam {
 /// the list the two parameters sit. The source-level gate in
 /// `inference-wasm-codegen` states the same rules in the same order, which is
 /// what lets one program earn the same refusal from both.
-fn plan_wrappers(
+fn check_exports(
     module: &ParsedModule<'_>,
     exports: &[ExportSignature],
-) -> Result<Vec<Wrapper>, StellarAbiError> {
+) -> Result<Vec<Method>, StellarAbiError> {
     let exported_functions: Vec<&ExportEntry<'_>> = module
         .exports
         .iter()
@@ -487,9 +526,7 @@ fn plan_wrappers(
         return Err(StellarAbiError::NoExportedFunctions);
     }
 
-    let mut wrappers: Vec<Wrapper> = Vec::with_capacity(exported_functions.len());
-    let mut next_type_index = module.types.count;
-    let mut wrapper_types: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut methods = Vec::with_capacity(exported_functions.len());
 
     for entry in exported_functions {
         let signature = exports
@@ -519,8 +556,7 @@ fn plan_wrappers(
             scalars.push(scalar);
         }
 
-        // A 128-bit result takes the hidden pointer too, but it is a scalar
-        // outside the set, which is what its refusal says.
+        // A 128-bit result takes the hidden pointer too, but it is a scalar.
         if let AbiReturn::Sret(ty) = &signature.ret
             && !matches!(ty, AbiType::I128 | AbiType::U128)
         {
@@ -539,33 +575,14 @@ fn plan_wrappers(
         let names = check_parameter_names(entry.name, &signature.params)?;
         check_signature_matches(module, entry, &scalars, ret)?;
 
-        let arity = scalars.len();
-        let type_index = match module.val_wrapper_type(arity) {
-            Some(existing) => existing,
-            None => *wrapper_types.entry(arity).or_insert_with(|| {
-                let index = next_type_index;
-                next_type_index += 1;
-                index
-            }),
-        };
-
-        let index = module
-            .imported_functions
-            .checked_add(module.functions.count)
-            .and_then(|existing| existing.checked_add(u32::try_from(wrappers.len()).ok()?))
-            .ok_or_else(|| StellarAbiError::MalformedModule {
-                reason: "the module exports more functions than an index can name".to_string(),
-            })?;
         let params = names
             .into_iter()
             .zip(scalars)
             .map(|(name, scalar)| WrapperParam { name, scalar })
             .collect();
-        wrappers.push(Wrapper {
+        methods.push(Method {
             export_name: entry.name.to_string(),
             inner: entry.index,
-            index,
-            type_index,
             params,
             ret,
         });
@@ -583,7 +600,117 @@ fn plan_wrappers(
         }
     }
 
-    Ok(wrappers)
+    Ok(methods)
+}
+
+/// Where everything this pass adds goes in the output's index spaces.
+#[derive(Debug)]
+struct Layout {
+    /// The host functions the wrappers call. Their count is how far every
+    /// function of the input moves up.
+    imports: HostImports,
+    /// The type index of each import, in the same order.
+    import_types: Vec<u32>,
+    wrappers: Vec<Wrapper>,
+    /// The arity of each `(i64 × n) -> i64` type entry to append, in index
+    /// order.
+    appended_types: Vec<usize>,
+}
+
+impl Layout {
+    fn new(module: &ParsedModule<'_>, methods: Vec<Method>) -> Result<Self, StellarAbiError> {
+        let too_many = || StellarAbiError::MalformedModule {
+            reason: "the module exports more functions than an index can name".to_string(),
+        };
+        let imports = HostImports::new(methods.iter().flat_map(Method::host_functions));
+        let shift = imports.count();
+        let first_wrapper = module
+            .function_count()
+            .and_then(|count| count.checked_add(shift))
+            .ok_or_else(too_many)?;
+
+        let mut types = ValTypes::new(module);
+        let mut wrappers = Vec::with_capacity(methods.len());
+        for method in methods {
+            let index = u32::try_from(wrappers.len())
+                .ok()
+                .and_then(|position| first_wrapper.checked_add(position))
+                .ok_or_else(too_many)?;
+            let result_slot = match method.ret.wide() {
+                None => None,
+                Some(_) => Some(result_slot(module, &method)?),
+            };
+            wrappers.push(Wrapper {
+                inner: method.inner + shift,
+                index,
+                type_index: types.index_of(method.params.len()),
+                result_slot,
+                method,
+            });
+        }
+        // After the wrappers', which therefore have the type indices they would
+        // have if nothing were imported.
+        let import_types = imports
+            .iter()
+            .map(|function| types.index_of(function.arity()))
+            .collect();
+        Ok(Self {
+            imports,
+            import_types,
+            wrappers,
+            appended_types: types.appended,
+        })
+    }
+}
+
+/// The slot a method's 128-bit result comes back through. Its two locals follow
+/// the parameters, one `i64` each.
+fn result_slot(module: &ParsedModule<'_>, method: &Method) -> Result<ResultSlot, StellarAbiError> {
+    let stack_pointer = module
+        .stack_pointer()
+        .ok_or_else(|| StellarAbiError::NoResultSlot {
+            export: method.export_name.clone(),
+            ty: method.ret.wide().map_or_else(String::new, |wide| wide.to_string()),
+        })?;
+    // At most MAX_VAL_PARAMETERS.
+    let lo = u32::try_from(method.params.len()).unwrap_or(u32::MAX - 1);
+    Ok(ResultSlot {
+        stack_pointer,
+        lo,
+        hi: lo + 1,
+    })
+}
+
+/// Hands out the type index of `(i64 × n) -> i64` for each arity asked for,
+/// reusing an entry the module has and appending one otherwise.
+struct ValTypes<'m, 'a> {
+    module: &'m ParsedModule<'a>,
+    appended: Vec<usize>,
+}
+
+impl<'m, 'a> ValTypes<'m, 'a> {
+    fn new(module: &'m ParsedModule<'a>) -> Self {
+        Self {
+            module,
+            appended: Vec::new(),
+        }
+    }
+
+    fn index_of(&mut self, arity: usize) -> u32 {
+        if let Some(existing) = self.module.val_wrapper_type(arity) {
+            return existing;
+        }
+        let position = self
+            .appended
+            .iter()
+            .position(|known| *known == arity)
+            .unwrap_or_else(|| {
+                self.appended.push(arity);
+                self.appended.len() - 1
+            });
+        // One entry per arity, so never more than MAX_VAL_PARAMETERS + 1.
+        self.module.types.count + u32::try_from(position).unwrap_or(u32::MAX)
+    }
 }
 
 /// Checks that every parameter has a name the contract spec can record and a
@@ -661,19 +788,23 @@ fn check_parameter_names(
 /// The two come from the same compilation, so a disagreement is a defect
 /// upstream of here rather than anything a user wrote — but it would otherwise
 /// surface as a stack-height complaint from the validator, naming an offset and
-/// no export. Every admissible scalar lowers to `i32`, so the check is over the
-/// shape rather than over the source types.
+/// no export. Several admissible scalars lower to the same WebAssembly types,
+/// so the check is over the shape rather than over the source types.
 fn check_signature_matches(
     module: &ParsedModule<'_>,
     entry: &ExportEntry<'_>,
     params: &[ValScalar],
     ret: ValReturn,
 ) -> Result<(), StellarAbiError> {
-    let expected_params = vec![ValType::I32; params.len()];
-    let expected_results = match ret {
-        ValReturn::Void => Vec::new(),
-        ValReturn::Scalar(_) => vec![ValType::I32],
-    };
+    let mut expected_params = Vec::new();
+    let mut expected_results = Vec::new();
+    match ret {
+        ValReturn::Void => {}
+        // The pointer the result is stored through, ahead of every parameter.
+        ValReturn::Scalar(ValScalar::Wide(_)) => expected_params.push(ValType::I32),
+        ValReturn::Scalar(_) => expected_results.push(ValType::I32),
+    }
+    expected_params.extend(params.iter().flat_map(|scalar| scalar.inner_params()));
     let found = module.signature_of(entry.index);
     if found.is_some_and(|(found_params, found_results)| {
         *found_params == expected_params && *found_results == expected_results
@@ -732,14 +863,31 @@ fn check_export_name(name: &str) -> Result<(), StellarAbiError> {
 /// The host imposes no order on custom sections; the environment metadata goes
 /// last so that every contract still ends with the exact bytes measured before
 /// the other two existed.
-fn assemble(wasm: &[u8], module: &ParsedModule<'_>, wrappers: &[Wrapper], protocol: u32) -> Vec<u8> {
-    let type_body = rebuild_type_section(module, wrappers);
+///
+/// A contract whose wrappers call host functions gains an import section after
+/// its types, and everything that names a function is moved past it. Fails only
+/// on that path, on something that may name one and cannot be moved.
+fn assemble(
+    wasm: &[u8],
+    module: &ParsedModule<'_>,
+    layout: &Layout,
+    protocol: u32,
+) -> Result<Vec<u8>, StellarAbiError> {
+    let wrappers = layout.wrappers.as_slice();
+    let shift = layout.imports.count();
+    let renumbers = !layout.imports.is_empty();
+    let type_body = rebuild_type_section(module, &layout.appended_types);
     let function_body = rebuild_function_section(module, wrappers);
-    let code_body = rebuild_code_section(module, wrappers);
+    let code_body = rebuild_code_section(module, layout)?;
     let export_section = rebuild_export_section(module, wrappers);
-    let name_body = module
-        .name_section
-        .map(|body| rebuild_name_section(body, wrappers));
+    let name_body = match module.name_section {
+        Some(body) if renumbers => {
+            let moved = shift_name_section(body, &layout.imports)?;
+            Some(rebuild_name_section(&moved, wrappers))
+        }
+        Some(body) => Some(rebuild_name_section(body, wrappers)),
+        None => None,
+    };
     let spec = spec_payload(wrappers);
     let contract_meta = contract_meta_payload(CONTRACT_META_TOOLCHAIN_VERSION);
     let env_meta = metadata_payload(protocol, STELLAR_ENV_PRE_RELEASE);
@@ -747,10 +895,31 @@ fn assemble(wasm: &[u8], module: &ParsedModule<'_>, wrappers: &[Wrapper], protoc
     let mut out = Module::new();
     for piece in &module.pieces {
         match piece {
+            // Any import has been refused, so this is an empty section, and a
+            // module may have only one.
+            Piece::Raw { id, .. } if renumbers && *id == IMPORT_SECTION_ID => {}
+            Piece::Raw { id, .. } if renumbers && !carries_no_index(*id) => {
+                return Err(StellarAbiError::CannotRenumber {
+                    part: format!("the section with id {id}"),
+                });
+            }
             Piece::Raw { id, range } => {
                 out.section(&RawSection {
                     id: *id,
                     data: &wasm[range.clone()],
+                });
+            }
+            Piece::Custom { name, data } => {
+                let data = if renumbers {
+                    // The input has no imports, so its functions are the ones
+                    // it defines.
+                    shift_custom_section(name, data, module.functions.count, shift)?.into()
+                } else {
+                    (*data).into()
+                };
+                out.section(&CustomSection {
+                    name: (*name).into(),
+                    data,
                 });
             }
             Piece::Types => {
@@ -758,6 +927,9 @@ fn assemble(wasm: &[u8], module: &ParsedModule<'_>, wrappers: &[Wrapper], protoc
                     id: TYPE_SECTION_ID,
                     data: &type_body,
                 });
+                if renumbers {
+                    out.section(&layout.imports.section(&layout.import_types));
+                }
             }
             Piece::Functions => {
                 out.section(&RawSection {
@@ -787,40 +959,33 @@ fn assemble(wasm: &[u8], module: &ParsedModule<'_>, wrappers: &[Wrapper], protoc
     out.section(&spec_section(&spec));
     out.section(&contract_meta_section(&contract_meta));
     out.section(&metadata_section(&env_meta));
-    out.finish()
+    Ok(out.finish())
 }
 
 /// The `contractspecv0` body: one function entry per wrapper, in the order the
 /// export section lists the methods.
 fn spec_payload(wrappers: &[Wrapper]) -> Vec<u8> {
     let mut payload = Vec::new();
-    for wrapper in wrappers {
-        let inputs: Vec<(&str, ValScalar)> = wrapper
+    for Wrapper { method, .. } in wrappers {
+        let inputs: Vec<(&str, ValScalar)> = method
             .params
             .iter()
             .map(|param| (param.name.as_str(), param.scalar))
             .collect();
-        payload.extend(function_entry(&wrapper.export_name, &inputs, wrapper.ret));
+        payload.extend(function_entry(&method.export_name, &inputs, method.ret));
     }
     payload
 }
 
 /// The type section with one `(i64 × n) -> i64` entry appended for every arity
-/// the wrappers need and the input did not already carry.
-fn rebuild_type_section(module: &ParsedModule<'_>, wrappers: &[Wrapper]) -> Vec<u8> {
-    let mut appended: Vec<(u32, usize)> = wrappers
-        .iter()
-        .filter(|wrapper| wrapper.type_index >= module.types.count)
-        .map(|wrapper| (wrapper.type_index, wrapper.params.len()))
-        .collect();
-    appended.sort_unstable();
-    appended.dedup();
-
+/// in `appended`: what the wrappers and the host functions need and the input
+/// did not already carry.
+fn rebuild_type_section(module: &ParsedModule<'_>, appended: &[usize]) -> Vec<u8> {
     let mut body = Vec::new();
     let total = module.types.count + u32::try_from(appended.len()).unwrap_or(u32::MAX);
     total.encode(&mut body);
     body.extend_from_slice(module.types.bytes);
-    for (_, arity) in appended {
+    for &arity in appended {
         body.push(FUNC_TYPE_PREFIX);
         let params = u32::try_from(arity).unwrap_or(u32::MAX);
         params.encode(&mut body);
@@ -843,42 +1008,71 @@ fn rebuild_function_section(module: &ParsedModule<'_>, wrappers: &[Wrapper]) -> 
     body
 }
 
-/// The code section with one body appended per wrapper.
-fn rebuild_code_section(module: &ParsedModule<'_>, wrappers: &[Wrapper]) -> Vec<u8> {
+/// The code section with one body appended per wrapper, and every call moved
+/// past the imports when there are any.
+fn rebuild_code_section(
+    module: &ParsedModule<'_>,
+    layout: &Layout,
+) -> Result<Vec<u8>, StellarAbiError> {
+    let Entries { bytes, count } = module.code;
     let mut body = Vec::new();
-    let total = module.code.count + wrapper_count(wrappers);
+    let total = count + wrapper_count(&layout.wrappers);
     total.encode(&mut body);
-    body.extend_from_slice(module.code.bytes);
-    for wrapper in wrappers {
-        let function = wrapper_body(wrapper);
+    if layout.imports.is_empty() {
+        body.extend_from_slice(bytes);
+    } else {
+        body.extend(shift_code_entries(bytes, count, layout.imports.count())?);
+    }
+    for wrapper in &layout.wrappers {
+        let function = wrapper_body(wrapper, &layout.imports);
         let size = u32::try_from(function.len()).unwrap_or(u32::MAX);
         size.encode(&mut body);
         body.extend_from_slice(&function);
     }
-    body
+    Ok(body)
 }
 
-/// One wrapper's function body: an empty local declaration, the unwraps, the
-/// call, the wrap, and the closing `end`.
+/// One wrapper's function body: its local declarations, the unwraps, the call,
+/// the wrap, and the closing `end`.
 ///
-/// No scratch local is declared. Each unwrap reads its parameter twice from the
-/// local it already occupies, and the guard between the two reads is an
-/// empty-blocktype `if` that consumes only its own condition, so the operands
-/// earlier parameters left on the stack are undisturbed.
-fn wrapper_body(wrapper: &Wrapper) -> Vec<u8> {
+/// No scratch local is declared for a parameter. Each unwrap reads its argument
+/// from the local it already occupies, and leaves the operands earlier
+/// parameters put on the stack undisturbed.
+///
+/// A 128-bit result is stored through a pointer, so its wrapper takes a slot off
+/// the shadow stack ahead of the unwraps, passes the slot's address first, and
+/// reads the slot into two locals after the call.
+fn wrapper_body(wrapper: &Wrapper, imports: &HostImports) -> Vec<u8> {
+    let Wrapper {
+        method,
+        inner,
+        result_slot,
+        ..
+    } = wrapper;
     let mut instructions: Vec<Instruction<'static>> = Vec::new();
-    for (local, param) in wrapper.params.iter().enumerate() {
+    if let Some(slot) = result_slot {
+        instructions.extend(slot.open());
+    }
+    for (local, param) in method.params.iter().enumerate() {
         instructions.extend(unwrap_parameter(
             param.scalar,
             u32::try_from(local).unwrap_or(u32::MAX),
+            imports,
         ));
     }
-    instructions.push(Instruction::Call(wrapper.inner));
-    instructions.extend(wrap_return(wrapper.ret));
+    instructions.push(Instruction::Call(*inner));
+    instructions.extend(wrap_return(method.ret, *result_slot, imports));
     instructions.push(Instruction::End);
 
     let mut body = Vec::new();
-    0u32.encode(&mut body);
+    if result_slot.is_some() {
+        // One group: two locals of type `i64`.
+        1u32.encode(&mut body);
+        2u32.encode(&mut body);
+        body.push(VAL_TYPE_I64);
+    } else {
+        0u32.encode(&mut body);
+    }
     body.extend_from_slice(&encode(&instructions));
     body
 }
@@ -890,12 +1084,15 @@ fn wrapper_body(wrapper: &Wrapper) -> Vec<u8> {
 /// global — is re-encoded exactly as it arrived. Retargeting rather than adding
 /// is what keeps the module uploadable: two exports sharing a name is an upload
 /// refusal, so the wrapped function's own export has to give the name up.
+///
+/// Every exported function has a wrapper, so none is left naming an index the
+/// imports moved.
 fn rebuild_export_section(module: &ParsedModule<'_>, wrappers: &[Wrapper]) -> ExportSection {
     let mut section = ExportSection::new();
     for entry in &module.exports {
         let wrapper = wrappers
             .iter()
-            .find(|wrapper| entry.kind == ExportKind::Func && wrapper.export_name == entry.name);
+            .find(|wrapper| entry.kind == ExportKind::Func && wrapper.method.export_name == entry.name);
         let index = wrapper.map_or(entry.index, |wrapper| wrapper.index);
         section.export(entry.name, entry.kind, index);
     }
@@ -1007,7 +1204,7 @@ fn wrapper_name_entries(wrappers: &[Wrapper]) -> Vec<u8> {
     let mut entries = Vec::new();
     for wrapper in wrappers {
         wrapper.index.encode(&mut entries);
-        let name = format!("{}{WRAPPER_NAME_SUFFIX}", wrapper.export_name);
+        let name = format!("{}{WRAPPER_NAME_SUFFIX}", wrapper.method.export_name);
         name.as_str().encode(&mut entries);
     }
     entries
@@ -1018,9 +1215,10 @@ mod tests {
     use super::*;
     use inference_wasm_codegen::{AbiParam, AbiType};
     use wasm_encoder::{
-        CodeSection, ConstExpr, CustomSection, EntityType, Function, FunctionSection,
-        GlobalSection, GlobalType, ImportSection, IndirectNameMap, MemorySection, MemoryType,
-        NameMap, NameSection, StartSection, TypeSection, ValType,
+        CodeSection, ConstExpr, CustomSection, ElementSection, Elements, EntityType, Function,
+        FunctionSection, GlobalSection, GlobalType, ImportSection, IndirectNameMap, MemorySection,
+        MemoryType, NameMap, NameSection, RefType, StartSection, TableSection, TableType,
+        TypeSection, ValType,
     };
 
     use crate::meta::STELLAR_ENV_PROTOCOL;
@@ -1045,6 +1243,8 @@ mod tests {
         /// subsection's, so a synthesized one has to be placed before them.
         local_names: Vec<(u32, Vec<(u32, &'static str)>)>,
         checked: Option<Vec<u8>>,
+        /// A one-entry table and an element segment putting function 0 in it.
+        element: bool,
     }
 
     impl Fixture {
@@ -1072,6 +1272,18 @@ mod tests {
                 functions.function(*type_index);
             }
             module.section(&functions);
+
+            if self.element {
+                let mut tables = TableSection::new();
+                tables.table(TableType {
+                    element_type: RefType::FUNCREF,
+                    minimum: 1,
+                    maximum: Some(1),
+                    table64: false,
+                    shared: false,
+                });
+                module.section(&tables);
+            }
 
             if self.memory {
                 let mut memories = MemorySection::new();
@@ -1108,6 +1320,12 @@ mod tests {
 
             if let Some(function_index) = self.start {
                 module.section(&StartSection { function_index });
+            }
+
+            if self.element {
+                let mut elements = ElementSection::new();
+                elements.active(None, &ConstExpr::i32_const(0), Elements::Functions([0].as_slice().into()));
+                module.section(&elements);
             }
 
             let mut code = CodeSection::new();
@@ -2727,8 +2945,9 @@ mod tests {
             function_type_indices: vec![0],
         };
 
-        let wrappers = plan_wrappers(&module, &[signature("tick", Vec::new(), AbiReturn::Unit)])
-            .expect("plans");
+        let methods = check_exports(&module, &[signature("tick", Vec::new(), AbiReturn::Unit)])
+            .expect("the export is admissible");
+        let wrappers = Layout::new(&module, methods).expect("lays out").wrappers;
         assert_eq!(wrappers[0].inner, 2, "the export names the module's own index");
         assert_eq!(
             wrappers[0].index, 3,
@@ -2877,55 +3096,346 @@ mod tests {
         }
     }
 
-    /// A 128-bit parameter is two `i64` WebAssembly parameters and no `Val`
-    /// scalar, so it is refused by position and type like a 64-bit one.
+    /// `narrow(u32) -> u32`, which calls the unexported `helper`, beside
+    /// `wide(u32, u128) -> u32`, which calls `narrow`. Three functions, two
+    /// calls, and every record that names a function by index.
+    fn wide_parameter_fixture() -> Fixture {
+        Fixture {
+            types: vec![
+                (vec![ValType::I32], vec![ValType::I32]),
+                (vec![ValType::I32, ValType::I64, ValType::I64], vec![ValType::I32]),
+            ],
+            functions: vec![0, 0, 1],
+            bodies: vec![
+                vec![Instruction::LocalGet(0), Instruction::End],
+                vec![Instruction::LocalGet(0), Instruction::Call(0), Instruction::End],
+                vec![Instruction::LocalGet(0), Instruction::Call(1), Instruction::End],
+            ],
+            exports: vec![("narrow", ExportKind::Func, 1), ("wide", ExportKind::Func, 2)],
+            memory: true,
+            function_names: vec![(0, "helper"), (1, "narrow"), (2, "wide")],
+            local_names: vec![(2, vec![(0, "a")])],
+            checked: Some(vec![1, 2, 0, 2]),
+            ..Fixture::default()
+        }
+    }
+
+    fn wide_parameter_descriptor(ty: AbiType) -> Vec<ExportSignature> {
+        vec![
+            signature("narrow", vec![AbiType::U32], AbiReturn::Scalar(AbiType::U32)),
+            signature("wide", vec![AbiType::U32, ty], AbiReturn::Scalar(AbiType::U32)),
+        ]
+    }
+
+    /// `make() -> <128-bit>`, storing nothing: the module's own frame-free shape
+    /// of a result returned through the hidden pointer.
+    fn wide_return_fixture() -> Fixture {
+        Fixture {
+            types: vec![(vec![ValType::I32], Vec::new())],
+            functions: vec![0],
+            bodies: vec![vec![Instruction::End]],
+            exports: vec![("make", ExportKind::Func, 0)],
+            memory: true,
+            ..Fixture::default()
+        }
+    }
+
+    /// The imports of `wasm` as `(module, field, type index)`.
+    fn imports_of(wasm: &[u8]) -> Vec<(String, String, u32)> {
+        let mut out = Vec::new();
+        for payload in Parser::new(0).parse_all(wasm) {
+            if let Payload::ImportSection(reader) = payload.expect("the module parses") {
+                for import in reader.into_imports() {
+                    let import = import.expect("the import decodes");
+                    let TypeRef::Func(type_index) = import.ty else {
+                        panic!("a contract imports functions only");
+                    };
+                    out.push((import.module.to_string(), import.name.to_string(), type_index));
+                }
+            }
+        }
+        out
+    }
+
+    fn imported_fields(wasm: &[u8]) -> Vec<String> {
+        imports_of(wasm)
+            .into_iter()
+            .map(|(module, field, _)| {
+                assert_eq!(module, "i");
+                field
+            })
+            .collect()
+    }
+
+    /// Two imports put every function two places up: the calls between the
+    /// program's own functions, the exports, the names and the overflow-guard
+    /// record all follow.
     #[test]
-    fn a_128_bit_parameter_is_refused() {
-        for (ty, rendered) in [(AbiType::I128, "i128"), (AbiType::U128, "u128")] {
-            let fixture = Fixture {
-                types: vec![(vec![ValType::I32, ValType::I64, ValType::I64], vec![ValType::I32])],
-                functions: vec![0],
-                bodies: vec![vec![Instruction::I32Const(0), Instruction::End]],
-                exports: vec![("wide", ExportKind::Func, 0)],
-                ..Fixture::default()
-            };
+    fn a_128_bit_parameter_moves_every_function_index_past_the_imports() {
+        let output = rewrite(
+            &wide_parameter_fixture().build(),
+            &wide_parameter_descriptor(AbiType::U128),
+            STELLAR_ENV_PROTOCOL,
+        )
+        .expect("rewrites");
+
+        assert_eq!(imported_fields(&output), ["4", "5"]);
+        let functions: Vec<(String, u32)> = exports_of(&output)
+            .into_iter()
+            .filter(|(_, kind, _)| *kind == ExternalKind::Func)
+            .map(|(name, _, index)| (name, index))
+            .collect();
+        assert_eq!(
+            functions,
+            [("narrow".to_string(), 5), ("wide".to_string(), 6)],
+            "two imports, three functions, then the wrappers"
+        );
+
+        let bodies = bodies_of(&output);
+        assert_eq!(hex(&bodies[0]), "00 20 00 0b");
+        assert_eq!(hex(&bodies[1]), "00 20 00 10 02 0b", "narrow calls helper");
+        assert_eq!(hex(&bodies[2]), "00 20 00 10 03 0b", "wide calls narrow");
+        assert_eq!(
+            hex(&bodies[3]),
+            "00 20 00 42 ff 01 83 42 04 52 04 40 00 0b 20 00 42 20 88 a7 10 03 ad 42 20 86 42 04 \
+             84 0b",
+            "a method with no 128-bit type keeps its wrapper, aimed at the moved function"
+        );
+        assert_eq!(
+            hex(&bodies[4]),
+            "00 20 00 42 ff 01 83 42 04 52 04 40 00 0b 20 00 42 20 88 a7 \
+             20 01 42 ff 01 83 42 0a 51 04 7e 20 01 42 08 88 05 20 01 42 ff 01 83 42 c4 00 52 04 \
+             40 00 0b 20 01 10 00 0b 20 01 42 ff 01 83 42 0a 51 04 7e 42 00 05 20 01 10 01 0b \
+             10 04 ad 42 20 86 42 04 84 0b"
+        );
+
+        assert_eq!(
+            section_body(&output, CUSTOM_SECTION_ID, "inference.checked"),
+            b"\x11inference.checked\x01\x02\x02\x04"
+        );
+        assert_eq!(
+            function_names_of(&output),
+            [
+                (0, "obj_to_u128_lo64"),
+                (1, "obj_to_u128_hi64"),
+                (2, "helper"),
+                (3, "narrow"),
+                (4, "wide"),
+                (5, "narrow$val"),
+                (6, "wide$val"),
+            ]
+            .map(|(index, name)| (index, name.to_string()))
+        );
+        assert_eq!(check_wasm1(&output), Ok(()));
+    }
+
+    /// The result slot: two locals after the parameters, the slot's address as
+    /// the first argument, and one import, the constructor.
+    #[test]
+    fn a_128_bit_return_wrapper_body_is_the_measured_bytes() {
+        for (ty, field, wrap) in [
+            (
+                AbiType::U128,
+                "3",
+                "20 00 42 38 88 20 01 84 50 04 7e 20 00 42 08 86 42 0a 84 05 20 01 20 00 10 00 0b",
+            ),
+            (
+                AbiType::I128,
+                "6",
+                "20 00 42 37 87 20 01 85 20 00 42 3f 87 20 01 85 84 50 04 7e 20 00 42 08 86 42 0b \
+                 84 05 20 01 20 00 10 00 0b",
+            ),
+        ] {
+            let output = rewrite(
+                &wide_return_fixture().build(),
+                &[signature("make", Vec::new(), AbiReturn::Sret(ty))],
+                STELLAR_ENV_PROTOCOL,
+            )
+            .expect("rewrites");
+            assert_eq!(imported_fields(&output), [field]);
             assert_eq!(
-                rewrite(
-                    &fixture.build(),
-                    &[signature("wide", vec![AbiType::U32, ty], AbiReturn::Scalar(AbiType::U32))],
-                    STELLAR_ENV_PROTOCOL,
-                ),
-                Err(StellarAbiError::UnsupportedParameter {
-                    export: "wide".to_string(),
-                    position: 2,
-                    ty: rendered.to_string(),
-                })
+                hex(&bodies_of(&output)[1]),
+                format!(
+                    "01 02 7e 23 00 41 10 6b 24 00 23 00 10 01 \
+                     23 00 29 03 00 21 00 23 00 29 03 08 21 01 23 00 41 10 6a 24 00 {wrap} 0b"
+                )
             );
         }
     }
 
-    /// A 128-bit result travels through the hidden pointer a compound one
-    /// does, but it is a scalar outside the set rather than a compound, and
-    /// is refused as an unsupported return, never as a compound one.
+    /// Each import is there because a signature needs it. The parameter and the
+    /// return positions need different ones, and the two types share none.
     #[test]
-    fn a_128_bit_return_is_refused_as_unsupported_not_compound() {
-        for (ty, rendered) in [(AbiType::I128, "i128"), (AbiType::U128, "u128")] {
-            let fixture = Fixture {
-                types: vec![(vec![ValType::I32], Vec::new())],
-                functions: vec![0],
-                bodies: vec![vec![Instruction::End]],
-                exports: vec![("wide", ExportKind::Func, 0)],
-                ..Fixture::default()
-            };
+    fn a_contract_imports_only_what_its_signatures_need() {
+        let fixture = Fixture {
+            types: vec![(vec![ValType::I32, ValType::I64, ValType::I64], Vec::new())],
+            functions: vec![0],
+            bodies: vec![vec![Instruction::End]],
+            exports: vec![("convert", ExportKind::Func, 0)],
+            memory: true,
+            ..Fixture::default()
+        };
+        for (param, ret, expected) in [
+            (AbiType::U128, AbiType::U128, ["3", "4", "5"]),
+            (AbiType::U128, AbiType::I128, ["4", "5", "6"]),
+            (AbiType::I128, AbiType::U128, ["3", "7", "8"]),
+            (AbiType::I128, AbiType::I128, ["6", "7", "8"]),
+        ] {
+            let output = rewrite(
+                &fixture.build(),
+                &[signature("convert", vec![param], AbiReturn::Sret(ret))],
+                STELLAR_ENV_PROTOCOL,
+            )
+            .expect("rewrites");
+            assert_eq!(imported_fields(&output), expected);
+        }
+        let narrow = rewrite(&add_fixture().build(), &add_descriptor(), STELLAR_ENV_PROTOCOL)
+            .expect("rewrites");
+        assert!(sections(&narrow).iter().all(|(id, ..)| *id != IMPORT_SECTION_ID));
+    }
+
+    /// The host functions have the shapes of one- and two-parameter wrappers, so
+    /// they use the wrappers' type entries, and gain their own only when no
+    /// wrapper has that arity. The wrappers' entries come first either way.
+    #[test]
+    fn an_import_shares_a_type_entry_with_a_wrapper_of_its_arity() {
+        let i64s = |count: usize| {
+            (vec![wasmparser::ValType::I64; count], vec![wasmparser::ValType::I64])
+        };
+        let output = rewrite(
+            &wide_parameter_fixture().build(),
+            &wide_parameter_descriptor(AbiType::I128),
+            STELLAR_ENV_PROTOCOL,
+        )
+        .expect("rewrites");
+        assert_eq!(types_of(&output)[2..], [i64s(1), i64s(2)]);
+        assert_eq!(
+            imports_of(&output).iter().map(|(.., ty)| *ty).collect::<Vec<_>>(),
+            [2, 2]
+        );
+
+        let output = rewrite(
+            &wide_return_fixture().build(),
+            &[signature("make", Vec::new(), AbiReturn::Sret(AbiType::U128))],
+            STELLAR_ENV_PROTOCOL,
+        )
+        .expect("rewrites");
+        assert_eq!(types_of(&output)[1..], [i64s(0), i64s(2)]);
+        assert_eq!(imports_of(&output)[0].2, 2);
+    }
+
+    /// An import section with no entries is legal, passes the import refusal,
+    /// and would be a second one beside the one this pass writes.
+    #[test]
+    fn an_empty_import_section_gives_way_to_the_one_written_here() {
+        let built = wide_return_fixture().build();
+        let functions_start = Parser::new(0)
+            .parse_all(&built)
+            .find_map(|payload| match payload.expect("the fixture parses") {
+                Payload::FunctionSection(reader) => Some(reader.range().start - 2),
+                _ => None,
+            })
+            .expect("a function section");
+        let mut input = built[..functions_start].to_vec();
+        input.extend_from_slice(&[IMPORT_SECTION_ID, 1, 0]);
+        input.extend_from_slice(&built[functions_start..]);
+        assert_eq!(check_wasm1(&input), Ok(()));
+
+        let descriptor = [signature("make", Vec::new(), AbiReturn::Sret(AbiType::U128))];
+        assert_eq!(
+            rewrite(&input, &descriptor, STELLAR_ENV_PROTOCOL),
+            rewrite(&built, &descriptor, STELLAR_ENV_PROTOCOL)
+        );
+        assert!(rewrite(&built, &descriptor, STELLAR_ENV_PROTOCOL).is_ok());
+    }
+
+    #[test]
+    fn a_128_bit_return_without_a_stack_pointer_is_refused() {
+        let fixture = Fixture {
+            memory: false,
+            ..wide_return_fixture()
+        };
+        assert_eq!(
+            rewrite(
+                &fixture.build(),
+                &[signature("make", Vec::new(), AbiReturn::Sret(AbiType::I128))],
+                STELLAR_ENV_PROTOCOL,
+            ),
+            Err(StellarAbiError::NoResultSlot {
+                export: "make".to_string(),
+                ty: "i128".to_string(),
+            })
+        );
+    }
+
+    /// What may hold an index this pass cannot move is refused when indices
+    /// move, and copied when they do not.
+    #[test]
+    fn an_index_that_cannot_be_moved_is_refused_only_when_indices_move() {
+        // A custom section: its id, its size, its name, one byte of payload.
+        const FOREIGN_SECTION: &[u8] = b"\x00\x09\x07foreign\x00";
+        let element = Fixture {
+            element: true,
+            ..wide_parameter_fixture()
+        }
+        .build();
+        let mut foreign = wide_parameter_fixture().build();
+        foreign.extend_from_slice(FOREIGN_SECTION);
+
+        for (input, part) in [
+            (element, "the section with id 9"),
+            (foreign, "the custom section `foreign`"),
+        ] {
             assert_eq!(
                 rewrite(
-                    &fixture.build(),
-                    &[signature("wide", Vec::new(), AbiReturn::Sret(ty))],
+                    &input,
+                    &wide_parameter_descriptor(AbiType::U128),
+                    STELLAR_ENV_PROTOCOL
+                ),
+                Err(StellarAbiError::CannotRenumber {
+                    part: part.to_string()
+                })
+            );
+        }
+
+        let mut foreign = add_fixture().build();
+        foreign.extend_from_slice(FOREIGN_SECTION);
+        let output = rewrite(&foreign, &add_descriptor(), STELLAR_ENV_PROTOCOL).expect("rewrites");
+        assert_eq!(
+            section_body(&output, CUSTOM_SECTION_ID, "foreign"),
+            b"\x07foreign\x00"
+        );
+        let element = Fixture {
+            element: true,
+            ..add_fixture()
+        }
+        .build();
+        assert!(rewrite(&element, &add_descriptor(), STELLAR_ENV_PROTOCOL).is_ok());
+    }
+
+    /// A 128-bit value is two words on the way in and a pointer on the way out,
+    /// and a descriptor claiming one of a function shaped otherwise is caught.
+    #[test]
+    fn a_128_bit_descriptor_is_checked_against_the_module() {
+        for (params, ret, expected) in [
+            (vec![AbiType::U128], AbiReturn::Unit, "(i64, i64)"),
+            (Vec::new(), AbiReturn::Sret(AbiType::I128), "(i32)"),
+            (
+                vec![AbiType::Bool, AbiType::I128],
+                AbiReturn::Sret(AbiType::U128),
+                "(i32, i32, i64, i64)",
+            ),
+        ] {
+            assert_eq!(
+                rewrite(
+                    &add_fixture().build(),
+                    &[signature("add", params, ret)],
                     STELLAR_ENV_PROTOCOL,
                 ),
-                Err(StellarAbiError::UnsupportedReturn {
-                    export: "wide".to_string(),
-                    ty: rendered.to_string(),
+                Err(StellarAbiError::DescriptorDisagreesWithModule {
+                    export: "add".to_string(),
+                    expected: expected.to_string(),
+                    found: "(i32, i32) -> i32".to_string(),
                 })
             );
         }
@@ -3359,6 +3869,10 @@ mod tests {
                 export: EXPORT.to_string(),
                 ty: "Point".to_string(),
             },
+            StellarAbiError::NoResultSlot {
+                export: EXPORT.to_string(),
+                ty: "u128".to_string(),
+            },
             StellarAbiError::DescriptorDisagreesWithModule {
                 export: EXPORT.to_string(),
                 expected: "(i32)".to_string(),
@@ -3403,7 +3917,7 @@ mod tests {
             }
             .to_string(),
             "the export `transfer` takes `u64` at parameter 1; a contract method parameter must \
-             be `u32`, `i32` or `bool`"
+             be `u32`, `i32`, `u128`, `i128` or `bool`"
         );
         assert_eq!(
             StellarAbiError::ExportNameTooLong {
