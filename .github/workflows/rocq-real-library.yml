@@ -221,6 +221,29 @@ jobs:
             echo "checkout=true" >> "$GITHUB_OUTPUT"
           fi
 
+  # The selected-artifact job below builds with the tracked lockfile under
+  # `--locked`, so a manifest change that leaves the lockfile behind breaks it.
+  # That job runs only where a private runner is configured and approved; this
+  # one needs neither, so the pull request that staled the lockfile is the one
+  # that fails.
+  discharge-lockfile:
+    name: Discharge lockfile is current
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.1.3
+
+      - name: Resolve the workspace against the tracked lockfile
+        run: |
+          set -euo pipefail
+          cp ci/rocq-discharge.cargo-lock Cargo.lock
+          if ! cargo update --workspace --locked; then
+            echo "::error file=ci/rocq-discharge.cargo-lock::The lockfile no longer \
+          matches the manifests. To refresh it, copy it to Cargo.lock, run \
+          'cargo update --workspace', and copy the result back."
+            exit 1
+          fi
+
   # Capability discovery stays on a hosted runner. It never executes the
   # configured verifier adapter; it only makes absence visible. Pull-request
   # scheduling intentionally matches the existing real-library capability gate.
