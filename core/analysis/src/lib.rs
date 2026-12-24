@@ -107,8 +107,9 @@
 //!   (64 KB by default, less what constant data needs). Because A035 makes the
 //!   call graph acyclic, the worst-case usage is the maximum-weight root-to-leaf
 //!   path (node weight = that function's frame size). The estimator
-//!   over-approximates each frame to stay sound against codegen; see
-//!   [`rules::stack_depth`].
+//!   over-approximates each frame to stay sound against codegen. At the
+//!   Stellar target a method returning a 128-bit integer is charged the slot
+//!   its contract wrapper lends it. See [`rules::stack_depth`].
 //! - A058: The shadow stack and the constant data placed above it must fit the
 //!   memory's pages. Together with A036 this proves a program never needs more
 //!   linear memory than it declares; see [`rules::static_data_footprint`].
@@ -383,10 +384,11 @@ pub struct AnalysisOptions {
     pub layout: MemoryLayout,
     /// The runtime the build targets. A055 measures each function's parameter
     /// words against the limit that runtime sets, and is silent for a runtime
-    /// that sets none. Must name the target code generation builds for, or the
-    /// rule polices a runtime the artifact is not built for — refusing a program
-    /// that builds, or passing one the post-link check then refuses without a
-    /// source location.
+    /// that sets none. A036 charges the stack a Stellar contract's wrapper takes
+    /// for a 128-bit result. Must name the target code generation builds for, or
+    /// the rules police a runtime the artifact is not built for — refusing a
+    /// program that builds, or passing one that the post-link check then refuses
+    /// without a source location or that overflows its stack when it runs.
     pub target: TargetName,
     /// Which array accesses the build keeps a runtime bounds guard on. Under
     /// [`BoundsChecks::OmitProven`] a passing analysis carries the accesses it

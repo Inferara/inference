@@ -1,0 +1,9 @@
+// `u128` in both positions: echoed, so a value has to survive the trip in both
+// forms, and computed with, so the two words have to arrive in the right order.
+pub fn echo(value: u128) -> u128 {
+    return value;
+}
+
+pub fn add(a: u128, b: u128) -> u128 {
+    return a + b;
+}

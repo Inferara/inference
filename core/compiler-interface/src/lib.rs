@@ -1030,6 +1030,17 @@ pub const PAGE_SIZE: u32 = 65536;
 /// against the same grid code generation rounds every frame to.
 pub const FRAME_ALIGNMENT: u32 = 16;
 
+/// The bytes of shadow stack a Stellar contract's wrapper lends a method that
+/// returns a 128-bit integer, for the method to store its result in.
+///
+/// The wrapper takes them after analysis has measured the program and below
+/// nothing analysis can see, so the stack-depth rule charges them on that
+/// target. Both sides read this one number: a wrapper that took more than the
+/// rule charges would overflow a stack the rule had passed. A whole number of
+/// frames wide, so the stack pointer stays on the grid.
+pub const STELLAR_RESULT_SLOT_BYTES: u32 = 16;
+const _: () = assert!(STELLAR_RESULT_SLOT_BYTES.is_multiple_of(FRAME_ALIGNMENT));
+
 /// Which surface a layout request was written on, so a diagnostic can name the
 /// exact thing the user has to edit.
 ///

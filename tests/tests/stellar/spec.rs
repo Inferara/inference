@@ -103,11 +103,11 @@ struct Compiled {
     exports: Vec<ExportSignature>,
 }
 
-/// Every fixture of the case table in `contracts`, compiled: the fourteen
+/// Every fixture of the case table in `contracts`, compiled: the seventeen
 /// `MEASURED_ABI.md` counts, so every sweep over them proves it swept.
 fn compiled_fixtures() -> Vec<Compiled> {
     let compiled: Vec<Compiled> = fixture_names().into_iter().map(compiled).collect();
-    assert_eq!(compiled.len(), 14, "MEASURED_ABI.md says fourteen fixtures");
+    assert_eq!(compiled.len(), 17, "MEASURED_ABI.md says seventeen fixtures");
     compiled
 }
 
@@ -135,14 +135,14 @@ fn spec_type(fixture: &str, ty: &AbiType) -> ScSpecTypeDef {
         AbiType::Bool => ScSpecTypeDef::Bool,
         AbiType::U32 => ScSpecTypeDef::U32,
         AbiType::I32 => ScSpecTypeDef::I32,
+        AbiType::U128 => ScSpecTypeDef::U128,
+        AbiType::I128 => ScSpecTypeDef::I128,
         AbiType::I8
         | AbiType::U8
         | AbiType::I16
         | AbiType::U16
         | AbiType::I64
         | AbiType::U64
-        | AbiType::I128
-        | AbiType::U128
         | AbiType::Enum { .. }
         | AbiType::Struct { .. }
         | AbiType::Array { .. } => {
@@ -162,6 +162,8 @@ fn spec_outputs(fixture: &str, ret: &AbiReturn) -> Vec<ScSpecTypeDef> {
     match ret {
         AbiReturn::Unit => Vec::new(),
         AbiReturn::Scalar(ty) => vec![spec_type(fixture, ty)],
+        // Stored through a pointer inside the module, and one value outside it.
+        AbiReturn::Sret(ty @ (AbiType::U128 | AbiType::I128)) => vec![spec_type(fixture, ty)],
         AbiReturn::Sret(ty) => panic!("{fixture}: a compound return `{ty:?}` reached a contract"),
     }
 }

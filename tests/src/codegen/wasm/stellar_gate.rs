@@ -2,7 +2,7 @@
 //!
 //! A Stellar build's artifact is a contract, and a contract's method signature
 //! is narrower than an Inference function's: every parameter and every return
-//! has to fit in the host's tagged word without a host object behind it, and
+//! has to be a scalar the rewriter maps to one of the host's tagged words, and
 //! every parameter has to carry a name the contract spec can record, since a
 //! caller passes each argument as `--<name>` — a name that is not another
 //! parameter's, nor the second flag the CLI derives for another, its name in
@@ -74,6 +74,10 @@ mod stellar_gate_tests {
             "pub fn flag(b: bool) -> bool { return b; }",
             "pub fn mixed(a: u32, b: i32, c: bool) -> i32 { if c { return b; } return 0; }",
             "pub fn nothing(x: u32) { let _y: u32 = x; }",
+            "pub fn wide(x: u128) -> u128 { return x; }",
+            "pub fn signed_wide(x: i128) -> i128 { return x; }",
+            "pub fn mixed_wide(a: u32, b: i128, c: bool, d: u128) -> i128 {
+                 if c && d > a as u128 { return b; } return 0; }",
         ] {
             let wasm = accepted(source);
             assert!(!wasm.is_empty(), "no bytes for: {source}");
@@ -107,50 +111,10 @@ mod stellar_gate_tests {
         assert!(message.contains("issue #324"), "{message}");
     }
 
-    /// A 128-bit parameter on the contract surface is refused by the gate for
-    /// being 128 bits, not for being wider than the target's 32-bit scalars:
-    /// the gate names the function, the parameter and the declared type from
-    /// the export descriptor, points at #566, and never tells the 64-bit story
-    /// of issue #324. A module whose only export is such a function is not
-    /// reported as exporting nothing. With analysis run, as a real build runs
-    /// it, the outcome is the same.
-    #[test]
-    fn a_128_bit_parameter_is_refused_for_its_width() {
-        cov_mark::check!(wasm_codegen_stellar_gate_param_type);
-        for (source, parameter, declared) in [
-            ("pub fn f(x: u128) -> u32 { return 1; }", "parameter 1 'x'", "u128"),
-            ("pub fn f(x: i128) -> u32 { return 1; }", "parameter 1 'x'", "i128"),
-            ("pub fn f(a: u32, x: u128) -> u32 { return a; }", "parameter 2 'x'", "u128"),
-            ("pub fn f(_: i128) -> u32 { return 1; }", "parameter 1 is", "i128"),
-        ] {
-            let with_analysis =
-                codegen_with_target_mode(source, Target::Stellar, CompilationMode::Compile)
-                    .expect_err("a 128-bit export must be refused")
-                    .to_string();
-            for message in [refused(source), with_analysis] {
-                assert!(message.contains("exported function 'f'"), "{source}: {message}");
-                assert!(message.contains(parameter), "{source}: {message}");
-                assert!(
-                    message.contains(&format!("declared '{declared}'")),
-                    "{source}: {message}"
-                );
-                assert!(message.contains(WIDE_INTEGER_REASON), "{source}: {message}");
-                assert!(!message.contains("#324"), "{source}: {message}");
-                assert!(!message.contains("exports no function"), "{source}: {message}");
-            }
-        }
-    }
-
-    /// Why the gate refuses a 128-bit integer on the contract surface: the
-    /// words Inference passes, and the Soroban values they are not yet mapped
-    /// to. Soroban has 128-bit values, so this is not a platform limit.
-    const WIDE_INTEGER_REASON: &str = "Inference passes a 128-bit integer as its two raw 'i64' \
-         words, and returns one through a hidden pointer; mapping it to Soroban's 'U128' and \
-         'I128' values is not implemented yet — tracked under issue #566.";
-
     /// An array of 128-bit integers crosses the boundary by address, as every
     /// array does, so as a parameter or a result it meets the compound rule
-    /// of issue #324 like any other array, not the 128-bit refusal.
+    /// of issue #324 like any other array, although its elements are admissible
+    /// alone.
     #[test]
     fn an_array_of_128_bit_integers_is_refused_as_a_compound() {
         for (source, because) in [
@@ -175,14 +139,13 @@ mod stellar_gate_tests {
                 assert!(message.contains("exported function 'f'"), "{source}: {message}");
                 assert!(message.contains(because), "{source}: {message}");
                 assert!(message.contains("issue #324"), "{source}: {message}");
-                assert!(!message.contains(WIDE_INTEGER_REASON), "{source}: {message}");
             }
         }
     }
 
     /// The descriptor names a struct without its fields, so a struct holding a
     /// 128-bit integer is described, and as a result it meets the compound
-    /// rule of issue #324 like any other struct, not the 128-bit refusal.
+    /// rule of issue #324 like any other struct.
     #[test]
     fn a_struct_result_holding_a_128_bit_integer_is_refused_as_a_compound() {
         let source = "struct P { a: u32; b: i128; }\n\
@@ -198,84 +161,6 @@ mod stellar_gate_tests {
                 "{message}"
             );
             assert!(message.contains("issue #324"), "{message}");
-            assert!(!message.contains(WIDE_INTEGER_REASON), "{message}");
-        }
-    }
-
-    /// A 128-bit result is returned through a hidden pointer, as a compound one
-    /// is, but the gate refuses it for its width: the refusal names the
-    /// declared type and points at #566, never at the compound rule of issue
-    /// #324.
-    #[test]
-    fn a_128_bit_result_is_refused_by_the_gate_for_its_width() {
-        cov_mark::check!(wasm_codegen_stellar_gate_wide_integer_return);
-        for (source, ty) in [
-            ("pub fn f() -> u128 { return 1; }", "u128"),
-            ("pub fn f() -> i128 { return 1; }", "i128"),
-        ] {
-            let with_analysis =
-                codegen_with_target_mode(source, Target::Stellar, CompilationMode::Compile)
-                    .expect_err("a 128-bit result must be refused")
-                    .to_string();
-            for message in [refused(source), with_analysis] {
-                assert!(message.contains("exported function 'f'"), "{source}: {message}");
-                assert!(
-                    message.contains(&format!("because it returns '{ty}'. ")),
-                    "{source}: {message}"
-                );
-                assert!(message.contains(WIDE_INTEGER_REASON), "{source}: {message}");
-                assert!(!message.contains("#324"), "{source}: {message}");
-            }
-        }
-    }
-
-    /// The whole refusal for a 128-bit parameter and a 128-bit result, word
-    /// for word, at both types: the function, the part of the signature and
-    /// its declared type, the scalar set, the 128-bit reason and the way out.
-    /// A result is refused by its own mark, a parameter by the parameter one,
-    /// and a 128-bit parameter is reported ahead of a 128-bit result.
-    #[test]
-    fn a_128_bit_refusal_reads_in_full() {
-        let tail = "This target currently carries only the scalar set: an exported parameter \
-                    is 'u32', 'i32' or 'bool', and an exported return is one of those or unit. \
-                    Inference passes a 128-bit integer as its two raw 'i64' words, and returns \
-                    one through a hidden pointer; mapping it to Soroban's 'U128' and 'I128' \
-                    values is not implemented yet — tracked under issue #566. If the function \
-                    is not meant to be a contract method, remove 'pub': only an entry-file \
-                    top-level 'pub fn' is exported.";
-        for ty in ["u128", "i128"] {
-            let parameter = format!("pub fn deposit(owner: u32, amount: {ty}) -> bool {{ return true; }}");
-            let message = {
-                cov_mark::check!(wasm_codegen_stellar_gate_param_type);
-                refused(&parameter)
-            };
-            assert_eq!(
-                message,
-                format!(
-                    "Stellar target: exported function 'deposit' cannot be a contract method \
-                     because parameter 2 'amount' is declared '{ty}'. {tail}"
-                )
-            );
-
-            let result = format!("pub fn balance(owner: u32) -> {ty} {{ return 7; }}");
-            let message = {
-                cov_mark::check!(wasm_codegen_stellar_gate_wide_integer_return);
-                cov_mark::check_count!(wasm_codegen_stellar_gate_compound_return, 0);
-                refused(&result)
-            };
-            assert_eq!(
-                message,
-                format!(
-                    "Stellar target: exported function 'balance' cannot be a contract method \
-                     because it returns '{ty}'. {tail}"
-                )
-            );
-
-            let both = format!("pub fn swap(x: {ty}) -> {ty} {{ return x; }}");
-            assert!(
-                refused(&both).contains(&format!("because parameter 1 'x' is declared '{ty}'. ")),
-                "{both}"
-            );
         }
     }
 
@@ -292,7 +177,6 @@ mod stellar_gate_tests {
             );
             let wasm = {
                 cov_mark::check!(wasm_codegen_emit_wide_result_call);
-                cov_mark::check_count!(wasm_codegen_stellar_gate_wide_integer_return, 0);
                 accepted(&source)
             };
             assert!(!wasm.is_empty(), "{source}");

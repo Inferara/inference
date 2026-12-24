@@ -705,6 +705,12 @@ A function that calls a function returning a `u128` or `i128`, or applies a
 32 when it divides — and A036 counts it, so such a function has a frame even
 when it declares no array or struct.
 
+At the `stellar` target a method returning a `u128` or `i128` is called through a
+wrapper that is added after code generation and lends it 16 bytes of stack for
+the result. A036 counts those as a frame ahead of the method's, named
+`contract wrapper of <method>` (see
+[Compilation Targets](compilation_targets.md#stellar)).
+
 The suggested layout is computed by `MemoryLayout` itself, so it is never one
 the build would refuse, and following it clears the finding. A036's frame
 sizes are upper bounds of the frames code generation allocates, so a

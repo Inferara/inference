@@ -1,0 +1,35 @@
+// 128-bit integers beside every other type a method may take, and every way a
+// contract that imports host functions can name one of its own: a method and a
+// private function called from a method, a frame of the method's own beside the
+// slot its result comes back through, and a constant in the data segment.
+const FEES: [u128; 3] = [1, 72057594037927936, 340282366920938463463374607431768211455];
+
+fn magnitude(value: i128) -> i128 {
+    if value < 0 { return -value; }
+    return value;
+}
+
+pub fn settle(count: u32, owed: i128, credit: bool, limit: u128) -> i128 {
+    let steps: [i128; 2] = [owed, count as i128];
+    let total: i128 = magnitude(steps[0]) + steps[1];
+    if total as u128 > limit { return 0; }
+    if credit { return -total; }
+    return total;
+}
+
+pub fn within(total: u128, limit: u32) -> bool {
+    return total <= limit as u128;
+}
+
+pub fn widen(value: i32) -> i128 {
+    return settle(0, value as i128, false, FEES[2]);
+}
+
+pub fn fee(index: u32) -> u128 {
+    if index >= 3 { return 0; }
+    return FEES[index];
+}
+
+pub fn narrow(value: u32) -> u32 {
+    return value;
+}

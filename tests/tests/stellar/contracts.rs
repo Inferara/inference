@@ -31,45 +31,55 @@
 //! body disagree.
 
 use inference_tests::corpus::{
-    codegen_for_target, compile_for_stellar, test_data_path, wasm_for_target,
+    codegen_for_target, compile_for_stellar, compile_for_stellar_with_stack_no_analysis,
+    test_data_path, wasm_for_target,
 };
 use inference_wasm_codegen::Target;
-use soroban_env_host::Val;
+use soroban_env_host::{Host, Val};
 use wasmparser::ExternalKind;
 
 use crate::support::{
     Decoded, bool_val, call, decode, describe, fn_call_events, host, i32_val, session, u32_val,
     upload, void_val,
 };
+use crate::wide_wrappers::{Wide, i128_values, read, u128_values};
 
 /// One argument to a contract method, in the source's own terms.
 ///
 /// The two sides encode it differently — a tagged 64-bit word for the host, a
-/// plain `i32` for the default build — which is exactly the difference under
-/// test, so the case table names the source value and each side encodes it.
+/// plain `i32` or a pair of `i64` words for the default build — which is exactly
+/// the difference under test, so the case table names the source value and each
+/// side encodes it.
 #[derive(Clone, Copy, Debug)]
 enum Arg {
     U32(u32),
     I32(i32),
     Bool(bool),
+    Wide(Wide),
 }
 
 impl Arg {
     /// The tagged word a contract caller passes.
-    fn as_val(self) -> Val {
+    fn as_val(self, host: &Host) -> Val {
         match self {
             Self::U32(v) => u32_val(v),
             Self::I32(v) => i32_val(v),
             Self::Bool(v) => bool_val(v),
+            Self::Wide(v) => v.val(host),
         }
     }
 
-    /// The plain value an ordinary WebAssembly caller passes.
-    fn as_core(self) -> wasmtime::Val {
+    /// The plain values an ordinary WebAssembly caller passes: one, or the low
+    /// and the high word of a 128-bit integer.
+    fn as_core(self) -> Vec<wasmtime::Val> {
         match self {
-            Self::U32(v) => wasmtime::Val::I32(v.cast_signed()),
-            Self::I32(v) => wasmtime::Val::I32(v),
-            Self::Bool(v) => wasmtime::Val::I32(i32::from(v)),
+            Self::U32(v) => vec![wasmtime::Val::I32(v.cast_signed())],
+            Self::I32(v) => vec![wasmtime::Val::I32(v)],
+            Self::Bool(v) => vec![wasmtime::Val::I32(i32::from(v))],
+            Self::Wide(v) => {
+                let (lo, hi) = v.words();
+                [lo, hi].map(|word| wasmtime::Val::I64(word.cast_signed())).to_vec()
+            }
         }
     }
 }
@@ -80,17 +90,42 @@ enum Answer {
     U32(u32),
     I32(i32),
     Bool(bool),
+    Wide(Wide),
     Void,
 }
 
 impl Answer {
+    /// Reads the word a contract returned.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a word no contract method answers with, and on a 128-bit value
+    /// in the other of its two forms than the one the host itself gives it.
+    fn read_val(host: &Host, returned: Val) -> Self {
+        match decode(returned) {
+            Decoded::U32(v) => Self::U32(v),
+            Decoded::I32(v) => Self::I32(v),
+            Decoded::Bool(v) => Self::Bool(v),
+            Decoded::Void => Self::Void,
+            Decoded::Other { .. } => {
+                let (form, value) = read(host, returned);
+                assert_eq!(form, value.canonical_form(), "{value:?} came back as {form:?}");
+                Self::Wide(value)
+            }
+            Decoded::Malformed { tag, body } => {
+                panic!("the contract returned a malformed word: tag {tag}, body {body:#x}")
+            }
+        }
+    }
+
     /// Reads a plain WebAssembly result list as the type this answer names.
     ///
     /// # Panics
     ///
     /// Panics if the result list does not have the shape the declared return
     /// type calls for — no results for a `()` (or omitted) return type, one
-    /// `i32` otherwise.
+    /// `i32` otherwise. A 128-bit result is not in the list at all; see
+    /// [`default_target_answers`].
     fn read_from(self, results: &[wasmtime::Val]) -> Self {
         if matches!(self, Self::Void) {
             assert!(results.is_empty(), "a unit method returned {results:?}");
@@ -103,19 +138,8 @@ impl Answer {
             Self::U32(_) => Self::U32(raw.cast_unsigned()),
             Self::I32(_) => Self::I32(*raw),
             Self::Bool(_) => Self::Bool(*raw != 0),
+            Self::Wide(_) => panic!("a 128-bit result is stored, not returned"),
             Self::Void => unreachable!("the unit case returned above"),
-        }
-    }
-}
-
-impl From<Decoded> for Answer {
-    fn from(decoded: Decoded) -> Self {
-        match decoded {
-            Decoded::U32(v) => Self::U32(v),
-            Decoded::I32(v) => Self::I32(v),
-            Decoded::Bool(v) => Self::Bool(v),
-            Decoded::Void => Self::Void,
-            other => panic!("the contract returned a word outside the scalar set: {other:?}"),
         }
     }
 }
@@ -138,7 +162,9 @@ struct Case {
 /// negative integer there is, two methods in one contract, the widest method
 /// the host will dispatch to, a body that needs linear memory, a private
 /// function sitting ahead of the exported ones, `main` beside another
-/// method, and a method reading a module constant from the data segment.
+/// method, a method reading a module constant from the data segment, and the
+/// 128-bit integers alone and beside everything else. Their boundary values are
+/// swept by [`both_builds_echo_every_128_bit_boundary_value`].
 const CASES: &[Case] = &[
     Case {
         fixture: "params_only",
@@ -275,6 +301,103 @@ const CASES: &[Case] = &[
         args: &[Arg::U32(9)],
         expect: Answer::U32(9),
     },
+    Case {
+        fixture: "wide_u128",
+        method: "echo",
+        args: &[Arg::Wide(Wide::U(u128::MAX))],
+        expect: Answer::Wide(Wide::U(u128::MAX)),
+    },
+    // Both arguments are small and the sum is not.
+    Case {
+        fixture: "wide_u128",
+        method: "add",
+        args: &[Arg::Wide(Wide::U((1 << 56) - 1)), Arg::Wide(Wide::U(1))],
+        expect: Answer::Wide(Wide::U(1 << 56)),
+    },
+    // A carry out of the low word.
+    Case {
+        fixture: "wide_u128",
+        method: "add",
+        args: &[Arg::Wide(Wide::U(1 << 64)), Arg::Wide(Wide::U(u64::MAX as u128))],
+        expect: Answer::Wide(Wide::U((2 << 64) - 1)),
+    },
+    Case {
+        fixture: "wide_i128",
+        method: "echo",
+        args: &[Arg::Wide(Wide::I(i128::MIN))],
+        expect: Answer::Wide(Wide::I(i128::MIN)),
+    },
+    Case {
+        fixture: "wide_i128",
+        method: "difference",
+        args: &[Arg::Wide(Wide::I(5)), Arg::Wide(Wide::I(12))],
+        expect: Answer::Wide(Wide::I(-7)),
+    },
+    // Two objects whose difference is small.
+    Case {
+        fixture: "wide_i128",
+        method: "difference",
+        args: &[Arg::Wide(Wide::I(i128::MIN + 3)), Arg::Wide(Wide::I(i128::MIN))],
+        expect: Answer::Wide(Wide::I(3)),
+    },
+    Case {
+        fixture: "wide_mixed",
+        method: "settle",
+        args: &[
+            Arg::U32(7),
+            Arg::Wide(Wide::I(-(1 << 90))),
+            Arg::Bool(true),
+            Arg::Wide(Wide::U(1 << 100)),
+        ],
+        expect: Answer::Wide(Wide::I(-(1 << 90) - 7)),
+    },
+    Case {
+        fixture: "wide_mixed",
+        method: "settle",
+        args: &[
+            Arg::U32(7),
+            Arg::Wide(Wide::I(1 << 90)),
+            Arg::Bool(false),
+            Arg::Wide(Wide::U(1000)),
+        ],
+        expect: Answer::Wide(Wide::I(0)),
+    },
+    Case {
+        fixture: "wide_mixed",
+        method: "within",
+        args: &[Arg::Wide(Wide::U(41)), Arg::U32(41)],
+        expect: Answer::Bool(true),
+    },
+    Case {
+        fixture: "wide_mixed",
+        method: "within",
+        args: &[Arg::Wide(Wide::U((1 << 64) + 41)), Arg::U32(41)],
+        expect: Answer::Bool(false),
+    },
+    Case {
+        fixture: "wide_mixed",
+        method: "widen",
+        args: &[Arg::I32(-9)],
+        expect: Answer::Wide(Wide::I(9)),
+    },
+    Case {
+        fixture: "wide_mixed",
+        method: "fee",
+        args: &[Arg::U32(1)],
+        expect: Answer::Wide(Wide::U(1 << 56)),
+    },
+    Case {
+        fixture: "wide_mixed",
+        method: "fee",
+        args: &[Arg::U32(2)],
+        expect: Answer::Wide(Wide::U(u128::MAX)),
+    },
+    Case {
+        fixture: "wide_mixed",
+        method: "narrow",
+        args: &[Arg::U32(9)],
+        expect: Answer::U32(9),
+    },
 ];
 
 /// Thirty-two arguments, the most the host will dispatch, each distinct so a
@@ -390,17 +513,22 @@ fn stellar_answers(source: &str, cases: &[&Case]) -> Vec<Answer> {
     cases
         .iter()
         .map(|case| {
-            let args: Vec<Val> = case.args.iter().map(|arg| arg.as_val()).collect();
+            let args: Vec<Val> = case.args.iter().map(|arg| arg.as_val(&host)).collect();
             let returned = call(&host, contract, case.method, &args).unwrap_or_else(|e| {
                 panic!("{}::{} was refused: {}", case.fixture, case.method, describe(&e))
             });
-            Answer::from(decode(returned))
+            Answer::read_val(&host, returned)
         })
         .collect()
 }
 
 /// Compiles `source` for the default target and answers each case under
 /// `wasmtime`, the in-process tier the rest of this repository executes with.
+///
+/// A 128-bit result comes back the way an ordinary embedder receives it: the
+/// caller passes the address of sixteen bytes ahead of the arguments and reads
+/// the low word, then the high one. The bottom of the memory serves, being the
+/// far end of a stack none of these fixtures fills.
 fn default_target_answers(source: &str, cases: &[&Case]) -> Vec<Answer> {
     let wasm = wasm_for_target(source, Target::Wasm32);
     let engine = wasmtime::Engine::default();
@@ -414,12 +542,30 @@ fn default_target_answers(source: &str, cases: &[&Case]) -> Vec<Answer> {
             let func = instance
                 .get_func(&mut store, case.method)
                 .unwrap_or_else(|| panic!("the default build exports no `{}`", case.method));
-            let args: Vec<wasmtime::Val> = case.args.iter().map(|arg| arg.as_core()).collect();
+            let mut args: Vec<wasmtime::Val> =
+                case.args.iter().flat_map(|arg| arg.as_core()).collect();
+            if let Answer::Wide(_) = case.expect {
+                args.insert(0, wasmtime::Val::I32(0));
+            }
             let mut results = vec![wasmtime::Val::I32(0); func.ty(&store).results().len()];
             func.call(&mut store, &args, &mut results).unwrap_or_else(|e| {
                 panic!("{}::{} trapped under wasmtime: {e}", case.fixture, case.method)
             });
-            case.expect.read_from(&results)
+            let Answer::Wide(expected) = case.expect else {
+                return case.expect.read_from(&results);
+            };
+            assert!(results.is_empty(), "a 128-bit result was also returned: {results:?}");
+            let mut stored = [0; 16];
+            instance
+                .get_memory(&mut store, "memory")
+                .expect("a module returning a 128-bit integer exports its memory")
+                .read(&store, 0, &mut stored)
+                .expect("sixteen bytes at the bottom of the memory");
+            let bits = u128::from_le_bytes(stored);
+            Answer::Wide(match expected {
+                Wide::U(_) => Wide::U(bits),
+                Wide::I(_) => Wide::I(bits.cast_signed()),
+            })
         })
         .collect()
 }
@@ -459,6 +605,98 @@ fn the_default_build_and_the_stellar_build_agree_on_every_fixture() {
             );
         }
     }
+}
+
+/// Zero, both sides of the small form's edge, both sides of every word edge, the
+/// ends of the range and negative values, through a compiled contract and
+/// through the default build. The contract is also given each small value as a
+/// host object, which a caller may send, and has to answer with the small form.
+#[test]
+fn both_builds_echo_every_128_bit_boundary_value() {
+    for (fixture, values) in [("wide_u128", u128_values()), ("wide_i128", i128_values())] {
+        let source = fixture_source(fixture);
+        let wasm = compile_for_stellar(&source);
+        let _guard = session();
+        let host = host();
+        let contract = upload(&host, &wasm).expect("the compiled contract uploads");
+        for value in values {
+            for argument in [value.val(&host), value.object(&host)] {
+                let returned = call(&host, contract, "echo", &[argument])
+                    .unwrap_or_else(|e| panic!("{value:?} was refused: {}", describe(&e)));
+                assert_eq!(Answer::read_val(&host, returned), Answer::Wide(value));
+            }
+            let args: &'static [Arg] = Box::leak(Box::new([Arg::Wide(value)]));
+            let case = Case { fixture, method: "echo", args, expect: Answer::Wide(value) };
+            assert_eq!(default_target_answers(&source, &[&case]), [Answer::Wide(value)]);
+        }
+    }
+}
+
+/// A contract imports the host functions its signatures need and no other, and
+/// one with no 128-bit integer in a signature imports nothing. `u128` inside a
+/// body is not a signature.
+#[test]
+fn a_compiled_contract_imports_only_the_conversions_it_calls() {
+    let imports = |source: &str| -> Vec<(String, String)> {
+        let wasm = compile_for_stellar(source);
+        wasmparser::Parser::new(0)
+            .parse_all(&wasm)
+            .filter_map(|payload| match payload.expect("the compiled contract parses") {
+                wasmparser::Payload::ImportSection(section) => Some(section),
+                _ => None,
+            })
+            .flat_map(wasmparser::ImportSectionReader::into_imports)
+            .map(|import| {
+                let import = import.expect("a readable import entry");
+                (import.module.to_owned(), import.name.to_owned())
+            })
+            .collect()
+    };
+    let int = |fields: &[&str]| -> Vec<(String, String)> {
+        fields.iter().map(|field| ("i".to_owned(), (*field).to_owned())).collect()
+    };
+    assert_eq!(imports(&fixture_source("wide_u128")), int(&["3", "4", "5"]));
+    assert_eq!(imports(&fixture_source("wide_i128")), int(&["6", "7", "8"]));
+    // `u128` in both positions, `i128` in both.
+    assert_eq!(
+        imports(&fixture_source("wide_mixed")),
+        int(&["3", "4", "5", "6", "7", "8"])
+    );
+    assert_eq!(imports("pub fn f(x: u128) -> bool { return x > 1; }"), int(&["4", "5"]));
+    assert_eq!(imports("pub fn f(x: i32) -> i128 { return x as i128; }"), int(&["6"]));
+    assert_eq!(
+        imports("pub fn f(x: u32) -> bool { return (x as u128) * 3 > 7; }"),
+        int(&[])
+    );
+    for fixture in fixture_names().into_iter().filter(|name| !name.starts_with("wide_")) {
+        assert_eq!(imports(&fixture_source(fixture)), int(&[]), "{fixture}");
+    }
+}
+
+/// The sixteen bytes a wrapper takes for a 128-bit result are stack the
+/// program itself never uses, so analysis has to know about them. This method's
+/// frame fills a 16-byte stack: with 16 bytes more the contract answers, and
+/// without them the frame lands below address zero and the call traps.
+/// `the_wrapper_of_a_128_bit_result_is_charged_at_stellar` holds analysis to
+/// refusing the second build.
+#[test]
+fn a_128_bit_result_needs_sixteen_bytes_of_stack_beyond_the_methods_frame() {
+    let source = "pub fn f(index: i32) -> u128 { \
+                  let table: [u8; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9]; \
+                  if index < 0 || index >= 9 { return 0; } \
+                  return table[index] as u128; }";
+    let answer = |stack_size: u32| {
+        let wasm = compile_for_stellar_with_stack_no_analysis(source, stack_size);
+        let _guard = session();
+        let host = host();
+        let contract = upload(&host, &wasm).expect("the compiled contract uploads");
+        call(&host, contract, "f", &[i32_val(8)])
+            .map(|returned| Answer::read_val(&host, returned))
+            .map_err(|e| describe(&e))
+    };
+    assert_eq!(answer(32), Ok(Answer::Wide(Wide::U(9))));
+    let refusal = answer(16).expect_err("the frame has no room under the result slot");
+    assert!(refusal.contains("WasmVm"), "{refusal}");
 }
 
 /// A fixture nobody invokes measures nothing. The directory and the case table
@@ -524,13 +762,13 @@ fn every_exported_method_is_invoked_by_a_case() {
 fn the_measured_record_states_the_counts_this_table_holds() {
     assert_eq!(
         by_fixture().len(),
-        14,
-        "MEASURED_ABI.md says fourteen fixtures"
+        17,
+        "MEASURED_ABI.md says seventeen fixtures"
     );
     assert_eq!(
         CASES.len(),
-        25,
-        "MEASURED_ABI.md says twenty-five invocations"
+        39,
+        "MEASURED_ABI.md says thirty-nine invocations"
     );
 }
 
@@ -539,8 +777,9 @@ fn the_measured_record_states_the_counts_this_table_holds() {
 ///
 /// A contract carrying linear memory is the shape the compiler produces for any
 /// program holding a compound value, and it is the shape the export retarget
-/// has to carry non-function entries through. Every other fixture here is
-/// scalar all the way down and its export section holds nothing but functions.
+/// has to carry non-function entries through. The `wide_` fixtures have it too,
+/// for their results; every other fixture's export section holds nothing but
+/// functions.
 #[test]
 fn the_memory_fixture_deploys_with_linear_memory_and_its_two_exports() {
     let with_memory = Shape::of(&compile_for_stellar(&fixture_source("array_local")));
@@ -616,7 +855,7 @@ fn an_argument_with_the_wrong_tag_traps() {
 
     let control = call(&host, contract, "identity", &[u32_val(7)])
         .expect("the same method accepts a correctly tagged argument");
-    assert_eq!(Answer::from(decode(control)), Answer::U32(7));
+    assert_eq!(Answer::read_val(&host, control), Answer::U32(7));
 
     // A well-formed `Val` of the wrong type, and the one every uninitialized
     // slot decodes to: the two ways a caller gets the tag wrong.
@@ -641,7 +880,7 @@ fn a_call_with_the_wrong_number_of_arguments_is_refused() {
 
     let control = call(&host, contract, "add", &[u32_val(2), u32_val(40)])
         .expect("the same method accepts the arity it declares");
-    assert_eq!(Answer::from(decode(control)), Answer::U32(42));
+    assert_eq!(Answer::read_val(&host, control), Answer::U32(42));
 
     for args in [vec![u32_val(2)], vec![u32_val(2), u32_val(40), u32_val(1)]] {
         let err = call(&host, contract, "add", &args)
@@ -686,7 +925,7 @@ fn a_boolean_argument_with_a_nonzero_body_is_refused_on_both_routes_into_a_contr
     let before_control = fn_call_events(&host);
     let control = call(&host, contract, "negate", &[bool_val(true)])
         .expect("the same method accepts a clean boolean");
-    assert_eq!(Answer::from(decode(control)), Answer::Bool(false));
+    assert_eq!(Answer::read_val(&host, control), Answer::Bool(false));
     let after_control = fn_call_events(&host);
     assert_eq!(
         after_control,

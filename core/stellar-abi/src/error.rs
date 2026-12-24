@@ -73,7 +73,7 @@ pub enum StellarAbiError {
     /// A parameter type outside the scalar set.
     #[error(
         "the export `{export}` takes `{ty}` at parameter {position}; a contract method parameter \
-         must be `u32`, `i32` or `bool`"
+         must be `u32`, `i32`, `u128`, `i128` or `bool`"
     )]
     UnsupportedParameter {
         export: String,
@@ -90,7 +90,7 @@ pub enum StellarAbiError {
     /// A return type outside the scalar set.
     #[error(
         "the export `{export}` returns `{ty}`; a contract method must return `u32`, `i32`, \
-         `bool` or nothing"
+         `u128`, `i128`, `bool` or nothing"
     )]
     UnsupportedReturn { export: String, ty: String },
 
@@ -190,7 +190,34 @@ pub enum StellarAbiError {
         found: String,
     },
 
-    /// A surviving import. Every host function a contract may import is a
+    /// A 128-bit return from a module exporting no `__stack_pointer`.
+    ///
+    /// The result comes back through a pointer the wrapper supplies, into
+    /// memory it takes off the shadow stack. Code generation exports that
+    /// global for every module with a memory, and a function returning through
+    /// a pointer needs a memory, so only a hand-built module lacks one.
+    #[error(
+        "the export `{export}` returns `{ty}` through a pointer into linear memory, and the \
+         module exports no `__stack_pointer` global to take that memory from"
+    )]
+    NoResultSlot { export: String, ty: String },
+
+    /// Something that may hold a function index this pass cannot move, in a
+    /// contract whose functions have to move.
+    ///
+    /// A 128-bit integer in a signature makes the contract import host
+    /// functions, and imported functions come first in the index space. An
+    /// index left behind would still resolve, to the wrong function, so the
+    /// module is refused instead. Nothing the toolchain builds earns this.
+    #[error(
+        "{part} may name a function by its index, and this pass does not know how to update it; \
+         a contract with a `u128` or `i128` in a method's signature imports host functions, \
+         which moves every function index"
+    )]
+    CannotRenumber { part: String },
+
+    /// A surviving import, which the program declared: the wrappers' own are
+    /// added after this check. Every host function a program may name is a
     /// separate design question, and the convention behind them all is unbound
     /// at this target.
     #[error(

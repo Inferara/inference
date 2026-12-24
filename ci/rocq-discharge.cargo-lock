@@ -2503,6 +2503,7 @@ dependencies = [
 name = "inference-stellar-abi"
 version = "0.0.6"
 dependencies = [
+ "inference-compiler-interface",
  "inference-target-conformance",
  "inference-wasm-codegen",
  "thiserror 2.0.20",

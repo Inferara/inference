@@ -27,8 +27,8 @@ use soroban_env_host::xdr::{
 };
 use soroban_env_host::{AddressObject, Env, EnvBase, Host, HostError, Symbol, TryFromVal, Val};
 use wasm_encoder::{
-    CodeSection, ConstExpr, CustomSection, DataSection, ExportKind, ExportSection, Function,
-    GlobalSection, GlobalType, MemorySection, MemoryType, Module, TypeSection, ValType,
+    CodeSection, ConstExpr, CustomSection, DataSection, EntityType, ExportKind, ExportSection,
+    Function, GlobalSection, GlobalType, ImportSection, MemorySection, MemoryType, Module, TypeSection, ValType,
 };
 
 /// Serializes host sessions across the test binary's threads.
@@ -320,15 +320,25 @@ struct MemoryDef {
     data: Option<(u32, Vec<u8>)>,
 }
 
+/// One host function a hand-assembled module imports.
+struct ImportDef {
+    module: String,
+    field: String,
+    params: Vec<ValType>,
+    results: Vec<ValType>,
+}
+
 /// A hand-assembled contract module.
 ///
-/// Section order follows the binary format (type, global, export, code, then
+/// Section order follows the binary format (type, import, global, export, code, then
 /// custom); the host imposes no placement rule on custom sections and real
 /// artifacts put them last. The custom sections go in the order the rewriter
 /// writes them: the contract spec, the contract metadata, and the environment
 /// metadata last.
 pub struct ContractModule {
+    imports: Vec<ImportDef>,
     funcs: Vec<FuncDef>,
+    stack_pointer: Option<i32>,
     globals: Vec<(String, i64, bool)>,
     memory: Option<MemoryDef>,
     spec: Option<Vec<u8>>,
@@ -355,7 +365,9 @@ impl ContractModule {
     #[must_use]
     pub fn without_meta() -> Self {
         Self {
+            imports: Vec::new(),
             funcs: Vec::new(),
+            stack_pointer: None,
             globals: Vec::new(),
             memory: None,
             spec: None,
@@ -367,6 +379,35 @@ impl ContractModule {
     #[must_use]
     pub fn func(mut self, func: FuncDef) -> Self {
         self.funcs.push(func);
+        self
+    }
+
+    /// Imports a host function by its two-level name.
+    ///
+    /// WebAssembly numbers imported functions before defined ones, so the first
+    /// import is function 0 and every [`FuncDef`] sits past the last import.
+    #[must_use]
+    pub fn import(
+        mut self,
+        module: &str,
+        field: &str,
+        params: Vec<ValType>,
+        results: Vec<ValType>,
+    ) -> Self {
+        self.imports.push(ImportDef {
+            module: module.to_owned(),
+            field: field.to_owned(),
+            params,
+            results,
+        });
+        self
+    }
+
+    /// Declares the mutable `i32` shadow-stack global the compiler emits beside
+    /// a linear memory, as global 0, exported as `__stack_pointer`.
+    #[must_use]
+    pub fn stack_pointer(mut self, init: i32) -> Self {
+        self.stack_pointer = Some(init);
         self
     }
 
@@ -421,15 +462,30 @@ impl ContractModule {
     pub fn finish(self) -> Vec<u8> {
         let mut module = Module::new();
 
+        let import_count = u32::try_from(self.imports.len()).expect("import count fits in u32");
+        let stack_globals = u32::from(self.stack_pointer.is_some());
+
         let mut types = TypeSection::new();
+        for import in &self.imports {
+            types.ty().function(import.params.iter().copied(), import.results.iter().copied());
+        }
         for func in &self.funcs {
             types.ty().function(func.params.iter().copied(), func.results.iter().copied());
         }
         module.section(&types);
 
+        if !self.imports.is_empty() {
+            let mut section = ImportSection::new();
+            for (type_index, import) in (0..).zip(&self.imports) {
+                section.import(&import.module, &import.field, EntityType::Function(type_index));
+            }
+            module.section(&section);
+        }
+
         let mut functions = wasm_encoder::FunctionSection::new();
         for (idx, _) in self.funcs.iter().enumerate() {
-            functions.function(u32::try_from(idx).expect("type count fits in u32"));
+            functions
+                .function(import_count + u32::try_from(idx).expect("type count fits in u32"));
         }
         module.section(&functions);
 
@@ -445,8 +501,14 @@ impl ContractModule {
             module.section(&section);
         }
 
-        if !self.globals.is_empty() {
+        if self.stack_pointer.is_some() || !self.globals.is_empty() {
             let mut section = GlobalSection::new();
+            if let Some(init) = self.stack_pointer {
+                section.global(
+                    GlobalType { val_type: ValType::I32, mutable: true, shared: false },
+                    &ConstExpr::i32_const(init),
+                );
+            }
             for (_, init, mutable) in &self.globals {
                 section.global(
                     GlobalType { val_type: ValType::I64, mutable: *mutable, shared: false },
@@ -462,7 +524,7 @@ impl ContractModule {
                 exports.export(
                     name,
                     ExportKind::Func,
-                    u32::try_from(idx).expect("function count fits in u32"),
+                    import_count + u32::try_from(idx).expect("function count fits in u32"),
                 );
             }
         }
@@ -470,8 +532,11 @@ impl ContractModule {
             exports.export(
                 name,
                 ExportKind::Global,
-                u32::try_from(idx).expect("global count fits in u32"),
+                stack_globals + u32::try_from(idx).expect("global count fits in u32"),
             );
+        }
+        if self.stack_pointer.is_some() {
+            exports.export("__stack_pointer", ExportKind::Global, 0);
         }
         if let Some(memory) = &self.memory {
             exports.export(&memory.export_as, ExportKind::Memory, 0);

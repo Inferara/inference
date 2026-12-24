@@ -65,7 +65,7 @@ crate::rule! {
             })
             .collect();
         items.sort_by_key(|item| std::cmp::Reverse(item.bytes));
-        let chain_bytes = deepest_chain(ctx).map_or(0, |chain| chain.total());
+        let chain_bytes = deepest_chain(ctx, options.target).map_or(0, |chain| chain.total());
         vec![LabeledDiagnostic::new(
             anchor.module_path.clone(),
             AnalysisDiagnostic::StaticDataExceedsMemory {
