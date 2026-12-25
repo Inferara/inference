@@ -39,7 +39,8 @@
 //! ## The no-return rule
 //!
 //! One rule, two clauses, both fatal: a planned function must declare **no
-//! return type** and contain **no `return` statement**.
+//! return type** and contain **no `return` statement**. `-> ()` is the omitted
+//! return type written out, and is accepted as one.
 //!
 //! - A declared compound result would introduce the sret parameter that breaks
 //!   the slot arithmetic above.
@@ -63,7 +64,7 @@
 //! of code generation, never scraped out of one backend by another.
 
 use inference_ast::ids::{DefId, ExprId};
-use inference_ast::nodes::{BlockKind, Def};
+use inference_ast::nodes::{BlockKind, Def, SimpleTypeKind, TypeNode};
 use rustc_hash::FxHashMap;
 
 use crate::EmittableFunctions;
@@ -232,7 +233,13 @@ pub(crate) fn reachability_plans<'a>(
         };
         let function = arena[*name].name.clone();
         let kind = super::quantifier_word(body_kind);
-        if returns.is_some() {
+        // `-> ()` declares what an omitted return type does: no result, no sret
+        // parameter, no slot shift. Only a type that carries a value is the
+        // offense, the predicate analysis rule A007 draws the same line with.
+        let declares_a_value = returns.is_some_and(|type_id| {
+            !matches!(arena[type_id].kind, TypeNode::Simple(SimpleTypeKind::Unit))
+        });
+        if declares_a_value {
             cov_mark::hit!(wasm_codegen_reach_declared_return_rejected);
             return Err(CodegenError::ReachabilitySpecReturns {
                 spec: entry.spec_name.clone(),
@@ -404,6 +411,19 @@ mod tests {
                 && msg.contains("declares a return type"),
             "the declared-type clause must name the function, spec, kind, and offense: {msg}"
         );
+    }
+
+    /// `-> ()` is an omitted return type: the function is planned exactly as
+    /// its no-arrow spelling is, under `exists` and under `unique` (#477).
+    #[test]
+    fn a_unit_return_type_is_planned_as_an_omitted_one() {
+        for word in ["exists", "unique"] {
+            let body = "{ let n: i32 = @; assert(n == x); }";
+            let parens = planned(&format!("spec S {{ fn f(x: i32) -> () {word} {body} }}"));
+            let omitted = planned(&format!("spec S {{ fn f(x: i32) {word} {body} }}"));
+            assert_eq!(parens, omitted, "{word}");
+            assert_eq!(parens, vec![(1, vec![0, 1])], "{word}");
+        }
     }
 
     #[test]
