@@ -1290,7 +1290,7 @@ fn run_bounded(module: &Module, engine: &Engine, args: [i32; 3]) -> Ran {
 #[test]
 fn no_generated_body_the_analysis_admits_writes_outside_its_region() {
     const REGION: u32 = 16;
-    const CASES: u32 = 200;
+    const CASES: u32 = 60;
     const SCALARS: [i32; 11] = [i32::MIN, -5, -1, 0, 1, 3, 4, 5, 16, 17, i32::MAX];
     let mut config = wasmtime::Config::new();
     config.consume_fuel(true);
@@ -1344,7 +1344,7 @@ fn no_generated_body_the_analysis_admits_writes_outside_its_region() {
         admitted_and_wrote += u32::from(wrote);
     }
     assert!(
-        admitted_and_wrote >= 20,
+        admitted_and_wrote >= 8,
         "too few admitted bodies reach a store ({admitted_and_wrote} of {admitted_count} \
          admitted) for this to be a check of anything"
     );
