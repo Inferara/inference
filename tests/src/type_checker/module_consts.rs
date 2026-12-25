@@ -648,6 +648,35 @@ fn a_constant_built_from_constants_shares_their_values() {
     assert_eq!(value_of(&source, "A30").byte_size(), 1 << 31);
 }
 
+/// The same holds for structs, whose size is the sum of their fields': each
+/// constant of the chain is measured from the two it names, not by walking the
+/// billions of fields beneath them, so the chain is checked in the time its
+/// source takes and the first link past the largest memory is the one refused
+/// (#528).
+#[test]
+fn a_struct_constant_built_from_constants_is_measured_once() {
+    let mut source = String::from("struct S0 { a: bool; }\nconst A0: S0 = S0 { a: true };\n");
+    for level in 1..=40 {
+        let below = level - 1;
+        source.push_str(&format!(
+            "struct S{level} {{ a: S{below}; b: S{below}; }}\n\
+             const A{level}: S{level} = S{level} {{ a: A{below}, b: A{below} }};\n"
+        ));
+    }
+    let failures: Vec<(String, ConstEvalFailure)> = errors(&source)
+        .into_iter()
+        .filter_map(|e| match e {
+            TypeCheckError::ConstEvaluationFailed { name, reason, .. } => Some((name, reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failures.first(),
+        Some(&("A33".to_string(), ConstEvalFailure::TooLarge { bytes: 1 << 33 })),
+        "{failures:?}"
+    );
+}
+
 /// Constants are computed dependencies first, so a long chain declared with
 /// each constant ahead of the one it reads is no deeper to evaluate than the
 /// same chain declared in order (#528).
