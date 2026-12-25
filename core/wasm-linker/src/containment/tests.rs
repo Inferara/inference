@@ -29,9 +29,11 @@ fn analyze(wat: &str, regions: &[Option<u32>]) -> Result<EntryGuard, String> {
     let closure: Vec<u32> = (0..module.local_funcs.len() as u32)
         .map(|i| base + i)
         .collect();
-    verify_containment(&module, &closure, root, Some(regions)).map_err(|e| match e {
-        ContainmentError::Escape(reason) => reason,
-        ContainmentError::Link(e) => format!("link error: {e}"),
+    verify_containment(&module, &closure, root, Some(regions), &FramedSites::new()).map_err(|e| {
+        match e {
+            ContainmentError::Escape(reason) => reason,
+            ContainmentError::Link(e) => format!("link error: {e}"),
+        }
     })
 }
 
@@ -1058,10 +1060,12 @@ fn the_committed_rustc_pointer_walk_is_guarded_by_its_length() {
     let module = ParsedModule::parse(&bytes).expect("parse");
     let root = module.exported_func_index("sum_n").expect("exports sum_n");
     let verdict = |regions: &[Option<u32>]| {
-        verify_containment(&module, &[root], root, Some(regions)).map_err(|e| match e {
-            ContainmentError::Escape(reason) => reason,
-            ContainmentError::Link(e) => format!("link error: {e}"),
-        })
+        verify_containment(&module, &[root], root, Some(regions), &FramedSites::new()).map_err(
+            |e| match e {
+                ContainmentError::Escape(reason) => reason,
+                ContainmentError::Link(e) => format!("link error: {e}"),
+            },
+        )
     };
     assert_eq!(
         verdict(&[Some(16), None]),

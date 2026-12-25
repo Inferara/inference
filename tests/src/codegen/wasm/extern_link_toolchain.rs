@@ -99,7 +99,7 @@ mod extern_link_toolchain_tests {
         // The checked write-set mode, the same one `infc` uses. The artifact's
         // exports are read-only, so every declaration below leaves its parameters
         // unannotated and the merge must confirm the foreign bodies record no
-        // store at all — which is the acceptance criterion a *foreign* toolchain
+        // store outside their own frames — which is the acceptance criterion a *foreign* toolchain
         // artifact has to meet before a caller may skip a defensive copy.
         let linked = link_with_warnings(output.wasm(), &external_bytes, Some(&externals.contracts))
             .expect("the merge succeeds");

@@ -60,6 +60,17 @@
 //!   and the counter's exit test bounds the pointer through the tie. This is
 //!   the loop `rustc` emits for `while i < n { total += *p.offset(i) }`.
 //!
+//! ## The closure's own stack frames
+//!
+//! A library function with a frame addresses it through `__stack_pointer`,
+//! which is no parameter and has no declared region. Those accesses are not
+//! this module's to judge: [`crate::provenance`] proves each one stays inside
+//! a frame of the closure and reports the operands it admitted that way
+//! ([`FramedSites`]). They are skipped here, and every other access is held to
+//! the declared regions as if the function had no frame. A value read back
+//! from a frame is unknown, so a caller's pointer spilled and reloaded is
+//! refused rather than trusted.
+//!
 //! ## Length parameters and the entry guard
 //!
 //! `sum_n(p: [i32; 16], n: i32)` reads `p[0..n)`. No analysis can show that
@@ -112,7 +123,9 @@ use inf_wasmparser::{BinaryReader, BlockType, FunctionBody, MemArg, Operator, Va
 
 use crate::LinkError;
 use crate::parse::ParsedModule;
-use crate::provenance::{MAX_ANALYSIS_DEPTH, collect_operators, count_and_cap_locals, type_sig};
+use crate::provenance::{
+    FramedSites, MAX_ANALYSIS_DEPTH, collect_operators, count_and_cap_locals, type_sig,
+};
 
 /// The inclusive signed range a scalar root parameter must lie in for the
 /// closure to stay inside its declared regions.
@@ -1306,6 +1319,12 @@ struct Attempt<'m> {
     /// remembered as verified; the settled body is walked once more for that.
     settling: u32,
     call_stack: Vec<u32>,
+    /// The operands [`crate::provenance`] proved stay inside the closure's
+    /// own stack frames. No parameter's region is asked to hold them.
+    framed: &'m FramedSites,
+    /// The operator being stepped, and whether the operand being checked is
+    /// the source address of a `memory.copy`: the key into `framed`.
+    site: (usize, bool),
     /// Regions open right now, summed over the whole call stack.
     nesting: usize,
     verified: std::collections::HashSet<(u32, Vec<Val>, Syms)>,
@@ -1426,7 +1445,7 @@ impl Attempt<'_> {
         syms: &Syms,
         func: u32,
     ) {
-        if self.settling > 0 {
+        if self.settling > 0 || self.framed.contains(&(func, self.site.0, self.site.1)) {
             return;
         }
         let Some(param) = addr.base else {
@@ -1821,6 +1840,7 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                 }
                 _ => {
                     if reachable {
+                        self.attempt.site = (i, false);
                         match self.step(op, &mut state, &mut branch_acc)? {
                             Step::Continue => {}
                             Step::Unreachable => reachable = false,
@@ -2145,6 +2165,7 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                     &state.syms,
                     func,
                 );
+                self.attempt.site.1 = true;
                 self.attempt.check_access(
                     "the source of a `memory.copy`",
                     src,
@@ -2793,6 +2814,7 @@ pub(crate) fn verify_containment(
     func_indices: &[u32],
     root: u32,
     regions: Option<&[Option<u32>]>,
+    framed: &FramedSites,
 ) -> Result<EntryGuard, ContainmentError> {
     let (regions, no_grant): (&[Option<u32>], _) = match regions {
         Some(regions) => (
@@ -2850,6 +2872,8 @@ pub(crate) fn verify_containment(
                 hints: Vec::new(),
                 soft_hints: Vec::new(),
                 call_stack: Vec::new(),
+                framed,
+                site: (0, false),
                 nesting: 0,
                 verified: std::collections::HashSet::new(),
                 no_grant,

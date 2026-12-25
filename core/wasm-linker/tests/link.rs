@@ -11,6 +11,7 @@ use inference_wasm_linker::{
     link as raw_link, link_with_options as raw_link_with_options,
     link_with_warnings as raw_link_with_warnings,
 };
+use std::collections::BTreeMap;
 
 /// Assembles a `.wasm` binary from WAT source, panicking with the WAT on error.
 fn wasm(wat: &str) -> Vec<u8> {
@@ -8612,6 +8613,7 @@ fn link_under(
         None,
         &LinkOptions {
             external_specs: policy,
+            entry_stack_reserves: BTreeMap::new(),
         },
     )
 }
