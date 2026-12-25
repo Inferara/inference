@@ -36,8 +36,10 @@ mod bounds_elision_tests {
 
     /// Inputs every exported parameter is tried at: the bounds of the small
     /// arrays the programs index, the neighbours of each, and the extremes a
-    /// sign or width confusion would produce.
-    const EDGES: [i64; 24] = [
+    /// sign or width confusion would produce. The `i64` extremes matter most as
+    /// the high word of a 128-bit value, where they set or clear its top bit
+    /// alone.
+    const EDGES: [i64; 26] = [
         0,
         1,
         2,
@@ -62,7 +64,16 @@ mod bounds_elision_tests {
         i32::MAX as i64,
         i32::MIN as i64,
         u32::MAX as i64,
+        i64::MAX,
+        i64::MIN,
     ];
+
+    /// What two parameters at a time are tried at, with every other one zero,
+    /// when there are too many for the full cross. A 128-bit parameter is two
+    /// `i64` ones, low word first, so this gives each one a small value, and a
+    /// small low word under a high word that puts the value far out of range,
+    /// while the other parameters stay in range.
+    const PAIRED_EDGES: [i64; 6] = [0, 1, 3, 4, -1, i64::MIN];
 
     /// Pseudo-random inputs per function on top of the edge values, from a fixed
     /// seed so a failure reproduces.
@@ -228,7 +239,8 @@ mod bounds_elision_tests {
     }
 
     /// The argument vectors `export` is called with: every edge value in every
-    /// position the arity allows cheaply, then pseudo-random vectors.
+    /// position the arity allows cheaply, [`PAIRED_EDGES`] in every two positions
+    /// past that, then pseudo-random vectors.
     fn inputs(params: &[ValType], seed: u64) -> Vec<Vec<Val>> {
         let mut inputs = Vec::new();
         match params.len() {
@@ -244,6 +256,19 @@ mod bounds_elision_tests {
             _ => {
                 for &v in &EDGES {
                     inputs.push(params.iter().map(|ty| arg(ty, v)).collect());
+                }
+                for second in 1..params.len() {
+                    for first in 0..second {
+                        for &a in &PAIRED_EDGES {
+                            for &b in &PAIRED_EDGES {
+                                let mut args: Vec<Val> =
+                                    params.iter().map(|ty| arg(ty, 0)).collect();
+                                args[first] = arg(&params[first], a);
+                                args[second] = arg(&params[second], b);
+                                inputs.push(args);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -358,7 +383,8 @@ mod bounds_elision_tests {
     }
 
     /// One program for each source of fact the analysis proves an index from,
-    /// so each is exercised by execution and not only by the rule's own tests.
+    /// so each is exercised by execution and not only by the rule's own tests, and
+    /// the common ones again on a 128-bit value.
     const PROGRAMS: &[(&str, &str)] = &[
         (
             "binary search",
@@ -439,6 +465,56 @@ mod bounds_elision_tests {
             "pub fn f(x: i32) -> i32 { const K: i32 = 2; let mut a: [i32; 4] = [1, 2, 3, 4]; \
              a[K] = x; return a[K] + a[1 + 2]; }",
         ),
+        (
+            "128-bit guard",
+            "pub fn f(x: u128) -> i32 { let mut a: [i32; 4] = [1, 2, 3, 4]; \
+             let mut r: i32 = -1; if x < 4 { a[x as u32] = 10 + a[x as u32]; \
+             r = a[x as u32]; } return r; }",
+        ),
+        (
+            "128-bit remainder",
+            "pub fn f(n: u128) -> i32 { let a: [i32; 8] = [1, 2, 3, 4, 5, 6, 7, 8]; \
+             if n < 8 { return -1; } return a[(n % 8) as u32]; }",
+        ),
+        (
+            "128-bit mask",
+            "pub fn f(n: u128) -> i32 { let a: [i32; 8] = [1, 2, 3, 4, 5, 6, 7, 8]; \
+             if n < 8 { return -1; } return a[(n & 7) as u32]; }",
+        ),
+        (
+            "128-bit shift",
+            "pub fn f(n: u128) -> i32 { let a: [i32; 8] = [1, 2, 3, 4, 5, 6, 7, 8]; \
+             if n < 8 { return -1; } return a[(n >> 125) as u32]; }",
+        ),
+        (
+            "128-bit counting loop",
+            "pub fn f(n: u128) -> i32 { let a: [i32; 4] = [2, 3, 4, 5]; let mut s: i32 = -1; \
+             let mut i: u128 = 0; loop i < 4 { if i >= n { break; } s = s + a[i as u32]; \
+             i = i + 1; } return s; }",
+        ),
+        (
+            "128-bit signed value under both bounds",
+            "pub fn f(x: i128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+             if x >= 0 && x < 4 { r = a[x as i32]; } return r; }",
+        ),
+        (
+            "128-bit parameters, two of them",
+            "pub fn f(x: u128, y: i128) -> i32 { let g: [[i32; 3]; 2] = [[1, 2, 3], [4, 5, 6]]; \
+             let mut r: i32 = -1; if x < 2 && y >= 0 && y < 3 { r = g[x as u32][y as i32]; } \
+             return r; }",
+        ),
+        (
+            "128-bit sum that wraps back into range",
+            "pub fn f(x: u128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+             if x >= 10 { let j: u128 = wrapping(x + 1); if j < 4 { r = a[j as u32]; } } \
+             return r; }",
+        ),
+        (
+            "128-bit product that wraps back into range",
+            "pub fn f(x: u128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+             if x >= 10 { let j: u128 = wrapping(x * 2); if j < 4 { r = a[j as u32]; } } \
+             return r; }",
+        ),
     ];
 
     /// `0, 1, …, 255`, spelled into the programs that index a `[i32; 256]`, so
@@ -466,6 +542,76 @@ mod bounds_elision_tests {
             "an elided guard would have fired:\n{}",
             divergences.join("\n")
         );
+    }
+
+    /// The inputs reach the accesses of every 128-bit program and also take the
+    /// path around them: each returns `-1` on that path, and something positive
+    /// built from the elements it read on the other.
+    ///
+    /// Agreement between the builds says nothing about an access no input
+    /// reaches, and most of these programs index only when the high word of their
+    /// parameter is zero.
+    #[test]
+    fn the_128_bit_programs_run_on_both_sides_of_their_guards() {
+        let engine = engine();
+        let linker = linker(&engine, &[]);
+        let mut programs = 0;
+        for (name, source) in PROGRAMS {
+            if !name.starts_with("128-bit") {
+                continue;
+            }
+            programs += 1;
+            let builds = builds(source)
+                .unwrap_or_else(|| panic!("{name}: must compile and elide at least one guard"));
+            let module = Module::new(&engine, &builds.elided).expect("the elided build is valid");
+            let mut running = Running::new(&engine, &linker, &module);
+            let params: Vec<ValType> = running
+                .instance
+                .get_func(&mut running.store, "f")
+                .expect("`f` is exported")
+                .ty(&running.store)
+                .params()
+                .collect();
+            let (mut around, mut through) = (0, 0);
+            for args in inputs(&params, 1) {
+                let observed = running
+                    .call("f", &args, &[ValType::I32])
+                    .unwrap_or_else(|| panic!("{name}: `f({args:?})` finishes"));
+                match observed.outcome {
+                    Outcome::Returned(values) if values == [-1] => around += 1,
+                    Outcome::Returned(values) if values[0] > 0 => through += 1,
+                    other => panic!("{name}: `f({args:?})` gave {other:?}"),
+                }
+            }
+            assert!(through > 0, "{name}: no input reaches an access");
+            assert!(around > 0, "{name}: every input reaches an access");
+        }
+        assert_eq!(programs, 9, "a 128-bit program was added or renamed");
+    }
+
+    /// Two 128-bit parameters are four `i64` ones. Each is tried in range while
+    /// the other is, and again with a high word that alone puts it out of range.
+    #[test]
+    fn two_128_bit_parameters_are_tried_with_each_high_word_set_and_clear() {
+        let params = [ValType::I64, ValType::I64, ValType::I64, ValType::I64];
+        let tried: Vec<Vec<i64>> = inputs(&params, 1)
+            .iter()
+            .map(|args| args.iter().map(scalar).collect())
+            .collect();
+        for expected in [
+            [1, 0, 3, 0],
+            [3, 0, 0, 0],
+            [0, 0, 3, 0],
+            [3, 1, 0, 0],
+            [0, 0, 3, 1],
+            [3, i64::MIN, 0, 0],
+            [0, 0, 3, -1],
+        ] {
+            assert!(
+                tried.iter().any(|args| args[..] == expected),
+                "{expected:?} is not tried"
+            );
+        }
     }
 
     /// An index produced by an `external fn` is bounded by its declared type
