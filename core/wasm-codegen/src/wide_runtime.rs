@@ -51,11 +51,6 @@ use wasm_encoder::{BlockType, Function, Instruction, MemArg, ValType};
 
 use crate::memory::MEMORY_INDEX;
 
-/// The prefix of every name a routine carries in the `name` section. A
-/// function of the program may not be named with it, so a routine can never
-/// share its name with one.
-pub(crate) const RESERVED_PREFIX: &str = "__inf_";
-
 /// One synthesized 128-bit routine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WideRoutine {
@@ -143,7 +138,9 @@ impl WideRoutine {
         }
     }
 
-    /// The routine's name in the `name` section.
+    /// The routine's name in the `name` section. It starts with
+    /// [`inference_fn_key::RESERVED_ROUTINE_PREFIX`], so no function of the
+    /// program shares it.
     #[must_use = "the name is what the `name` section records"]
     pub(crate) fn name(self) -> &'static str {
         match self {

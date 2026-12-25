@@ -120,7 +120,7 @@ Typed AST (TypedContext)
    linked external shares the program's linear memory and, having declared that it may
    store through the address it is handed, would reach the caller's own memory. A
    declaration marking nothing `mut` links only against a merged body that records no
-   store at all, so a receiver reaching only such declarations is read in place. A
+   store outside its own stack frames, so a receiver reaching only such declarations is read in place. A
    receiver that does neither is read directly through the pointer, whether it is written
    `self` or `mut self`. Methods are never exported as WASM
    exports regardless of Inference visibility.

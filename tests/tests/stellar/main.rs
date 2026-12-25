@@ -3,7 +3,7 @@
 //! against the same host, wasmi configuration and validation a Stellar
 //! validator runs.
 //!
-//! Six things live here. `envelope` pins what the host accepts and refuses of
+//! Seven things live here. `envelope` pins what the host accepts and refuses of
 //! a module's *shape* — the mandatory metadata section, the declared protocol,
 //! floats, multi-value, an exported mutable global, and the two tooling
 //! sections it never reads. `wrappers` measures the `Val` marshalling
@@ -22,6 +22,8 @@
 //! second flag the `stellar` CLI derives for each parameter, which both gates
 //! refuse a method's names to collide with, equal to the `heck` conversion the
 //! CLI runs, and the gates' verdicts equal to what the CLI measurably did.
+//! `linked_library` invokes contracts that link a library with stack frames,
+//! which run on one stack with the program's and the wrappers' frames.
 //!
 //! The host is a dev-dependency and this is an integration binary, so neither
 //! `cargo build` nor `cargo clippy` without `--all-targets` compiles any of it.
@@ -29,6 +31,7 @@
 mod cli_flags;
 mod contracts;
 mod envelope;
+mod linked_library;
 mod spec;
 mod support;
 mod wide_wrappers;
