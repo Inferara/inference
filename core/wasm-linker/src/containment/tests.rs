@@ -1120,3 +1120,232 @@ fn an_access_through_a_scalar_gated_from_both_sides_is_rejected() {
     );
     rejected(&wat, &[None, None]);
 }
+
+// ===========================================================================
+// Generated bodies
+// ===========================================================================
+
+/// A small deterministic generator of function bodies over
+/// `(param $p i32) (param $a i32) (param $b i32) (local $x i32) (local $y i32)`.
+struct Gen(u64);
+
+impl Gen {
+    fn next(&mut self, n: u64) -> u64 {
+        // SplitMix64: well mixed, and the same on every platform.
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % n
+    }
+
+    fn konst(&mut self) -> i64 {
+        const POOL: [i64; 14] = [0, 1, 2, 3, 4, 5, 8, 12, 15, 16, 17, -1, -4, 64];
+        POOL[self.next(POOL.len() as u64) as usize]
+    }
+
+    fn int(&mut self, depth: u32) -> String {
+        let leaf = depth == 0 || self.next(3) == 0;
+        if leaf {
+            return match self.next(3) {
+                0 => format!("(i32.const {})", self.konst()),
+                _ => format!("(local.get {})", 1 + self.next(4)),
+            };
+        }
+        let (a, b) = (self.int(depth - 1), self.int(depth - 1));
+        match self.next(8) {
+            0 | 1 => format!("(i32.add {a} {b})"),
+            2 => format!("(i32.sub {a} {b})"),
+            3 => format!("(i32.shl {a} (i32.const {}))", self.next(4)),
+            4 => format!("(i32.mul {a} (i32.const {}))", self.konst()),
+            5 => format!(
+                "(i32.and {a} (i32.const {}))",
+                [3, 7, 15, 12][self.next(4) as usize]
+            ),
+            6 => format!("(i32.shr_u {a} (i32.const {}))", self.next(4)),
+            _ => {
+                let c = self.cond(depth - 1);
+                format!("(select {a} {b} {c})")
+            }
+        }
+    }
+
+    fn cond(&mut self, depth: u32) -> String {
+        let (a, b) = (self.int(depth), self.int(depth));
+        let op =
+            ["lt_s", "lt_u", "ge_s", "ge_u", "gt_s", "le_u", "eq", "ne"][self.next(8) as usize];
+        if self.next(8) == 0 {
+            format!("(i32.eqz {a})")
+        } else {
+            format!("(i32.{op} {a} {b})")
+        }
+    }
+
+    fn addr(&mut self) -> String {
+        let p = if self.next(4) == 0 {
+            "(local.get 5)"
+        } else {
+            "(local.get 0)"
+        };
+        match self.next(5) {
+            0 => p.to_string(),
+            1 => format!("(i32.add {p} (i32.const {}))", self.konst()),
+            2 => format!("(i32.add {p} (i32.shl {} (i32.const 2)))", self.int(1)),
+            _ => format!("(i32.add {p} {})", self.int(2)),
+        }
+    }
+
+    fn stmts(&mut self, depth: u32, out: &mut String) {
+        for _ in 0..1 + self.next(4) {
+            match self.next(if depth == 0 { 5 } else { 9 }) {
+                0 | 1 => {
+                    let (width, addr) = (
+                        ["store", "store8", "store16"][self.next(3) as usize],
+                        self.addr(),
+                    );
+                    out.push_str(&format!("(i32.{width} {addr} (i32.const -1))\n"));
+                }
+                2 => out.push_str(&format!(
+                    "(local.set {} {})\n",
+                    1 + self.next(4),
+                    self.int(2)
+                )),
+                3 => {
+                    // Step a local, or the walking pointer, by a constant.
+                    let l = [0, 3, 4, 5, 1][self.next(5) as usize];
+                    let d = [1, 4, -1, 8][self.next(4) as usize];
+                    out.push_str(&format!(
+                        "(local.set {l} (i32.add (local.get {l}) (i32.const {d})))\n"
+                    ));
+                }
+                4 => out.push_str(&format!("(if {} (then return))\n", self.cond(1))),
+                5 | 6 => {
+                    out.push_str(&format!("(if {} (then\n", self.cond(1)));
+                    self.stmts(depth - 1, out);
+                    out.push_str(") (else\n");
+                    self.stmts(depth - 1, out);
+                    out.push_str("))\n");
+                }
+                _ => {
+                    out.push_str(&format!("(block (loop (br_if 1 {})\n", self.cond(1)));
+                    self.stmts(depth - 1, out);
+                    out.push_str("(br 0)))\n");
+                }
+            }
+        }
+    }
+
+    fn body(&mut self) -> String {
+        let mut out = String::from("(local i32 i32 i32)\n(local.set 5 (local.get 0))\n");
+        self.stmts(2, &mut out);
+        out
+    }
+}
+
+/// What one run of a generated body did.
+enum Ran {
+    /// Returned; the offsets left non-zero.
+    Wrote(Vec<usize>),
+    /// Addressed outside linear memory.
+    OutOfMemory,
+    /// Trapped otherwise, or ran out of fuel.
+    Stopped,
+}
+
+fn run_bounded(module: &Module, engine: &Engine, args: [i32; 3]) -> Ran {
+    let mut store = Store::new(engine, ());
+    store.set_fuel(20_000).expect("fuel is enabled");
+    let instance = Instance::new(&mut store, module, &[]).expect("instantiates");
+    let f = instance
+        .get_typed_func::<(i32, i32, i32), ()>(&mut store, "f")
+        .expect("exports f");
+    match f.call(&mut store, (args[0], args[1], args[2])) {
+        Ok(()) => {
+            let memory = instance.get_memory(&mut store, "mem").expect("exports mem");
+            Ran::Wrote(
+                memory
+                    .data(&store)
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &b)| b != 0)
+                    .map(|(i, _)| i)
+                    .collect(),
+            )
+        }
+        Err(e) => match e.downcast_ref::<wasmtime::Trap>() {
+            Some(wasmtime::Trap::MemoryOutOfBounds) => Ran::OutOfMemory,
+            _ => Ran::Stopped,
+        },
+    }
+}
+
+/// The analysis is only as good as the bodies someone thought to write for it.
+/// This runs it over bodies nobody wrote: every one it admits is executed
+/// across the arguments its guard allows, and must not write a byte outside
+/// the sixteen it was granted, nor address outside the memory at all.
+///
+/// It is a soundness check only. A generated body the analysis rejects says
+/// nothing; the count of admitted bodies with a reachable store is asserted so
+/// that the check cannot pass by admitting nothing interesting.
+#[test]
+fn no_generated_body_the_analysis_admits_writes_outside_its_region() {
+    const REGION: u32 = 16;
+    const CASES: u32 = 200;
+    const SCALARS: [i32; 11] = [i32::MIN, -5, -1, 0, 1, 3, 4, 5, 16, 17, i32::MAX];
+    let mut config = wasmtime::Config::new();
+    config.consume_fuel(true);
+    let engine = Engine::new(&config).expect("engine");
+
+    let mut generator = Gen(0x420);
+    let (mut admitted_count, mut admitted_and_wrote) = (0u32, 0u32);
+    for case in 0..CASES {
+        // One page, not the sixteen the hand-written fixtures use: every run
+        // scans the whole memory for what it wrote.
+        let wat = format!(
+            r#"(module (memory (export "mem") 1)
+                 (func (export "f") (param i32 i32 i32)
+                   {}))"#,
+            generator.body()
+        );
+        let Ok(found) = analyze(&wat, &[Some(REGION), None, None]) else {
+            continue;
+        };
+        admitted_count += 1;
+        let allowed = |param: u32, value: i32| {
+            found
+                .params
+                .iter()
+                .filter(|g| g.param == param)
+                .all(|g| g.min.is_none_or(|m| value >= m) && g.max.is_none_or(|m| value <= m))
+        };
+        let compiled = Module::new(&engine, &wat).expect("fixture compiles");
+        let mut wrote = false;
+        for a in SCALARS.into_iter().filter(|&a| allowed(1, a)) {
+            for b in SCALARS.into_iter().filter(|&b| allowed(2, b)) {
+                match run_bounded(&compiled, &engine, [BASE, a, b]) {
+                    Ran::Stopped => {}
+                    Ran::OutOfMemory => panic!(
+                        "case {case} was admitted under {found:?} and addressed outside memory \
+                         for a={a}, b={b}:\n{wat}"
+                    ),
+                    Ran::Wrote(offsets) => {
+                        wrote |= !offsets.is_empty();
+                        let (start, end) = (BASE as usize, (BASE as u32 + REGION) as usize);
+                        if let Some(bad) = offsets.iter().find(|&&o| o < start || o >= end) {
+                            panic!(
+                                "case {case} was admitted under {found:?} and wrote offset {bad} \
+                                 (region {start}..{end}) for a={a}, b={b}:\n{wat}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        admitted_and_wrote += u32::from(wrote);
+    }
+    assert!(
+        admitted_and_wrote >= 20,
+        "too few admitted bodies reach a store ({admitted_and_wrote} of {admitted_count} \
+         admitted) for this to be a check of anything"
+    );
+}
