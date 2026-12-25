@@ -191,14 +191,16 @@ use inference::wasm_link::{
     ResolvedExternals, SearchPath,
 };
 use inference::{
-    AnalysisOptions, ExternKind, ExternalSpecPolicy, HOST_SEGMENT, LinkOptions,
-    analyze_with_options, link_resolved, parse_project, type_check, wasm_to_v,
+    AnalysisOptions, ExternKind, ExternalSpecPolicy, FrameRefusal, HOST_SEGMENT, LinkError,
+    LinkOptions, analyze_with_options, link_resolved, parse_project, type_check, wasm_to_v,
 };
+use inference_compiler_interface::STELLAR_RESULT_SLOT_BYTES;
 use inference_wasm_codegen::{
     EmitFeatures, MemoryImport, MemoryLayout, MemoryLayoutSource, MemoryRequest,
 };
 use parser::{Cli, CliMode};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::{self},
@@ -537,6 +539,67 @@ fn stellar_summary(exports: &[inference_wasm_codegen::ExportSignature], size: us
         "Stellar contract: {methods}; env protocol {}; {size} bytes",
         inference_stellar_abi::STELLAR_ENV_PROTOCOL,
     )
+}
+
+/// The stack each exported function's caller has already taken when `target`'s
+/// artifact runs, by export name, for the linker to charge.
+///
+/// Only a Stellar contract has any: the wrapper around a method returning a
+/// 128-bit integer lends it a result slot, and it is added after the link. The
+/// figure is the one analysis rule A036 charges the program's own frames with.
+fn entry_stack_reserves(
+    target: inference_wasm_codegen::Target,
+    exports: &[inference_wasm_codegen::ExportSignature],
+) -> BTreeMap<String, u32> {
+    use inference_wasm_codegen::{AbiReturn, AbiType, Target};
+
+    if target != Target::Stellar {
+        return BTreeMap::new();
+    }
+    exports
+        .iter()
+        .filter(|export| matches!(export.ret, AbiReturn::Sret(AbiType::I128 | AbiType::U128)))
+        .map(|export| (export.name.clone(), STELLAR_RESULT_SLOT_BYTES))
+        .collect()
+}
+
+/// What to change in the build to get past a refused link, when the build and
+/// not the source is what to change. The linker cannot say, because it knows
+/// neither the target nor the memory settings.
+fn link_error_help(
+    error: &anyhow::Error,
+    target: inference_wasm_codegen::Target,
+    layout: MemoryLayout,
+    data_bytes: u64,
+) -> Option<String> {
+    match error.downcast_ref::<LinkError>()? {
+        LinkError::StackBudgetExceeded {
+            needed, available, ..
+        } => {
+            let layout = layout.with_static_data(data_bytes).ok()?;
+            // A program without a memory runs on a stack a library brought, and
+            // then this build's layout is not the one that was exceeded.
+            if layout.stack_size() != *available {
+                return None;
+            }
+            let needed = u32::try_from(*needed).ok()?;
+            let request = layout.request_to_fit(needed, data_bytes)?;
+            Some(format!(
+                "give the stack the {needed} bytes it needs: {}",
+                request.as_settings()
+            ))
+        }
+        LinkError::LibraryFrameRefused {
+            reason: FrameRefusal::LargeFrame { .. },
+            ..
+        } if target == inference_wasm_codegen::Target::Wasm32 => Some(
+            "or rebuild the library with bulk memory, which zeroes a frame of any size in one \
+             instruction: `wasm-features = [\"bulk-memory\"]` under `[build]`, or \
+             `--wasm-features bulk-memory`"
+                .to_string(),
+        ),
+        _ => None,
+    }
 }
 
 /// The refusal owed to a foreign module a build for `target` cannot carry, or
@@ -1995,11 +2058,21 @@ fn run() {
             codegen_output.wasm(),
             &externals,
             layout.memory_import(),
-            &LinkOptions { external_specs },
+            &LinkOptions {
+                external_specs,
+                entry_stack_reserves: entry_stack_reserves(
+                    target,
+                    codegen_output.export_signatures(),
+                ),
+            },
         ) {
             Ok(linked) => linked,
             Err(e) => {
                 eprintln!("Link step failed: {e}");
+                let data_bytes = tctx.static_data().size();
+                if let Some(help) = link_error_help(&e, target, layout, data_bytes) {
+                    eprintln!("help: {help}");
+                }
                 process::exit(1);
             }
         };
@@ -3495,5 +3568,24 @@ mod tests {
                 argv[1]
             );
         }
+    }
+
+    /// A program without a memory runs on the stack its libraries declare. When
+    /// that is the one exceeded, a larger `--stack-size` changes nothing, so the
+    /// help must not suggest one.
+    #[test]
+    fn a_stack_size_is_suggested_only_when_this_builds_stack_was_exceeded() {
+        let layout = MemoryLayout::default();
+        let help = |available| {
+            let error = LinkError::StackBudgetExceeded {
+                chain: Vec::new(),
+                needed: 65_552,
+                available,
+            };
+            link_error_help(&error.into(), inference_wasm_codegen::Target::Wasm32, layout, 0)
+        };
+        let suggested = help(layout.stack_size()).expect("this build's stack was exceeded");
+        assert!(suggested.contains("`--stack-size 65552 --memory-pages 2`"), "{suggested}");
+        assert_eq!(help(16), None);
     }
 }

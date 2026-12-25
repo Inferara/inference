@@ -180,6 +180,33 @@ fn seeds() -> Vec<Seed> {
         rejection_needle: needle,
     };
 
+    // A program whose stack holds `stack` bytes, calling a library function with
+    // a 16-byte frame, its pointer in local 1, that runs `body`.
+    let framed = |name, stack: u32, body: &str, needle| {
+        let framed_function = |body: &str| {
+            format!(
+                "(param i32) (result i32) (local i32) \
+                   global.get 0 i32.const 16 i32.sub local.tee 1 global.set 0 \
+                   {body} \
+                   local.get 1 i32.const 16 i32.add global.set 0"
+            )
+        };
+        let module = |import: &str, stack: u32, function: &str| {
+            wasm(&format!(
+                "(module {import} (memory (;0;) 1 1) \
+                 (global (;0;) (export \"__stack_pointer\") (mut i32) (i32.const {stack})) \
+                 {function})"
+            ))
+        };
+        let main = module(
+            "(import \"\" \"f\" (func (;0;) (param i32) (result i32)))",
+            stack,
+            &format!("(func (export \"run\") {})", framed_function("local.get 0 call 0")),
+        );
+        let lib = module("", 65536, &format!("(func (export \"f\") {})", framed_function(body)));
+        mk(name, &main, lib, needle)
+    };
+
     vec![
         // C-1: a constant address laundered through a control-flow join into an
         // address-feeding local.
@@ -302,6 +329,42 @@ fn seeds() -> Vec<Seed> {
             &m2b_main,
             pure_lib.clone(),
             Some("passive"),
+        ),
+        // A library with a stack frame, on the program's stack: a positive
+        // control whose neighbours below each change one thing.
+        framed(
+            "framed_library_merges",
+            65536,
+            "local.get 1 local.get 0 i32.store local.get 1 i32.load",
+            None,
+        ),
+        // The frame is indexed by a parameter.
+        framed(
+            "framed_library_run_time_index",
+            65536,
+            "local.get 1 local.get 0 i32.add i32.load",
+            Some("at an address computed at run time"),
+        ),
+        // One byte past the end of the frame.
+        framed(
+            "framed_library_past_the_end",
+            65536,
+            "local.get 1 i32.load offset=13",
+            Some("outside the stack frame"),
+        ),
+        // A second write to the stack pointer.
+        framed(
+            "framed_library_moves_the_pointer",
+            65536,
+            "local.get 1 global.set 0 local.get 0",
+            Some("does not handle `__stack_pointer`"),
+        ),
+        // The program's frame and the library's need 32 bytes.
+        framed(
+            "framed_library_overflows_the_stack",
+            16,
+            "local.get 1 local.get 0 i32.store local.get 1 i32.load",
+            Some("16 more than the 16 it has"),
         ),
         // Positive control: a genuinely-pure external that must merge into a
         // valid module, so the corpus is never vacuously all-rejection.
