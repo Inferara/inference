@@ -85,6 +85,7 @@
 mod bounds_elided;
 mod checked;
 mod closure;
+mod containment;
 mod func_list;
 mod merge;
 mod parse;
@@ -323,6 +324,31 @@ pub enum LinkError {
         module: String,
         field: String,
         param_index: u32,
+    },
+
+    /// A merged external may read or write memory outside what its
+    /// `external fn` declaration grants.
+    ///
+    /// An array or struct parameter is an address, and its declared type says
+    /// how many bytes stand behind it; a scalar parameter grants none. The
+    /// containment analysis could not show that every access of the merged
+    /// closure stays inside one of those regions, even under a condition on the
+    /// scalar arguments that an entry guard could enforce. `reason` names the
+    /// first access it could not place.
+    ///
+    /// This is a refusal to prove, not a demonstrated escape: the analysis is
+    /// sound and incomplete. See the `containment` module for what it models.
+    #[error(
+        "merged external `{module}::{field}` is not proven to stay inside the memory its \
+         `external fn` declaration grants: {reason}. An array or struct parameter grants the bytes \
+         of its declared type and a scalar parameter grants none, so a foreign body must keep \
+         every load and store inside one of those regions, under at most a bound on its scalar \
+         arguments"
+    )]
+    ExternEscapesDeclaredRegion {
+        module: String,
+        field: String,
+        reason: String,
     },
 
     /// The caller's contract list holds more than one entry for the same
@@ -829,6 +855,31 @@ pub struct ImportWriteSet {
     /// in an unnamed form, which cannot carry `mut` at all — a rejection quotes
     /// this to teach the name-it-first repair.
     pub param_names: Vec<Option<String>>,
+    /// The memory each parameter's declared type grants, positionally: the
+    /// byte size of an array or struct parameter, which the callee receives as
+    /// an address, and `None` for a scalar, which is a number and grants
+    /// nothing. A merged body is refused unless every byte it reads or writes
+    /// provably lies inside one of these regions; see [`GuardedParam`] for the
+    /// condition such a proof may rest on. A position past the end of the
+    /// list is read as `None`.
+    pub param_regions: Vec<Option<u32>>,
+}
+
+pub use containment::GuardedParam;
+
+/// Renders the condition an entry guard enforces on one parameter.
+fn render_guarded_param(guard: &GuardedParam, names: &[Option<String>]) -> String {
+    let subject = match names.get(guard.param as usize).cloned().flatten() {
+        Some(name) => format!("`{name}`"),
+        None => format!("parameter {}", guard.param),
+    };
+    match (guard.min, guard.max) {
+        (Some(min), Some(max)) if min == max => format!("{subject} == {min}"),
+        (Some(min), Some(max)) => format!("{min} <= {subject} <= {max}"),
+        (Some(min), None) => format!("{subject} >= {min}"),
+        (None, Some(max)) => format!("{subject} <= {max}"),
+        (None, None) => format!("{subject} is any value"),
+    }
 }
 
 /// Something a *successful* link owes the user: the merge produced a valid
@@ -860,6 +911,32 @@ pub enum LinkWarning {
     /// `fields` names the satisfied import fields, which is how the user knows
     /// these functions.
     TierBInMultiPageMemory { fields: Vec<String>, pages: u64 },
+
+    /// A merged external stays inside the memory its declaration grants only
+    /// for some values of its scalar arguments, and the merge made it trap on
+    /// entry for every other value.
+    ///
+    /// `sum_n(p: [i32; 16], n: i32)` reading `p[0..n)` is inside its 64 bytes
+    /// exactly when `n <= 16`. The containment analysis finds that bound, and
+    /// the merge prepends a check of it to the merged body. The warning says
+    /// so because the guarded function is no longer the bytes the library
+    /// shipped: a call outside the stated range now traps before the body
+    /// runs.
+    ///
+    /// The range is sufficient for containment and may be narrower than
+    /// necessary. One body shared by several imports carries the conjunction
+    /// of their conditions.
+    ContainmentGuardInserted {
+        /// Logical module the import was bound under.
+        module: String,
+        /// Export field the import names.
+        field: String,
+        /// The enforced range of each constrained parameter, ascending by
+        /// parameter index.
+        conditions: Vec<GuardedParam>,
+        /// Declared parameter names, positionally, for rendering.
+        param_names: Vec<Option<String>>,
+    },
 
     /// One or more linked libraries ship proof obligations of their own that
     /// this merge did not carry into the output.
@@ -1064,6 +1141,26 @@ impl fmt::Display for LinkWarning {
                      another merged module owns, where a single page would usually have trapped. \
                      This states the limit of what the merge proves, not a fault found in the \
                      merged code; issue #420 tracks the containment analysis that would close it."
+                )
+            }
+            LinkWarning::ContainmentGuardInserted {
+                module,
+                field,
+                conditions,
+                param_names,
+            } => {
+                let rendered = conditions
+                    .iter()
+                    .map(|c| render_guarded_param(c, param_names))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                write!(
+                    f,
+                    "merged external `{module}::{field}` stays inside the memory its declaration \
+                     grants only when {rendered}, so the merge added that check to its entry: a \
+                     call with any other argument now traps before the body runs. This is the \
+                     condition under which the merge proved containment, not a fault found in \
+                     the library"
                 )
             }
             LinkWarning::ExternalSpecsDropped { modules } => {

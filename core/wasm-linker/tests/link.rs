@@ -8107,6 +8107,8 @@ mod declared_write_sets {
             field: "store_at".to_string(),
             mut_params: mut_params.to_vec(),
             param_names: param_names.iter().map(|n| n.map(str::to_string)).collect(),
+            // `store_at` and its reading twin touch the four bytes at `ptr`.
+            param_regions: vec![Some(4), None],
         }]
     }
 
@@ -8282,6 +8284,7 @@ mod declared_write_sets {
             field: "load_at".to_string(),
             mut_params: vec![0],
             param_names: vec![Some("ptr".to_string())],
+            param_regions: vec![Some(4)],
         }];
         let err = raw_link(
             &main_calling_store_at(),
@@ -8313,6 +8316,7 @@ mod declared_write_sets {
             field: "load_at".to_string(),
             mut_params: vec![0],
             param_names: vec![Some("ptr".to_string())],
+            param_regions: vec![Some(4)],
         }];
         let err = raw_link(
             &main_calling_store_at(),
@@ -8358,24 +8362,72 @@ mod declared_write_sets {
         );
     }
 
-    #[test]
-    fn a_read_only_closure_satisfies_an_unmentioned_import() {
-        // The other half: an unmentioned import is held to writing nothing, and a
-        // body that only loads meets that claim. Without this, the rejection
-        // above could be a blanket refusal of every unmentioned import rather
-        // than the write-set check it is meant to be.
-        let contracts = vec![ImportWriteSet {
+    /// The same signature again, touching no memory at all.
+    fn silent_lib() -> Vec<u8> {
+        wasm(
+            r#"
+            (module
+              (type (;0;) (func (param i32 i32)))
+              (memory (;0;) 1)
+              (func (;0;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                i32.add
+                drop)
+              (export "store_at" (func 0)))
+            "#,
+        )
+    }
+
+    fn unrelated_contract() -> Vec<ImportWriteSet> {
+        vec![ImportWriteSet {
             module: "memlib".to_string(),
             field: "load_at".to_string(),
             mut_params: vec![0],
             param_names: vec![Some("ptr".to_string())],
-        }];
+            param_regions: vec![Some(4)],
+        }]
+    }
+
+    #[test]
+    fn a_closure_touching_no_memory_satisfies_an_unmentioned_import() {
+        // The other half: an unmentioned import is held to writing nothing and
+        // to being granted nothing, and a body that neither loads nor stores
+        // meets both. Without this, the rejections around it could be a blanket
+        // refusal of every unmentioned import rather than the checks they are
+        // meant to be.
         raw_link(
             &main_calling_store_at(),
-            &[("memlib", &reading_lib())],
-            Some(&contracts),
+            &[("memlib", &silent_lib())],
+            Some(&unrelated_contract()),
         )
-        .expect("a closure that never stores writes nothing, which is what nothing declared says");
+        .expect("a closure that touches no memory needs no grant and writes nothing");
+    }
+
+    #[test]
+    fn a_read_only_closure_is_granted_nothing_by_an_unmentioned_import() {
+        // Writing nothing is not enough. A load is an access too, and an import
+        // no declaration describes has no declared pointee to read inside.
+        let err = raw_link(
+            &main_calling_store_at(),
+            &[("memlib", &reading_lib())],
+            Some(&unrelated_contract()),
+        )
+        .expect_err("an unmentioned import grants no memory, so a load must be refused");
+        assert!(
+            matches!(
+                &err,
+                LinkError::ExternEscapesDeclaredRegion { module, field, .. }
+                    if module == "memlib" && field == "store_at"
+            ),
+            "the unmentioned import must be the one rejected, got {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("describes no such import")
+                && !text.contains("whose declared type is a scalar"),
+            "the message must not describe a declaration that does not exist, got: {text}"
+        );
     }
 
     /// A contract list is a map written as a slice, so two entries for one
@@ -8393,6 +8445,7 @@ mod declared_write_sets {
             field: "store_at".to_string(),
             mut_params: vec![0],
             param_names: vec![Some("ptr".to_string()), Some("val".to_string())],
+            param_regions: vec![Some(4), None],
         };
         let restrictive = ImportWriteSet {
             mut_params: Vec::new(),
@@ -8434,12 +8487,14 @@ mod declared_write_sets {
                 field: "store_at".to_string(),
                 mut_params: vec![0],
                 param_names: vec![Some("ptr".to_string()), Some("val".to_string())],
+                param_regions: vec![Some(4), None],
             },
             ImportWriteSet {
                 module: "memlib".to_string(),
                 field: "load_at".to_string(),
                 mut_params: vec![0],
                 param_names: vec![Some("ptr".to_string())],
+                param_regions: vec![Some(4)],
             },
         ];
         raw_link(

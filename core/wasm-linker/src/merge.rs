@@ -65,12 +65,13 @@ use wasm_encoder::{
 };
 
 use crate::closure;
+use crate::containment::EntryGuard;
 use crate::func_list::FuncList;
 use crate::parse::{
     DataOffset, DataSegment, DataSegmentKind, FuncSig, GlobalDef, GlobalInit, ParsedModule,
     TypeEntry,
 };
-use crate::rewrite::{BodyOrigin, IndexMap, call_edges, reencode_body};
+use crate::rewrite::{BodyOrigin, IndexMap, call_edges, reencode_body, reencode_body_guarded};
 use crate::tier::{self, Tier, WriteContract};
 use crate::{
     ExternalSpecPolicy, ImportWriteSet, LinkError, LinkOptions, LinkOutput, LinkWarning,
@@ -197,6 +198,7 @@ fn resolve_contract<'a>(
         Some(contract) => WriteContract::Declared {
             mut_params: &contract.mut_params,
             param_names: &contract.param_names,
+            param_regions: &contract.param_regions,
         },
         None => WriteContract::Unmentioned,
     }
@@ -516,6 +518,14 @@ struct Plan {
     /// it is what turns a body that names a global against the closure scanner's
     /// verdict into a clean [`LinkError`] instead of a rebind onto main's state.
     external_global_remap: Vec<BTreeMap<u32, u32>>,
+    /// The entry guard each guarded closure root must carry, keyed like
+    /// `merged_index` on `(external index, source function index)`. A root
+    /// absent from the map is emitted as its library shipped it.
+    ///
+    /// The guard is the condition the containment proof of that root's closure
+    /// rests on. One body satisfying several imports carries the conjunction of
+    /// their guards, so each import's proof holds on entry.
+    entry_guards: BTreeMap<(usize, u32), EntryGuard>,
     /// What the completed merge owes the user beyond the bytes themselves.
     warnings: Vec<LinkWarning>,
     /// The single shared linear memory the output declares, reconciled across
@@ -704,6 +714,11 @@ impl Plan {
         // contributed once, as a unit, if any of them are touched.
         let mut external_contributes_globals = vec![false; externals.len()];
 
+        // The containment entry guard of each guarded root, and the imports it
+        // was found for, which the warning names.
+        let mut entry_guards: BTreeMap<(usize, u32), EntryGuard> = BTreeMap::new();
+        let mut guarded_imports: Vec<(usize, u32, String, String)> = Vec::new();
+
         // 3. For every satisfied import, compute its closure, classify the tier,
         //    and allocate output indices + output types for the whole closure.
         for (import_idx, &(ext_idx, root)) in satisfied.iter().enumerate() {
@@ -747,9 +762,21 @@ impl Plan {
             // closures, so an absolute-address access is rejected as Tier C, and
             // holds a Tier-B closure to the import's declared write set.
             let contract = resolve_contract(contracts, logical_module, field);
-            let verdict = tier::classify(external, &cl, root, logical_module, field, &contract)?;
-            if verdict == Tier::B && !tier_b_fields.contains(field) {
+            let (verdict, guard) =
+                tier::classify(external, &cl, root, logical_module, field, &contract)?;
+            // Only an import no declaration governs is admitted on derivation
+            // alone; a declared one was held to containment above, so the
+            // unbounded-reach warning does not apply to it.
+            if verdict == Tier::B
+                && matches!(contract, WriteContract::Unchecked)
+                && !tier_b_fields.contains(field)
+            {
                 tier_b_fields.push(field.clone());
+            }
+            if !guard.is_empty() {
+                let slot = entry_guards.entry((ext_idx, root)).or_default();
+                *slot = slot.intersect(&guard);
+                guarded_imports.push((ext_idx, root, logical_module.clone(), field.clone()));
             }
             external_contributes_globals[ext_idx] |= cl.effects.uses_globals;
 
@@ -1068,6 +1095,27 @@ impl Plan {
         // reports on is computed.
         tier_b_fields.sort();
 
+        // One warning per guarded import, sorted by module and field, each
+        // stating the guard its body ends up carrying.
+        guarded_imports.sort_by(|a, b| (&a.2, &a.3).cmp(&(&b.2, &b.3)));
+        guarded_imports.dedup();
+        let guard_warnings: Vec<LinkWarning> = guarded_imports
+            .into_iter()
+            .filter_map(|(ext_idx, root, module, field)| {
+                let conditions = entry_guards.get(&(ext_idx, root))?.params.clone();
+                let param_names = contracts
+                    .and_then(|list| list.iter().find(|c| c.module == module && c.field == field))
+                    .map(|c| c.param_names.clone())
+                    .unwrap_or_default();
+                Some(LinkWarning::ContainmentGuardInserted {
+                    module,
+                    field,
+                    conditions,
+                    param_names,
+                })
+            })
+            .collect();
+
         Ok(Plan {
             out_types,
             main_type_remap,
@@ -1083,10 +1131,12 @@ impl Plan {
             external_type_remap,
             out_globals,
             external_global_remap,
-            // Fixed order: Tier-B, then the maximum override, then the
-            // verification policy's warnings.
+            entry_guards,
+            // Fixed order: Tier-B, then the containment guards, then the
+            // maximum override, then the verification policy's warnings.
             warnings: unbounded_reach_warning(&tier_b_fields, reconciled_memory.as_ref())
                 .into_iter()
+                .chain(guard_warnings)
                 .chain(maximum_override)
                 .chain(policy_warnings)
                 .collect(),
@@ -1233,7 +1283,8 @@ impl Plan {
                         m.source_func_idx
                     ))
                 })?;
-            let body = self.reencode_external_body(m.external_idx, &local.body)?;
+            let guard = self.entry_guards.get(&(m.external_idx, m.source_func_idx));
+            let body = self.reencode_external_body(m.external_idx, &local.body, guard)?;
             code.function(&body);
         }
         module.section(&code);
@@ -2065,6 +2116,7 @@ impl Plan {
         &self,
         external_idx: usize,
         body: &[u8],
+        guard: Option<&EntryGuard>,
     ) -> Result<Function, LinkError> {
         // As in `reencode_main_body`, a missing function-index mapping is
         // captured and surfaced after re-encoding rather than panicking.
@@ -2101,7 +2153,9 @@ impl Plan {
             ty: &ty,
             global: &global,
         };
-        let function = reencode_body(body, &map, BodyOrigin::External)?;
+        let no_guard = EntryGuard::default();
+        let function =
+            reencode_body_guarded(body, &map, BodyOrigin::External, guard.unwrap_or(&no_guard))?;
         if let Some(e) = func_err.into_inner() {
             return Err(e);
         }

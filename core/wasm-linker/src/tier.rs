@@ -106,6 +106,7 @@
 
 use crate::LinkError;
 use crate::closure::{Closure, ClosureEffects};
+use crate::containment::{self, ContainmentError, EntryGuard};
 use crate::parse::ParsedModule;
 use crate::provenance::{self, RootWriteSet};
 
@@ -124,6 +125,9 @@ pub(crate) enum WriteContract<'a> {
         mut_params: &'a [u32],
         /// Declared parameter names, positionally; `None` for an unnamed form.
         param_names: &'a [Option<String>],
+        /// The byte size each parameter's declared type grants, positionally;
+        /// `None` for a scalar.
+        param_regions: &'a [Option<u32>],
     },
     /// The checked mode's contract list holds no entry for this import.
     ///
@@ -198,7 +202,7 @@ pub(crate) fn classify(
     logical_module: &str,
     field: &str,
     contract: &WriteContract<'_>,
-) -> Result<Tier, LinkError> {
+) -> Result<(Tier, EntryGuard), LinkError> {
     let reasons = tier_c_reasons(module, &closure.effects);
     if !reasons.is_empty() {
         return Err(LinkError::RequiresRelocatableBuild {
@@ -211,7 +215,8 @@ pub(crate) fn classify(
         let write_set =
             provenance::verify_param_addressing(module, &closure.local_func_indices, root, field)?;
         check_write_contract(&write_set, logical_module, field, contract)?;
-        Ok(Tier::B)
+        let guard = check_containment(module, closure, root, logical_module, field, contract)?;
+        Ok((Tier::B, guard))
     } else {
         // Tier A performs no memory access at all, so its write set is empty by
         // construction and every contract is satisfied. That is held as an
@@ -220,8 +225,51 @@ pub(crate) fn classify(
         // contains no store to attribute — rather than re-derived by a second
         // scan, which could disagree with the flag the tier itself turns on.
         // `tier_a_closure_satisfies_every_contract` pins it.
-        Ok(Tier::A)
+        Ok((Tier::A, EntryGuard::default()))
     }
+}
+
+/// Holds a Tier-B closure to the memory its `external fn` declaration grants.
+///
+/// Derivation ([`provenance`]) shows every address flows from a parameter;
+/// this shows every access stays inside the region the parameter's declared
+/// type grants, which is the property a caller actually relies on. The modes
+/// follow the write-set check:
+///
+/// * [`WriteContract::Unchecked`] — no declaration governs the import, so no
+///   region is known and nothing is checked. The merge reports such an import
+///   through [`crate::LinkWarning::TierBInMultiPageMemory`] instead.
+/// * [`WriteContract::Declared`] — every access must lie inside the region of
+///   one declared pointer parameter.
+/// * [`WriteContract::Unmentioned`] — no declaration reached the linker, so no
+///   parameter grants anything and any access is refused.
+///
+/// The returned guard is the condition on the root's scalar parameters the
+/// proof rests on. It is empty when containment holds for every argument, and
+/// the caller must enforce it otherwise.
+fn check_containment(
+    module: &ParsedModule,
+    closure: &Closure,
+    root: u32,
+    logical_module: &str,
+    field: &str,
+    contract: &WriteContract<'_>,
+) -> Result<EntryGuard, LinkError> {
+    let regions: Option<&[Option<u32>]> = match contract {
+        WriteContract::Unchecked => return Ok(EntryGuard::default()),
+        WriteContract::Declared { param_regions, .. } => Some(param_regions),
+        WriteContract::Unmentioned => None,
+    };
+    containment::verify_containment(module, &closure.local_func_indices, root, regions).map_err(
+        |error| match error {
+            ContainmentError::Link(e) => e,
+            ContainmentError::Escape(reason) => LinkError::ExternEscapesDeclaredRegion {
+                module: logical_module.to_string(),
+                field: field.to_string(),
+                reason,
+            },
+        },
+    )
 }
 
 /// Holds a Tier-B closure's may-write set to what the `external fn` declaration
@@ -263,6 +311,7 @@ fn check_write_contract(
         WriteContract::Declared {
             mut_params,
             param_names,
+            ..
         } => (*mut_params, *param_names),
         WriteContract::Unmentioned => {
             if write_set.never_stores() {
@@ -412,6 +461,7 @@ mod tests {
             root_export,
             &WriteContract::Unchecked,
         )
+        .map(|(tier, _guard)| tier)
     }
 
     /// The Tier-C reasons for `root`'s closure, or an empty vector when the

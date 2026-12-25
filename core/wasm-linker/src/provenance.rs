@@ -460,7 +460,7 @@ const MAX_WASM_FUNCTION_LOCALS: usize = 50_000;
 /// rather than risk an abort. The bound is kept well under what the smallest
 /// stack the analysis runs on (a 2 MiB test thread) can hold, so the guard fires
 /// long before a real overflow.
-const MAX_ANALYSIS_DEPTH: usize = 256;
+pub(crate) const MAX_ANALYSIS_DEPTH: usize = 256;
 
 /// Absolute ceiling on a single `loop`'s fixpoint rounds, clamping
 /// [`fixpoint_round_cap`]'s lattice-height bound.
@@ -1120,7 +1120,9 @@ fn function_is_param_addressing(
 /// already bounded by the parser's function-size cap, so this is a bounded
 /// allocation; an owned stream lets the structured walk re-run loop body regions
 /// to a fixpoint without re-decoding.
-fn collect_operators<'a>(body: &FunctionBody<'a>) -> Result<Vec<Operator<'a>>, LinkError> {
+pub(crate) fn collect_operators<'a>(
+    body: &FunctionBody<'a>,
+) -> Result<Vec<Operator<'a>>, LinkError> {
     body.get_operators_reader()
         .map_err(|e| LinkError::Parse(e.to_string()))?
         .into_iter()
@@ -1134,7 +1136,7 @@ fn collect_operators<'a>(body: &FunctionBody<'a>) -> Result<Vec<Operator<'a>>, L
 /// added explicitly. A single malformed group can claim `u32::MAX` locals, so
 /// the running sum is capped against both the WASM cap and the body length
 /// (locals cost ≥ 1 byte each) and rejected early as a clean [`LinkError`].
-fn count_and_cap_locals(
+pub(crate) fn count_and_cap_locals(
     body: &FunctionBody,
     param_count: usize,
     body_len: usize,
@@ -2021,7 +2023,7 @@ fn apply_call(sig: Option<&FuncSig>, state: &mut State) {
 
 /// The function signature a type index names, if it is a function type in the
 /// module's type section.
-fn type_sig(module: &ParsedModule, type_index: u32) -> Option<&FuncSig> {
+pub(crate) fn type_sig(module: &ParsedModule, type_index: u32) -> Option<&FuncSig> {
     match module.types.get(type_index as usize)? {
         crate::parse::TypeEntry::Func(sig) => Some(sig),
         crate::parse::TypeEntry::Other => None,
