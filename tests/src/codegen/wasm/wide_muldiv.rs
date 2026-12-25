@@ -17,6 +17,9 @@
 // - `division`: zero divisors under both modes, `i128::MIN / -1` and
 //   `i128::MIN % -1`, the four sign combinations, and the divisors at the
 //   word boundary;
+// - `digit_corrections`: divisors that fit one word but not 32 bits, over
+//   dividends whose quotient digits are estimated right, one too large and two
+//   too large, and the divisors and remainders where the division changes path;
 // - `nesting`: operands that are themselves products, quotients, remainders
 //   and 128-bit calls, in every position a value can take;
 // - `issue_arithmetic`: the voting-power step the issue was written for, run
@@ -373,7 +376,8 @@ mod differential {
         products_that_overflow: usize,
         zero_divisors: usize,
         one_word_divisions: usize,
-        wide_dividends_by_one_word: usize,
+        wide_dividends_by_a_divisor_below_2_32: usize,
+        wide_dividends_by_a_longer_one_word_divisor: usize,
         two_word_divisors: usize,
         two_word_divisors_with_a_quotient: usize,
     }
@@ -394,8 +398,10 @@ mod differential {
                 self.zero_divisors += 1;
             } else if n >> 64 == 0 && d >> 64 == 0 {
                 self.one_word_divisions += 1;
+            } else if d >> 32 == 0 {
+                self.wide_dividends_by_a_divisor_below_2_32 += 1;
             } else if d >> 64 == 0 {
-                self.wide_dividends_by_one_word += 1;
+                self.wide_dividends_by_a_longer_one_word_divisor += 1;
             } else {
                 self.two_word_divisors += 1;
                 if n >= d {
@@ -410,7 +416,14 @@ mod differential {
                 ("a product that overflows", self.products_that_overflow),
                 ("a zero divisor", self.zero_divisors),
                 ("a one-word division", self.one_word_divisions),
-                ("a two-word dividend by a one-word divisor", self.wide_dividends_by_one_word),
+                (
+                    "a two-word dividend by a divisor below 2^32",
+                    self.wide_dividends_by_a_divisor_below_2_32,
+                ),
+                (
+                    "a two-word dividend by a longer one-word divisor",
+                    self.wide_dividends_by_a_longer_one_word_divisor,
+                ),
                 ("a two-word divisor", self.two_word_divisors),
                 ("a two-word divisor with a non-zero quotient", self.two_word_divisors_with_a_quotient),
             ] {
@@ -584,6 +597,156 @@ mod division {
             }
             check_divmod(&mut run, "u", &[W(n), W(u128::MAX)], Some(u128::from(n == u128::MAX)), Some(if n == u128::MAX { 0 } else { n }));
         }
+    }
+}
+
+/// A two-word dividend by a one-word divisor of 2^32 or more: the routines
+/// shift the divisor until its top bit is set and find the quotient's low word
+/// in two 32-bit digits, each estimated from the divisor's high half alone and
+/// then corrected down by as much as two. The dividends here are built from the
+/// quotient and the remainder they must give, so that every number of
+/// corrections is reached at either digit, and [`corrections`] recomputes those
+/// numbers without the routines' own arithmetic.
+#[cfg(test)]
+mod digit_corrections {
+    use super::super::wide_arith::XorShift;
+    use super::{check_exports, operator_runner, signed_quotient, signed_remainder};
+    use crate::codegen::wasm::wide_harness::wide_harness_support::Arg::{S, W};
+    use crate::codegen::wasm::wide_harness::wide_harness_support::Runner;
+    use rustc_hash::FxHashSet;
+
+    const DIGIT: u64 = 0xFFFF_FFFF;
+
+    /// How far above each digit of the quotient's low word, high digit first,
+    /// its estimate is: the estimate divides by the high half of the shifted
+    /// divisor, the digit by all of it.
+    fn corrections(n: u128, d: u64) -> [u128; 2] {
+        let shift = d.leading_zeros();
+        let v = u128::from(d) << shift;
+        let partial = (n >> 64) % u128::from(d);
+        let mut rest = (partial << 64 | u128::from(n as u64)) << shift;
+        [32, 0].map(|position| {
+            let window = rest >> position;
+            let digit = window / v;
+            rest -= (digit * v) << position;
+            (window >> 32) / (v >> 32) - digit
+        })
+    }
+
+    /// `/` and `%` on `(n, d)` as `u128`, and as `i128` under all four signs.
+    /// Written bare alone: every annotation calls the same routine.
+    fn check(run: &mut Runner, n: u128, d: u128) {
+        let args = [W(n), W(d)];
+        check_exports(run, "udiv", &args, n.checked_div(d));
+        check_exports(run, "urem", &args, n.checked_rem(d));
+        let (n, d) = (n as i128, d as i128);
+        for (n, d) in [(n, d), (n.wrapping_neg(), d), (n, -d), (n.wrapping_neg(), -d)] {
+            let args = [S(n), S(d)];
+            check_exports(run, "idiv", &args, signed_quotient(n, d));
+            check_exports(run, "irem", &args, signed_remainder(n, d));
+        }
+    }
+
+    /// Every pair of correction counts, at a divisor whose top bit is set and
+    /// so is not shifted, and at shifted ones.
+    #[test]
+    fn every_number_of_corrections_at_either_digit_gives_rusts_answers() {
+        // The low half all ones over the smallest high half makes the
+        // estimate worst; a low half of zero makes it exact.
+        const UNSHIFTED: [u64; 5] = [
+            1 << 63,
+            1 << 63 | 1,
+            1 << 63 | DIGIT,
+            1 << 63 | 1 << 32 | DIGIT,
+            u64::MAX,
+        ];
+        const SHIFTED: [u64; 6] = [
+            1 << 32,
+            1 << 32 | 1,
+            1 << 33 | (DIGIT - 1),
+            1 << 47 | DIGIT >> 16,
+            1 << 62 | DIGIT >> 1,
+            (1 << 63) - 1,
+        ];
+        const DIGITS: [u64; 6] = [0, 1, 1 << 31, DIGIT - 16, DIGIT - 1, DIGIT];
+        let mut run = operator_runner();
+        for (divisors, what) in [(&UNSHIFTED[..], "unshifted"), (&SHIFTED[..], "shifted")] {
+            let mut reached = FxHashSet::default();
+            for &d in divisors {
+                assert_eq!(d.leading_zeros() == 0, what == "unshifted", "{d:#x}");
+                let wide = u128::from(d);
+                for quotient in DIGITS.iter().flat_map(|&high| DIGITS.map(|low| high << 32 | low)) {
+                    for remainder in [0, 1, wide / 2, wide - 1] {
+                        for quotient_high in [0u128, 1, 1 << 30] {
+                            let quotient = quotient_high << 64 | u128::from(quotient);
+                            let Some(n) =
+                                quotient.checked_mul(wide).and_then(|product| product.checked_add(remainder))
+                            else {
+                                continue;
+                            };
+                            assert_eq!((n / wide, n % wide), (quotient, remainder), "{n:#x} / {d:#x}");
+                            check(&mut run, n, wide);
+                            if n >> 64 != 0 && (n >> 64) % wide != 0 {
+                                reached.insert(corrections(n, d));
+                            }
+                        }
+                    }
+                }
+            }
+            for high in 0..=2 {
+                for low in 0..=2 {
+                    assert!(
+                        reached.contains(&[high, low]),
+                        "no {what} divisor needs {high} corrections, then {low}: {reached:?}"
+                    );
+                }
+            }
+            assert_eq!(reached.len(), 9, "an estimate is never more than two too large: {reached:?}");
+        }
+    }
+
+    /// Divisors either side of 2^32, where the digits stop dividing a single
+    /// word, of 2^63, where the shift reaches zero, and of 2^64, where the
+    /// division becomes a loop; dividends whose high word the divisor divides,
+    /// just fails to divide, and exceeds.
+    #[test]
+    fn the_divisors_where_the_division_changes_path_give_rusts_answers() {
+        let mut run = operator_runner();
+        for boundary in [1u128 << 32, 1 << 63, 1 << 64] {
+            for d in boundary - 3..=boundary + 3 {
+                for high in [0, 1, d - 1, d, d + 1, 2 * d - 1, 2 * d, u128::from(u64::MAX)] {
+                    for low in [0u64, 1, DIGIT, 1 << 32, 1 << 63, u64::MAX] {
+                        let high = high.min(u128::from(u64::MAX));
+                        check(&mut run, high << 64 | u128::from(low), d);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A stream of one-word divisors of 33 to 64 bits, each with a uniform
+    /// dividend and with one at a multiple of it, where a digit misjudged by
+    /// one shows.
+    #[test]
+    fn a_stream_of_long_one_word_divisors_matches_rust() {
+        let mut run = operator_runner();
+        let mut rng = XorShift(0x0D16_17C0_44EC_7105);
+        let mut corrected = [0usize; 3];
+        for round in 0..600u32 {
+            let d = (rng.next_u64() | 1 << 63) >> (round % 32);
+            let wide = u128::from(d);
+            let uniform = rng.next_u128();
+            let multiple = uniform - uniform % wide;
+            for n in [uniform, multiple, multiple.saturating_sub(1)] {
+                check(&mut run, n, wide);
+                if (n >> 64) % wide != 0 {
+                    for count in corrections(n, d) {
+                        corrected[usize::try_from(count).expect("at most two")] += 1;
+                    }
+                }
+            }
+        }
+        assert!(corrected.iter().all(|&count| count >= 20), "{corrected:?}");
     }
 }
 

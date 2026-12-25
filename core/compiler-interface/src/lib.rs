@@ -1041,6 +1041,16 @@ pub const FRAME_ALIGNMENT: u32 = 16;
 pub const STELLAR_RESULT_SLOT_BYTES: u32 = 16;
 const _: () = assert!(STELLAR_RESULT_SLOT_BYTES.is_multiple_of(FRAME_ALIGNMENT));
 
+/// `a`, `a and b`, `a, b and c`: a list read as one clause of a sentence.
+#[must_use = "returns the rendered list"]
+pub fn join_with_and(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
 /// Which surface a layout request was written on, so a diagnostic can name the
 /// exact thing the user has to edit.
 ///
@@ -1096,6 +1106,34 @@ pub struct MemoryRequest {
     /// Unset (false) defines it; in a change list from
     /// [`MemoryLayout::request_to_fit`] it means the import is unchanged.
     pub import: bool,
+}
+
+impl MemoryRequest {
+    /// The settings that make this request, in the manifest's spelling and the
+    /// command line's, as a clause a diagnostic can suggest. `infs` forwards the
+    /// manifest as flags, so the compiler cannot tell which one a build used.
+    #[must_use = "returns the settings as text"]
+    pub fn as_settings(self) -> String {
+        let mut keys = Vec::new();
+        let mut flags = Vec::new();
+        if let Some(stack) = self.stack_size {
+            keys.push(format!("`stack-size = {stack}`"));
+            flags.push(format!("--stack-size {stack}"));
+        }
+        if let Some(pages) = self.pages {
+            keys.push(format!("`pages = {pages}`"));
+            flags.push(format!("--memory-pages {pages}"));
+        }
+        if let Some(max_pages) = self.max_pages {
+            keys.push(format!("`max-pages = {max_pages}`"));
+            flags.push(format!("--max-memory-pages {max_pages}"));
+        }
+        format!(
+            "{} under `[memory]`, or `{}`",
+            join_with_and(&keys),
+            flags.join(" ")
+        )
+    }
 }
 
 /// The linear memory a generated module declares, how far it may grow, and the
