@@ -5151,6 +5151,11 @@ fn wasm_to_v_stdlib_collision_leaves_no_wasm() {
 
 /// A module named after a Rocq keyword (`match`) is rejected by `wasm_to_v`;
 /// no runnable WASM is left behind.
+///
+/// This guards behaviour #518 did not change, and passes without that fix: a
+/// module name stays under the keyword rule. It moved to a file named
+/// `match.inf` because its old trigger, a spec named after a keyword, is now
+/// legal (see `a_spec_named_after_a_stdlib_type_or_a_keyword_builds`).
 #[test]
 fn wasm_to_v_keyword_module_name_leaves_no_wasm() {
     let temp = assert_fs::TempDir::new().unwrap();
