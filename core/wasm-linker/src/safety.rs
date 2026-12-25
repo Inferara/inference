@@ -425,7 +425,7 @@ pub(crate) fn check_operator(op: &Operator) -> Result<OpEffect, LinkError> {
 /// standard this list is held to: an allow-listed operator must be one the
 /// translator can render. `core/wasm-linker/tests/v_alignment.rs` pins that
 /// agreement for both groups.
-fn is_numeric(op: &Operator) -> bool {
+pub(crate) fn is_numeric(op: &Operator) -> bool {
     use Operator::*;
     matches!(
         op,

@@ -38,7 +38,7 @@ pub(crate) mod gate {
     use inference_wasm_codegen::CompilationMode;
     use inference_wasm_to_v_translator::rocq_names::ROCQ_CONTRACT_NAMES;
     use rustc_hash::{FxHashMap, FxHashSet};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -276,6 +276,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
         (
@@ -289,6 +290,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
         (
@@ -304,6 +306,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Adopt,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
         (
@@ -319,6 +322,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
         (
@@ -334,6 +338,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
         (
@@ -349,6 +354,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
     ];
@@ -700,10 +706,10 @@ pub(crate) mod gate {
             .chain(
                 LINKED_CORPUS
                     .iter()
-                    .map(|&(source, module, externals, options)| GatedModule {
+                    .map(|&(source, module, externals, ref options)| GatedModule {
                         source,
                         module,
-                        v: generate_linked_v(source, module, externals, &options),
+                        v: generate_linked_v(source, module, externals, options),
                     }),
             )
             .collect()
@@ -1116,8 +1122,8 @@ pub(crate) mod gate {
             "the linked corpus is the only place an obligation names a body the \
              compiler did not emit; an empty list silently drops that coverage"
         );
-        for &(source, module, externals, options) in LINKED_CORPUS {
-            let v = generate_linked_v(source, module, externals, &options);
+        for &(source, module, externals, ref options) in LINKED_CORPUS {
+            let v = generate_linked_v(source, module, externals, options);
             let defined = module_func_names(&v);
             for external in externals {
                 // The linker names a merged body `<logical module>::<field>`,
