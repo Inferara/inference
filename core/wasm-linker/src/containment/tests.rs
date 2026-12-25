@@ -48,6 +48,14 @@ fn guard(entries: &[(u32, Option<i32>, Option<i32>)]) -> EntryGuard {
 
 /// The offsets a run of `f(args)` left non-zero, or `None` when it trapped.
 fn touched(wat: &str, args: &[i32]) -> Option<Vec<usize>> {
+    let (returned, offsets) = touched_on_any_outcome(wat, args);
+    returned.then_some(offsets)
+}
+
+/// Whether a run of `f(args)` returned, and the offsets it left non-zero
+/// either way: a body that writes outside its region and then traps has
+/// still written there.
+fn touched_on_any_outcome(wat: &str, args: &[i32]) -> (bool, Vec<usize>) {
     let engine = Engine::default();
     let module = Module::new(&engine, wat).expect("fixture compiles");
     let mut store = Store::new(&engine, ());
@@ -55,17 +63,16 @@ fn touched(wat: &str, args: &[i32]) -> Option<Vec<usize>> {
     let func = instance.get_func(&mut store, "f").expect("exports f");
     let params: Vec<WasmVal> = args.iter().map(|&a| WasmVal::I32(a)).collect();
     let mut results = vec![WasmVal::I32(0); func.ty(&store).results().len()];
-    func.call(&mut store, &params, &mut results).ok()?;
+    let returned = func.call(&mut store, &params, &mut results).is_ok();
     let memory = instance.get_memory(&mut store, "mem").expect("exports mem");
-    Some(
-        memory
-            .data(&store)
-            .iter()
-            .enumerate()
-            .filter(|&(_, &b)| b != 0)
-            .map(|(i, _)| i)
-            .collect(),
-    )
+    let offsets = memory
+        .data(&store)
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b != 0)
+        .map(|(i, _)| i)
+        .collect();
+    (returned, offsets)
 }
 
 /// Asserts the fixture is admitted under exactly `expected`, then runs it over
@@ -114,9 +121,8 @@ fn runs_inside(wat: &str, regions: &[Option<u32>], expected: &EntryGuard) {
     let mut runs = 0;
     visit(&choices, 0, &mut args, &mut |args| {
         runs += 1;
-        let Some(offsets) = touched(wat, args) else {
-            return;
-        };
+        // A run that traps is checked like one that returns.
+        let (_, offsets) = touched_on_any_outcome(wat, args);
         for offset in offsets {
             let inside = regions.iter().enumerate().any(|(i, region)| {
                 region.is_some_and(|size| {
@@ -1246,14 +1252,13 @@ impl Gen {
     }
 }
 
-/// What one run of a generated body did.
-enum Ran {
-    /// Returned; the offsets left non-zero.
-    Wrote(Vec<usize>),
-    /// Addressed outside linear memory.
-    OutOfMemory,
-    /// Trapped otherwise, or ran out of fuel.
-    Stopped,
+/// What one run of a generated body did. The offsets it left non-zero are
+/// read back on every outcome: a body that writes outside its region and then
+/// traps, or loops until its fuel is gone, has still written there.
+struct Ran {
+    /// Whether the run stopped on an address outside linear memory.
+    out_of_memory: bool,
+    wrote: Vec<usize>,
 }
 
 fn run_bounded(module: &Module, engine: &Engine, args: [i32; 3]) -> Ran {
@@ -1263,38 +1268,78 @@ fn run_bounded(module: &Module, engine: &Engine, args: [i32; 3]) -> Ran {
     let f = instance
         .get_typed_func::<(i32, i32, i32), ()>(&mut store, "f")
         .expect("exports f");
-    match f.call(&mut store, (args[0], args[1], args[2])) {
-        Ok(()) => {
-            let memory = instance.get_memory(&mut store, "mem").expect("exports mem");
-            Ran::Wrote(
-                memory
-                    .data(&store)
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &b)| b != 0)
-                    .map(|(i, _)| i)
-                    .collect(),
-            )
-        }
-        Err(e) => match e.downcast_ref::<wasmtime::Trap>() {
-            Some(wasmtime::Trap::MemoryOutOfBounds) => Ran::OutOfMemory,
-            _ => Ran::Stopped,
-        },
+    let out_of_memory = match f.call(&mut store, (args[0], args[1], args[2])) {
+        Ok(()) => false,
+        Err(e) => matches!(
+            e.downcast_ref::<wasmtime::Trap>(),
+            Some(wasmtime::Trap::MemoryOutOfBounds)
+        ),
+    };
+    let memory = instance.get_memory(&mut store, "mem").expect("exports mem");
+    let wrote = memory
+        .data(&store)
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b != 0)
+        .map(|(i, _)| i)
+        .collect();
+    Ran {
+        out_of_memory,
+        wrote,
     }
 }
 
-/// The analysis is only as good as the bodies someone thought to write for it.
-/// This runs it over bodies nobody wrote: every one it admits is executed
-/// across the arguments its guard allows, and must not write a byte outside
-/// the sixteen it was granted, nor address outside the memory at all.
-///
-/// It is a soundness check only. A generated body the analysis rejects says
-/// nothing; the count of admitted bodies with a reachable store is asserted so
-/// that the check cannot pass by admitting nothing interesting.
-#[test]
-fn no_generated_body_the_analysis_admits_writes_outside_its_region() {
+/// Where the framed variant of a generated body keeps its sixteen-byte frame:
+/// the top of the one page, which is where its stack pointer starts.
+const FRAME: std::ops::Range<usize> = 65520..65536;
+
+/// The least number of framed generated bodies that must be admitted and
+/// reach a store into the region.
+const FRAMED_FLOOR: u32 = 12;
+
+/// A generated body given a canonical stack frame: it spills to the frame
+/// before and after the generated statements, and every early `return` leaves
+/// through the epilogue instead.
+fn framed_module(body: &str) -> String {
+    let body = body
+        .strip_prefix("(local i32 i32 i32)\n")
+        .expect("the generator declares its locals first")
+        .replace("(then return)", "(then (br $body))");
+    format!(
+        r#"(module (memory (export "mem") 1)
+             (global (export "__stack_pointer") (mut i32) (i32.const 65536))
+             (func (export "f") (param i32 i32 i32) (local i32 i32 i32 i32)
+               global.get 0 i32.const 16 i32.sub local.tee 6 global.set 0
+               (i64.store (local.get 6) (i64.const -1))
+               (i32.store offset=12 (local.get 6) (local.get 1))
+               (block $body
+                 {body})
+               (i32.store offset=8 (local.get 6) (i32.const -1))
+               local.get 6 i32.const 16 i32.add global.set 0))"#
+    )
+}
+
+/// Analyzes a framed module the way the linker does: the frame proof first,
+/// then containment with the operands that proof set aside.
+fn analyze_framed(wat: &str, regions: &[Option<u32>]) -> Option<EntryGuard> {
+    let bytes = wat::parse_str(wat).expect("valid WAT");
+    inf_wasmparser::validate(&bytes).expect("fixture validates");
+    let module = ParsedModule::parse(&bytes).expect("parse");
+    let root = module.exported_func_index("f").expect("exports f");
+    let addressing =
+        crate::provenance::verify_param_addressing(&module, &[root], root, "f").ok()?;
+    assert!(
+        !addressing.framed.is_empty(),
+        "the frame stores of the fixture must be set aside"
+    );
+    verify_containment(&module, &[root], root, Some(regions), &addressing.framed).ok()
+}
+
+/// Runs the analysis over `cases` generated bodies, executes every one it
+/// admits across the arguments its guard allows, and returns how many were
+/// admitted and how many of those reached a store into the region.
+fn generated_bodies_stay_inside(framed: bool, cases: u32) -> (u32, u32) {
     const REGION: u32 = 16;
-    const CASES: u32 = 60;
     const SCALARS: [i32; 11] = [i32::MIN, -5, -1, 0, 1, 3, 4, 5, 16, 17, i32::MAX];
     let mut config = wasmtime::Config::new();
     config.consume_fuel(true);
@@ -1302,16 +1347,25 @@ fn no_generated_body_the_analysis_admits_writes_outside_its_region() {
 
     let mut generator = Gen(0x420);
     let (mut admitted_count, mut admitted_and_wrote) = (0u32, 0u32);
-    for case in 0..CASES {
+    for case in 0..cases {
         // One page, not the sixteen the hand-written fixtures use: every run
         // scans the whole memory for what it wrote.
-        let wat = format!(
-            r#"(module (memory (export "mem") 1)
-                 (func (export "f") (param i32 i32 i32)
-                   {}))"#,
-            generator.body()
-        );
-        let Ok(found) = analyze(&wat, &[Some(REGION), None, None]) else {
+        let body = generator.body();
+        let regions = [Some(REGION), None, None];
+        let (wat, found) = if framed {
+            let wat = framed_module(&body);
+            let found = analyze_framed(&wat, &regions);
+            (wat, found)
+        } else {
+            let wat = format!(
+                r#"(module (memory (export "mem") 1)
+                     (func (export "f") (param i32 i32 i32)
+                       {body}))"#
+            );
+            let found = analyze(&wat, &regions).ok();
+            (wat, found)
+        };
+        let Some(found) = found else {
             continue;
         };
         admitted_count += 1;
@@ -1323,35 +1377,98 @@ fn no_generated_body_the_analysis_admits_writes_outside_its_region() {
                 .all(|g| g.min.is_none_or(|m| value >= m) && g.max.is_none_or(|m| value <= m))
         };
         let compiled = Module::new(&engine, &wat).expect("fixture compiles");
+        let region = BASE as usize..(BASE as u32 + REGION) as usize;
         let mut wrote = false;
         for a in SCALARS.into_iter().filter(|&a| allowed(1, a)) {
             for b in SCALARS.into_iter().filter(|&b| allowed(2, b)) {
-                match run_bounded(&compiled, &engine, [BASE, a, b]) {
-                    Ran::Stopped => {}
-                    Ran::OutOfMemory => panic!(
-                        "case {case} was admitted under {found:?} and addressed outside memory \
-                         for a={a}, b={b}:\n{wat}"
-                    ),
-                    Ran::Wrote(offsets) => {
-                        wrote |= !offsets.is_empty();
-                        let (start, end) = (BASE as usize, (BASE as u32 + REGION) as usize);
-                        if let Some(bad) = offsets.iter().find(|&&o| o < start || o >= end) {
-                            panic!(
-                                "case {case} was admitted under {found:?} and wrote offset {bad} \
-                                 (region {start}..{end}) for a={a}, b={b}:\n{wat}"
-                            );
-                        }
-                    }
+                let ran = run_bounded(&compiled, &engine, [BASE, a, b]);
+                assert!(
+                    !ran.out_of_memory,
+                    "case {case} was admitted under {found:?} and addressed outside memory for \
+                     a={a}, b={b}:\n{wat}"
+                );
+                wrote |= ran.wrote.iter().any(|o| region.contains(o));
+                let outside = ran
+                    .wrote
+                    .iter()
+                    .find(|o| !region.contains(o) && !(framed && FRAME.contains(o)));
+                if let Some(bad) = outside {
+                    panic!(
+                        "case {case} was admitted under {found:?} and wrote offset {bad} (region \
+                         {region:?}) for a={a}, b={b}:\n{wat}"
+                    );
                 }
             }
         }
         admitted_and_wrote += u32::from(wrote);
     }
+    (admitted_count, admitted_and_wrote)
+}
+
+/// The analysis is only as good as the bodies someone thought to write for it.
+/// This runs it over bodies nobody wrote: every one it admits is executed
+/// across the arguments its guard allows, and must not write a byte outside
+/// the sixteen it was granted, nor address outside the memory at all, whether
+/// the run returns, traps or runs out of fuel.
+///
+/// It is a soundness check only. A generated body the analysis rejects says
+/// nothing; the count of admitted bodies with a reachable store is asserted so
+/// that the check cannot pass by admitting nothing interesting.
+#[test]
+fn no_generated_body_the_analysis_admits_writes_outside_its_region() {
+    let (admitted_count, admitted_and_wrote) = generated_bodies_stay_inside(false, 60);
     assert!(
         admitted_and_wrote >= 8,
         "too few admitted bodies reach a store ({admitted_and_wrote} of {admitted_count} \
          admitted) for this to be a check of anything"
     );
+}
+
+/// The same bodies with a stack frame around them, analyzed as the linker
+/// analyzes them: the frame proof sets the frame's own stores aside, and
+/// containment must still hold every generated store to the region. A byte
+/// written anywhere but the region and the frame fails.
+#[test]
+fn no_generated_body_with_a_frame_writes_outside_its_region_and_frame() {
+    let (admitted_count, admitted_and_wrote) = generated_bodies_stay_inside(true, 180);
+    assert!(
+        admitted_and_wrote >= FRAMED_FLOOR,
+        "too few admitted framed bodies reach a store ({admitted_and_wrote} of \
+         {admitted_count} admitted) for this to be a check of anything"
+    );
+}
+
+/// What setting an operand aside means, stated as a test: containment does
+/// not look at a framed operand at all. The store below is 100 bytes past a
+/// sixteen-byte region and is refused; named in the set, it is admitted. The
+/// set is therefore exactly the trust placed in the frame proof of
+/// [`crate::provenance`], which is its only producer, and an operand must
+/// never enter it on any other ground.
+#[test]
+fn a_framed_operand_is_trusted_to_the_frame_proof_and_not_checked_here() {
+    let wat = module(
+        "(param i32)",
+        "local.get 0 i32.const -1 i32.store offset=100",
+    );
+    let bytes = wat::parse_str(&wat).expect("valid WAT");
+    let module = ParsedModule::parse(&bytes).expect("parse");
+    let root = module.exported_func_index("f").expect("exports f");
+    let check = |framed: &FramedSites| {
+        verify_containment(&module, &[root], root, Some(&[Some(16)]), framed)
+    };
+
+    assert!(check(&FramedSites::new()).is_err(), "unframed, it escapes");
+    // Operator 2 is the store. Its neighbours and the copy-source slot of the
+    // same operator are different operands and excuse nothing.
+    for other in [
+        (root, 1, false),
+        (root, 3, false),
+        (root, 2, true),
+        (root + 1, 2, false),
+    ] {
+        assert!(check(&FramedSites::from([other])).is_err(), "{other:?}");
+    }
+    assert!(check(&FramedSites::from([(root, 2, false)])).is_ok());
 }
 
 // ===========================================================================
