@@ -1059,4 +1059,37 @@ mod tests {
             .to_string();
         assert!(msg.contains("Color") && msg.contains("Shade"), "{msg}");
     }
+
+    /// A constant's declared type is held to the visibility a parameter's is: a
+    /// qualified path to another file's private type is refused, though the
+    /// public constant of that type beside it stays readable.
+    #[test]
+    fn a_constant_of_another_files_private_type_is_refused() {
+        let files = [
+            (
+                vec![],
+                "use lib::t; const A: t::Hidden = t::H; pub fn main() -> bool { return A == t::H; }",
+            ),
+            (
+                vec!["lib", "t"],
+                "enum Hidden { Red, Blue } pub const H: Hidden = Hidden::Blue;",
+            ),
+        ];
+        let msg = try_type_check_multi_file(&files)
+            .err()
+            .expect("a private type must not be named across files")
+            .to_string();
+        assert!(msg.contains("cannot access private enum `Hidden`"), "{msg}");
+    }
+
+    /// An undeclared type on a constant is reported as an unknown type.
+    #[test]
+    fn a_constant_of_an_unknown_type_is_reported() {
+        let files = [(vec![], "const A: Missing = 1; pub fn main() {}")];
+        let msg = try_type_check_multi_file(&files)
+            .err()
+            .expect("an undeclared type must be refused")
+            .to_string();
+        assert!(msg.contains("unknown type `Missing`"), "{msg}");
+    }
 }

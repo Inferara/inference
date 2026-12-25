@@ -1254,6 +1254,13 @@ impl TypeChecker {
                     guard.validate_signature_for_def(inner_id, None, ctx);
                 }
             }
+            // A constant's declared type is a signature type too: it is
+            // re-resolved after imports bind, so it is validated here, where a
+            // qualified path to another file's private type is refused as it
+            // is in a parameter (#534).
+            Def::Constant { ty, .. } => {
+                self.validate_type(ctx.arena(), *ty, &[]);
+            }
             _ => {}
         }
     }
