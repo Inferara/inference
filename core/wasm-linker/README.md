@@ -570,12 +570,11 @@ caller-supplied at runtime.
 
 #### What Tier B guarantees — and what it does not
 
-Tier B proves **derivation**, not **containment**. Every address is shown to
-flow from a caller-supplied parameter; nothing shows it stays inside the region
-the caller intended to grant, and nothing can, because the analysis carries no
-sizes. All of these are admitted by design:
+Tier B admission rests on two proofs. The first, **derivation**, shows every
+address flows from a caller-supplied parameter. It carries no sizes, so by
+itself it passes all of these:
 
-| Admitted form | Where it actually lands |
+| Form derivation passes | Where it actually lands |
 |---|---|
 | `p + 1048576` | 1 MiB past the caller's pointer |
 | `p + q` (two parameters, no constant) | anywhere the caller's two values sum to |
@@ -594,22 +593,70 @@ separates it from `p + q` is not magnitude but *coefficient parity*, which is wh
 the lattice tracks that and rejects a sum whose two operands may share a
 parameter.
 
-**In practice this means an admitted external can address anywhere in the shared
-linear memory.** What limits the damage today is not this analysis but the end of
-the memory: an address past everything the program placed in it is out of bounds
-and traps. That is an accidental backstop, not a guarantee. It never covered the
-regions the program itself occupies — the shadow stack and, when the program
-declares module constants, the data region above it (see
-[Main-Module Data Segments](#main-module-data-segments)) — and it weakens as the
-declared memory grows beyond what the program uses. Issue #420 tracks closing
-the gap with a numeric/interval domain plus declared pointee sizes for
-`external fn` parameters. #333 supplies a related but narrower channel: a
+**Derivation alone therefore bounds nothing**: a body it admits can address
+anywhere in the shared linear memory. Containment is a second proof, run on
+every Tier-B closure whenever the link carries the `external fn` declarations
+(the checked mode the compiler always uses).
+
+#### Containment in the declared region
+
+Each parameter of an `external fn` grants the bytes of its declared type: an
+array or struct parameter is an address and grants `size_of(type)` bytes from
+it, and a scalar parameter grants none. The driver lowers those sizes into
+`ImportWriteSet::param_regions`, and the linker proves that every load, store,
+`memory.copy` and `memory.fill` of the closure stays inside one of them.
+
+The analysis is an abstract interpretation of the merged bytes. Every value is
+an offset range from at most one declared pointer parameter, with a stride, and
+its bounds may be affine in one scalar argument (`4*n - 4`). Branches refine
+ranges, loops are widened to the bounds the body itself compares against, and
+calls inside the closure are followed. It is sound and incomplete: what it
+cannot bound it rejects.
+
+| Body | Declared as | Verdict |
+|---|---|---|
+| `store at p + 12` | `p: [i32; 2]` | rejected, 4 bytes at offset 12 of 8 |
+| `store at p + 4` | `p: [i32; 2]` | linked |
+| `store at p` | `p: i32` | rejected, a scalar grants no memory |
+| `store at p + (i << 2)` | `p: [i32; 4], i: i32` | linked, guarded `0 <= i <= 3` |
+| `if (i >=u 4) return; store at p + (i << 2)` | same | linked, no guard |
+| `for i in 0..n { load p + 4*i }` | `p: [i32; 4], n: i32` | linked, guarded `n <= 4` |
+| `while (load p) { p += 4 }` | `p: [i32; 4]` | rejected, no upper bound |
+| `p + q` with both declared arrays | any | rejected, two regions in one address |
+
+A rejection is `LinkError::ExternEscapesDeclaredRegion` and names the access and
+the region it may leave.
+
+**Entry guards.** When the proof holds only under a bound on scalar arguments,
+typically a length, the merge enforces that bound: it prepends
+`local.get n; i32.const 4; i32.gt_s; if unreachable end` to the body the import
+resolves to and reports `LinkWarning::ContainmentGuardInserted` with the
+condition. A call that violates it traps at entry instead of reading or writing
+past the declared type. The guard is sufficient, not necessary, so it can
+refuse a call that would in fact have stayed inside; it is placed in the body
+itself, so calls to that function from inside the library meet it too; and a
+body two imports share is guarded by the intersection of what each needs.
+
+**What the proof assumes.** The caller's argument really does point at
+`size_of(type)` bytes of linear memory that end below 2^32. Inference codegen
+guarantees that for every compound argument it passes. The proof covers
+accesses only: it says nothing about an integer the external *returns*, nor
+about recursion, which it rejects.
+
+**The unchecked mode proves derivation only.** With `contracts: None` no
+declaration reaches the linker, so there is nothing to hold a body to. There
+the end of the memory is the only limit, an accidental backstop that never
+covered the regions the program itself occupies (the shadow stack and the
+constant region, see [Main-Module Data Segments](#main-module-data-segments)),
+and `LinkWarning::TierBInMultiPageMemory` says so when the output reserves more
+than one page.
+
+#333 supplies the companion channel: a
 declared **write set** — which of an external's parameters its merged body may
 store through, via `mut` on the `external fn` declaration — checked by the
 linker at link time (see [Declared Write-Set Check](#declared-write-set-check)).
-That check narrows *which* parameter a store may be attributed to; it says
-nothing about which bytes within that parameter's region are touched, so it does
-not by itself close the gap this section describes.
+That check narrows *which* parameter a store may be attributed to; which bytes
+within that parameter's region are touched is the containment proof's half.
 
 The constant region is worth a sentence of its own, because nothing in the
 program writes it. The declared path into it would be a `mut` parameter whose
@@ -662,13 +709,14 @@ declaring **no** `mut` parameter, never skipped — see
 [Entry Point](#entry-point) for the two `contracts` modes that decide whether
 this check runs at all.
 
-**This licenses derivation-to-a-parameter, not containment within it** — the
-same limit the previous section describes. `W ⊆ D` bounds which parameter a
-store's *address* derives from; it says nothing about which *bytes* the store
-touches or whether they stay inside the region the caller meant that
-parameter to grant. `external fn writer(mut a: [i32; 2], b: [i32; 2]);` whose
-body stores at `a + 8` — past `a`'s own two elements — links cleanly, because
-the address still derives from parameter 0.
+**This check by itself licenses derivation-to-a-parameter, not containment
+within it.** `W ⊆ D` bounds which parameter a store's *address* derives from;
+it says nothing about which *bytes* the store touches. `external fn
+writer(mut a: [i32; 2], b: [i32; 2]);` whose body stores at `a + 8` — past
+`a`'s own two elements — passes it, because the address still derives from
+parameter 0. That link is refused all the same, by the
+[containment proof](#containment-in-the-declared-region), which runs beside
+this check in the same mode.
 
 That narrower guarantee nonetheless licenses one thing safely:
 `core/wasm-codegen`'s by-reference optimization elides a compound parameter's
@@ -677,9 +725,8 @@ parameter at all. An empty declared set forces the structural "no `Store`
 access anywhere" fact above, and a closure that never stores cannot disturb a
 caller's elided copy — no containment property is needed for that narrower
 claim. A *mixed* declaration (`writer(mut a, b)`) still costs every parameter
-it reaches a copy, including `b`'s: per-position elision is deliberately not
-implemented, since it would need the containment property this check does not
-have. See `core/wasm-codegen/docs/arrays-and-memory.md` for the codegen side
+it reaches a copy, including `b`'s: per-position elision is not implemented.
+It would rest on the containment proof, which codegen does not consult. See `core/wasm-codegen/docs/arrays-and-memory.md` for the codegen side
 of this decision.
 
 The attribution's affine support also makes the required declaration broader
@@ -940,10 +987,12 @@ the `LinkWarning`s the merge raised alongside the bytes. A warning is never a
 defect found in the merged program: it states where the merge's own reach stops,
 at a point where the emitted artifact makes that limit visible, or where the
 program's own memory replaced a library's declared bound — a Tier-B external
-merged into a memory of more than one page, where an address past the caller's
-buffer lands in valid memory instead of trapping (see
-[What Tier B guarantees — and what it does not](#what-tier-b-guarantees--and-what-it-does-not),
-and issue #420); a growing library whose declared maximum the program's own
+merged with no declarations into a memory of more than one page, where an
+address past the caller's buffer lands in valid memory instead of trapping (see
+[What Tier B guarantees — and what it does not](#what-tier-b-guarantees--and-what-it-does-not));
+a bound on a scalar argument the containment proof needed and the merge
+enforces with an entry guard (see
+[Containment in the declared region](#containment-in-the-declared-region)); a growing library whose declared maximum the program's own
 memory replaced, so its `memory.grow` follows the program's maximum instead of
 its own declaration (see
 [Linear-Memory Reconciliation](#linear-memory-reconciliation)); a linked library

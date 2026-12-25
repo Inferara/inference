@@ -703,6 +703,11 @@ struct Slot {
     val: Val,
     local: Option<u32>,
     cond: Option<Cond>,
+    /// `(l, d)` when this value is local `l` as it stands plus the constant
+    /// `d`, added without wrapping in the abstract offset. An assignment of
+    /// such a value back to `l` is a step of an induction variable, which is
+    /// what keeps a [`Rel`] alive across it.
+    shift: Option<(u32, i64)>,
 }
 
 impl Slot {
@@ -711,6 +716,7 @@ impl Slot {
             val,
             local: None,
             cond: None,
+            shift: None,
         }
     }
 
@@ -718,7 +724,13 @@ impl Slot {
         val: Val::TOP,
         local: None,
         cond: None,
+        shift: None,
     };
+
+    /// The local this value is a constant step away from, and the step.
+    fn stepped(&self) -> Option<(u32, i64)> {
+        self.shift.or(self.local.map(|l| (l, 0)))
+    }
 
     fn operand(&self) -> Operand {
         Operand {
@@ -730,6 +742,64 @@ impl Slot {
     fn forget_locals(&mut self) {
         self.local = None;
         self.cond = None;
+        self.shift = None;
+    }
+}
+
+/// A linear tie between two locals: `offset(a) == q * offset(b) + c`, over
+/// the abstract offsets and without wrapping.
+///
+/// This is what an optimizer leaves behind when it strength-reduces an indexed
+/// loop: a pointer bumped by four while a counter falls by one. Neither local
+/// is bounded by anything the body compares it to, but the pair is tied, and
+/// the counter's exit test bounds the pointer through the tie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rel {
+    a: u32,
+    b: u32,
+    q: i64,
+    c: Lin,
+}
+
+/// Relations one state carries at most.
+const MAX_RELS: usize = 16;
+
+impl Rel {
+    /// Whether the two locals' values, when both are single values, satisfy
+    /// the relation.
+    fn holds_exactly(&self, locals: &[Val]) -> bool {
+        let (Some(a), Some(b)) = (locals.get(self.a as usize), locals.get(self.b as usize)) else {
+            return false;
+        };
+        if b.base.is_some() {
+            return false;
+        }
+        match (a.exact(), b.exact()) {
+            (Some(x), Some(y)) => y.mul(self.q).and_then(|t| t.add(self.c)) == Some(x),
+            _ => false,
+        }
+    }
+
+    /// The relation two locals stepping by constants satisfy, given their
+    /// values at two successive visits of a loop header.
+    fn between(a: u32, b: u32, first: &[Val], second: &[Val]) -> Option<Rel> {
+        let at = |vals: &[Val], i: u32| vals.get(i as usize).copied();
+        let (a0, b0, a1, b1) = (at(first, a)?, at(first, b)?, at(second, a)?, at(second, b)?);
+        if a0.base != a1.base || b0.base.is_some() || b1.base.is_some() {
+            return None;
+        }
+        let step = |x: Val, y: Val| {
+            let d = x.exact()?.neg().and_then(|n| y.exact()?.add(n))?;
+            (d.is_const() && d.c != 0).then_some(d.c)
+        };
+        let (da, db) = (step(a0, a1)?, step(b0, b1)?);
+        if da % db != 0 {
+            return None;
+        }
+        let q = da / db;
+        // c = a0 - q*b0
+        let c = b0.exact()?.mul(q)?.neg().and_then(|t| a0.exact()?.add(t))?;
+        Some(Rel { a, b, q, c })
     }
 }
 
@@ -738,6 +808,7 @@ struct State {
     locals: Vec<Val>,
     stack: Vec<Slot>,
     syms: Syms,
+    rels: Vec<Rel>,
 }
 
 impl State {
@@ -749,8 +820,63 @@ impl State {
         self.stack.push(Slot::plain(val));
     }
 
+    /// What local `index` holds: its own range, met with what every relation
+    /// defining it says given the other local's range.
     fn local(&self, index: u32) -> Val {
-        self.locals.get(index as usize).copied().unwrap_or(Val::TOP)
+        let mut val = self.locals.get(index as usize).copied().unwrap_or(Val::TOP);
+        for rel in self.rels.iter().filter(|r| r.a == index) {
+            let Some(b) = self.locals.get(rel.b as usize) else {
+                continue;
+            };
+            let term = |bound: Option<Lin>, low: bool| -> Option<Lin> {
+                let l = bound?;
+                l.mul(rel.q).and_then(|t| t.add(rel.c)).or_else(|| {
+                    // Two different symbols: fall back to a number.
+                    let scaled = l.mul(rel.q)?;
+                    let n = if low {
+                        scaled.min(&self.syms) + rel.c.min(&self.syms)
+                    } else {
+                        scaled.max(&self.syms) + rel.c.max(&self.syms)
+                    };
+                    fits_i64(n).map(Lin::konst)
+                })
+            };
+            let (lo, hi) = if rel.q >= 0 {
+                (term(b.lo, true), term(b.hi, false))
+            } else {
+                (term(b.hi, true), term(b.lo, false))
+            };
+            val.lo = max_bound(val.lo, lo, &self.syms);
+            val.hi = min_bound(val.hi, hi, &self.syms);
+        }
+        val
+    }
+
+    /// Assigns the value in `slot` to local `index`. A relation over that
+    /// local survives only when the value is the local itself moved by a
+    /// constant.
+    fn assign_local(&mut self, index: u32, slot: &Slot) {
+        match slot.stepped() {
+            Some((l, d)) if l == index => {
+                self.rels.retain_mut(|rel| {
+                    let adjusted = if rel.a == index {
+                        rel.c.add_const(d)
+                    } else if rel.b == index {
+                        d.checked_mul(rel.q)
+                            .and_then(i64::checked_neg)
+                            .and_then(|t| rel.c.add_const(t))
+                    } else {
+                        Some(rel.c)
+                    };
+                    adjusted.is_some_and(|c| {
+                        rel.c = c;
+                        true
+                    })
+                });
+            }
+            _ => self.rels.retain(|rel| rel.a != index && rel.b != index),
+        }
+        self.set_local(index, slot.val);
     }
 
     fn current(&self, operand: Operand) -> Val {
@@ -763,6 +889,9 @@ impl State {
         for slot in &mut self.stack {
             if slot.local == Some(index) {
                 slot.local = None;
+            }
+            if slot.shift.is_some_and(|(l, _)| l == index) {
+                slot.shift = None;
             }
             if let Some(cond) = &mut slot.cond {
                 for operand in [&mut cond.lhs, &mut cond.rhs] {
@@ -819,6 +948,7 @@ impl State {
                 val: merge(a.val, b.val, &[]),
                 local: if a.local == b.local { a.local } else { None },
                 cond: if a.cond == b.cond { a.cond } else { None },
+                shift: if a.shift == b.shift { a.shift } else { None },
             })
             .collect();
         let syms = self
@@ -827,10 +957,41 @@ impl State {
             .zip(&other.syms)
             .map(|(a, b)| (a.0.min(b.0), a.1.max(b.1)))
             .collect();
+        // A relation survives a merge when each side either carries it or
+        // satisfies it outright. At a loop header, two successive visits with
+        // locals stepping by constants also propose the relation that ties
+        // them; it is kept only while the next trip round re-establishes it.
+        let holds = |st: &State, rel: &Rel| st.rels.contains(rel) || rel.holds_exactly(&st.locals);
+        let mut rels: Vec<Rel> = self
+            .rels
+            .iter()
+            .chain(&other.rels)
+            .filter(|rel| holds(self, rel) && holds(other, rel))
+            .copied()
+            .collect();
+        if widen.is_some() {
+            let n = u32::try_from(self.locals.len()).unwrap_or(0);
+            for a in 0..n {
+                for b in 0..n {
+                    if a != b
+                        && let Some(rel) = Rel::between(a, b, &self.locals, &other.locals)
+                    {
+                        rels.push(rel);
+                    }
+                }
+            }
+        }
+        let mut seen: Vec<Rel> = Vec::new();
+        for rel in rels {
+            if seen.len() < MAX_RELS && !seen.contains(&rel) {
+                seen.push(rel);
+            }
+        }
         State {
             locals,
             stack,
             syms,
+            rels: seen,
         }
     }
 
@@ -1335,6 +1496,13 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
         Err(Abort)
     }
 
+    /// A bare value used as a condition is a comparison with zero.
+    fn note_truthiness(&mut self, slot: &Slot) {
+        if slot.cond.is_none() {
+            self.note_comparison(slot, &Slot::plain(Val::konst(0)));
+        }
+    }
+
     /// Remembers that `a` was compared against `b`: if `a` is a local and `b`
     /// a single value, that value is where a loop over the local may stop.
     fn note_comparison(&mut self, a: &Slot, b: &Slot) {
@@ -1397,6 +1565,7 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
             locals: outer.locals.clone(),
             stack: outer.stack[outer.stack.len() - take..].to_vec(),
             syms: outer.syms.clone(),
+            rels: outer.rels.clone(),
         }
     }
 
@@ -1423,6 +1592,7 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                     locals: inner.locals.clone(),
                     stack,
                     syms: inner.syms.clone(),
+                    rels: inner.rels.clone(),
                 }
             }
             // No path reaches the end of the block. What follows is dead code;
@@ -1433,6 +1603,7 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                     locals: vec![Val::TOP; outer.locals.len()],
                     stack,
                     syms: outer.syms.clone(),
+                    rels: Vec::new(),
                 }
             }
         }
@@ -1769,19 +1940,21 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                     val,
                     local: Some(*local_index),
                     cond: None,
+                    shift: None,
                 });
             }
             LocalSet { local_index } => {
                 let v = state.pop();
-                state.set_local(*local_index, v.val);
+                state.assign_local(*local_index, &v);
             }
             LocalTee { local_index } => {
                 let v = state.pop();
-                state.set_local(*local_index, v.val);
+                state.assign_local(*local_index, &v);
                 state.stack.push(Slot {
                     val: v.val,
                     local: Some(*local_index),
                     cond: v.cond,
+                    shift: None,
                 });
             }
             I32Const { value } => state.push(Val::konst(i64::from(*value))),
@@ -1861,6 +2034,7 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                 let c = state.pop();
                 let b = state.pop();
                 let a = state.pop();
+                self.note_truthiness(&c);
                 let cond = truthiness(&c);
                 let pick = |st: &State, s: &Slot| s.local.map_or(s.val, |l| st.local(l));
                 let on_true = self.refine(state, &cond, true);
@@ -1903,6 +2077,7 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
             }
             BrIf { relative_depth } => {
                 let c = state.pop();
+                self.note_truthiness(&c);
                 let cond = truthiness(&c);
                 if let Some(taken) = self.refine(state, &cond, true) {
                     accumulate(branch_acc, *relative_depth, &taken);
@@ -1927,14 +2102,41 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
             Nop => {}
 
             I32Add | I64Add => {
-                let b = state.pop().val;
-                let a = state.pop().val;
-                state.push(val_add(a, b, &state.syms));
+                let b = state.pop();
+                let a = state.pop();
+                let shift = match (a.stepped(), b.stepped()) {
+                    (Some((l, d)), _) if b.val.base.is_none() => b
+                        .val
+                        .exact_const()
+                        .and_then(|k| d.checked_add(k))
+                        .map(|d| (l, d)),
+                    (_, Some((l, d))) if a.val.base.is_none() => a
+                        .val
+                        .exact_const()
+                        .and_then(|k| d.checked_add(k))
+                        .map(|d| (l, d)),
+                    _ => None,
+                };
+                state.stack.push(Slot {
+                    shift,
+                    ..Slot::plain(val_add(a.val, b.val, &state.syms))
+                });
             }
             I32Sub | I64Sub => {
-                let b = state.pop().val;
-                let a = state.pop().val;
-                state.push(val_sub(a, b, &state.syms));
+                let b = state.pop();
+                let a = state.pop();
+                let shift = match a.stepped() {
+                    Some((l, d)) if b.val.base.is_none() => b
+                        .val
+                        .exact_const()
+                        .and_then(|k| d.checked_sub(k))
+                        .map(|d| (l, d)),
+                    _ => None,
+                };
+                state.stack.push(Slot {
+                    shift,
+                    ..Slot::plain(val_sub(a.val, b.val, &state.syms))
+                });
             }
             I32Mul | I64Mul => {
                 let b = state.pop().val;
@@ -2039,6 +2241,7 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                     val: Val::range(0, 1),
                     local: None,
                     cond: Some(cond),
+                    shift: None,
                 });
             }
 
@@ -2077,6 +2280,7 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                     state.stack.push(Slot {
                         val: Val::range(0, 1),
                         local: None,
+                        shift: None,
                         cond: Some(Cond {
                             op: cmp,
                             signed,
@@ -2430,6 +2634,7 @@ fn analyze_function(
         locals,
         stack: Vec::new(),
         syms: syms.clone(),
+        rels: Vec::new(),
     };
     let outcome = interp.interpret(0, body_end, entry, 0).map(|_| ());
     attempt.call_stack.pop();
@@ -2486,90 +2691,133 @@ pub(crate) fn verify_containment(
         .collect();
 
     let full: Syms = vec![(I32_MIN, I32_MAX); params];
-    let mut assumed = full.clone();
-    let mut last_failure = String::new();
 
-    for _ in 0..MAX_ATTEMPTS {
-        let assumed_now = assumed.clone();
-        let mut attempt = Attempt {
-            module,
-            closure: &closure,
-            regions,
-            steps: 0,
-            failures: Vec::new(),
-            failed: 0,
-            assumed: &assumed_now,
-            settling: 0,
-            hints: Vec::new(),
-            soft_hints: Vec::new(),
-            call_stack: Vec::new(),
-            verified: std::collections::HashSet::new(),
-            no_grant,
-        };
-        let aborted = analyze_function(&mut attempt, root, &args, &assumed, 0).is_err();
-
-        if !aborted && attempt.failed == 0 {
-            let params = (0..params)
-                .filter(|&i| is_symbol(i) && assumed[i] != full[i])
-                .map(|i| GuardedParam {
-                    param: u32::try_from(i).unwrap_or(u32::MAX),
-                    min: (assumed[i].0 != I32_MIN).then_some(assumed[i].0 as i32),
-                    max: (assumed[i].1 != I32_MAX).then_some(assumed[i].1 as i32),
-                })
-                .collect();
-            return Ok(EntryGuard { params });
-        }
-
-        last_failure = attempt.failures.last().cloned().unwrap_or_default();
-
-        // Tighten the assumption by every bound a failed check asked for. When
-        // none of them narrows it, nothing a guard could enforce repairs the
-        // closure.
-
-        let mut next = assumed.clone();
-        for hint in &attempt.hints {
-            let Some(range) = next.get_mut(hint.sym as usize) else {
-                continue;
+    // Proves containment over a box of scalar arguments, narrowing the box by
+    // what failed checks ask for. Returns the box the proof holds on.
+    let prove = |start: Syms| -> Result<Syms, String> {
+        let mut assumed = start;
+        let mut last_failure = String::new();
+        for _ in 0..MAX_ATTEMPTS {
+            let assumed_now = assumed.clone();
+            let mut attempt = Attempt {
+                module,
+                closure: &closure,
+                regions,
+                steps: 0,
+                failures: Vec::new(),
+                failed: 0,
+                assumed: &assumed_now,
+                settling: 0,
+                hints: Vec::new(),
+                soft_hints: Vec::new(),
+                call_stack: Vec::new(),
+                verified: std::collections::HashSet::new(),
+                no_grant,
             };
-            if let Some(m) = hint.min {
-                range.0 = range.0.max(m);
+            let aborted = analyze_function(&mut attempt, root, &args, &assumed, 0).is_err();
+            if !aborted && attempt.failed == 0 {
+                return Ok(assumed);
             }
-            if let Some(m) = hint.max {
-                range.1 = range.1.min(m);
-            }
-        }
-        if next == assumed {
-            // Nothing was demanded that narrows the assumption. Try the
-            // mildest of what was merely wanted, one symbol at a time.
-            let mut mildest: std::collections::BTreeMap<u32, i64> =
-                std::collections::BTreeMap::new();
-            for hint in &attempt.soft_hints {
-                if let Some(min) = hint.min {
-                    mildest
-                        .entry(hint.sym)
-                        .and_modify(|m| *m = (*m).min(min))
-                        .or_insert(min);
+            last_failure = attempt.failures.last().cloned().unwrap_or_default();
+
+            // Tighten the assumption by every bound a failed check asked for.
+            // When none of them narrows it, nothing a guard could enforce
+            // repairs the closure.
+            let mut next = assumed.clone();
+            for hint in &attempt.hints {
+                let Some(range) = next.get_mut(hint.sym as usize) else {
+                    continue;
+                };
+                if let Some(m) = hint.min {
+                    range.0 = range.0.max(m);
+                }
+                if let Some(m) = hint.max {
+                    range.1 = range.1.min(m);
                 }
             }
-            for (sym, min) in mildest {
-                if let Some(range) = next.get_mut(sym as usize) {
-                    range.0 = range.0.max(min);
+            if next == assumed {
+                // Nothing was demanded that narrows the assumption. Try the
+                // mildest of what was merely wanted, one symbol at a time.
+                let mut mildest: std::collections::BTreeMap<u32, i64> =
+                    std::collections::BTreeMap::new();
+                for hint in &attempt.soft_hints {
+                    if let Some(min) = hint.min {
+                        mildest
+                            .entry(hint.sym)
+                            .and_modify(|m| *m = (*m).min(min))
+                            .or_insert(min);
+                    }
+                }
+                for (sym, min) in mildest {
+                    if let Some(range) = next.get_mut(sym as usize) {
+                        range.0 = range.0.max(min);
+                    }
                 }
             }
+            if next == assumed {
+                break;
+            }
+            if let Some(i) = next.iter().position(|r| r.0 > r.1) {
+                return Err(format!(
+                    "no value of parameter {i} keeps every access inside the declared regions \
+                     ({last_failure})"
+                ));
+            }
+            assumed = next;
         }
-        if next == assumed {
-            break;
+        Err(last_failure)
+    };
+
+    // Whether a scalar is negative often decides which path a body takes
+    // before any access, where no failed check can ask about it. So when the
+    // proof fails over every argument, retry with one scalar non-negative,
+    // then with all of them; the first failure is the one reported.
+    let symbols: Vec<usize> = (0..params).filter(|&i| is_symbol(i)).collect();
+    let non_negative = |which: &[usize]| {
+        let mut start = full.clone();
+        for &i in which {
+            start[i].0 = 0;
         }
-        if let Some(i) = next.iter().position(|r| r.0 > r.1) {
-            return Err(ContainmentError::Escape(format!(
-                "no value of parameter {i} keeps every access inside the declared regions \
-                 ({last_failure})"
-            )));
+        start
+    };
+    let mut proved = match prove(full.clone()) {
+        Ok(proved) => proved,
+        Err(first) => symbols
+            .iter()
+            .map(|&i| vec![i])
+            .chain((symbols.len() > 1).then(|| symbols.clone()))
+            .find_map(|which| prove(non_negative(&which)).ok())
+            .ok_or(ContainmentError::Escape(first))?,
+    };
+
+    // A proof that needed a scalar to be non-negative says nothing about the
+    // negative half, and a body commonly handles that half by itself: a count
+    // clamped at zero runs no iteration at all. Prove the half separately and,
+    // when it holds right up to -1, the two ranges are one. Every other
+    // scalar keeps the narrower of its two ranges, on which both proofs hold.
+    for i in 0..params {
+        if !is_symbol(i) || proved[i].0 != 0 {
+            continue;
         }
-        assumed = next;
+        let mut below = proved.clone();
+        below[i] = (I32_MIN, -1);
+        if let Ok(mut below) = prove(below)
+            && below[i].1 == -1
+        {
+            below[i].1 = proved[i].1;
+            proved = below;
+        }
     }
 
-    Err(ContainmentError::Escape(last_failure))
+    let params = (0..params)
+        .filter(|&i| is_symbol(i) && proved[i] != full[i])
+        .map(|i| GuardedParam {
+            param: u32::try_from(i).unwrap_or(u32::MAX),
+            min: (proved[i].0 != I32_MIN).then_some(proved[i].0 as i32),
+            max: (proved[i].1 != I32_MAX).then_some(proved[i].1 as i32),
+        })
+        .collect();
+    Ok(EntryGuard { params })
 }
 
 #[cfg(test)]

@@ -49,7 +49,7 @@
 //! depends on and the *parity* of their coefficients, never a magnitude; it
 //! cannot represent "how far from `p`".
 //!
-//! So all of these are admitted, by design:
+//! So all of these pass **this** analysis, by design:
 //!
 //! ```text
 //! store at p + 1048576          ; a constant displacement, unbounded
@@ -71,22 +71,25 @@
 //! why the lattice tracks that and rejects a sum whose two operands may share a
 //! parameter.
 //!
-//! The practical consequence is worth stating plainly, because it is easy to
-//! read the contract above as stronger than it is: **an admitted external can
-//! address anywhere in the shared linear memory.** What limits the damage today
-//! is not this analysis but the end of the memory: an address past everything
-//! the program placed in it is out of bounds and traps. That is an *accidental
-//! backstop*, not a guarantee. It never covered the regions the program itself
-//! occupies — the shadow stack and, when the program declares module constants,
-//! the data region above it (see below) — and it weakens as soon as the memory
-//! is larger than what the program actually uses. The linear memory is
-//! configurable, so a merge that admits a Tier-B closure into more than one
-//! page says so: [`crate::LinkWarning::TierBInMultiPageMemory`].
+//! Derivation alone therefore bounds nothing: a body this module admits can
+//! address anywhere in the shared linear memory. Containment is a separate
+//! proof, [`crate::containment`], which [`crate::tier`] runs on every closure
+//! admitted here whenever the link carries the `external fn` declarations (the
+//! checked mode the compiler always links under). It tracks each address as an
+//! offset range from one declared pointer parameter, holds every access to the
+//! byte size of that parameter's declared type, and rejects each shape in the
+//! list above unless the body itself bounds it. The two analyses are kept
+//! apart on purpose: this one answers *whose* address a value is, with parity
+//! and no magnitudes, and that one answers *how far* from it, with magnitudes
+//! and one root per value.
 //!
-//! Closing the gap needs a numeric/interval domain over addresses (with
-//! occurrence multiplicity, so a repeated parameter cannot fold away) plus
-//! declared pointee sizes for `external fn` parameters, which no channel
-//! currently carries into this crate. Tracked in issue #420.
+//! In the unchecked mode (`contracts: None`) no declaration reaches the
+//! linker, so there are no sizes to hold a body to and only derivation is
+//! proved. What limits the damage there is the end of the memory, an
+//! *accidental backstop* and not a guarantee: it never covered the regions the
+//! program itself occupies, and it weakens as soon as the memory is larger than
+//! what the program uses. A merge that admits a Tier-B closure unchecked into
+//! more than one page says so: [`crate::LinkWarning::TierBInMultiPageMemory`].
 //!
 //! ### The constant region above the stack
 //!
@@ -106,11 +109,11 @@
 //! `mut`, the write-set check — in the checked mode the compiler always links
 //! under — refuses a closure that stores through that parameter.
 //!
-//! That closes the declared path and nothing more. The derivation-not-containment
-//! gap above applies to the region exactly as it applies to the stack: a scalar
-//! `i32` the program passes, or a displacement past a granted buffer, can
-//! address a constant just as it can address a caller's frame, and nothing here
-//! sees the difference. Closing it is the same issue #420.
+//! That closes the declared write path. The undeclared ones, a scalar `i32`
+//! used as an address or a displacement past a granted buffer, are what the
+//! containment proof refuses: a scalar grants no memory and an array or struct
+//! grants exactly its own bytes, so neither can reach a constant, whichever
+//! region the argument happens to live in.
 //!
 //! ## The lattice
 //!
@@ -333,9 +336,10 @@
 //! It bounds which root parameter a store's address *derives from*, and says
 //! nothing about which bytes are written — for exactly the reason the derivation
 //! property says nothing about containment. A store at `p + 1048576` is
-//! attributed to `p` and lands nowhere near what the caller granted. A consumer
-//! that needs "the write stayed inside the region" needs the numeric domain of
-//! issue #420, not this.
+//! attributed to `p` and lands nowhere near what the caller granted. "The write
+//! stayed inside the region" is the claim [`crate::containment`] proves, over
+//! the same closure, and a consumer that needs it must rest on that proof and
+//! not on this set.
 
 use inf_wasmparser::{BinaryReader, BlockType, FunctionBody, Operator};
 

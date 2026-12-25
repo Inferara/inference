@@ -14,12 +14,16 @@
 //!   address derives from a function parameter — a closure that fabricates an
 //!   address from a constant or its own state would alias the host program's
 //!   memory and is rejected as Tier C instead.
-//!   Tier B admission proves *derivation*, not *containment*: the addresses are
-//!   shown to flow from caller parameters, not to stay inside the region the
-//!   caller granted. `p + 1048576`, `p + q` and `2p` are all admitted, and a
-//!   loop may walk a caller pointer off the end of any buffer. See the "What
-//!   this proves, and what it does not" section of [`crate::provenance`] before
-//!   relying on Tier B for a bounds property; issue #420 tracks closing it.
+//!   Derivation is not containment: `p + 1048576` and `p + q` both flow from
+//!   caller parameters. So a Tier-B closure linked under its `external fn`
+//!   declaration is also held to [`crate::containment`]: every load and store
+//!   must stay inside the bytes of the declared type of the pointer parameter
+//!   it derives from, a scalar parameter grants none, and a closure that may
+//!   leave them is rejected with
+//!   [`crate::LinkError::ExternEscapesDeclaredRegion`]. Where the proof needs a
+//!   bound on a scalar argument (a length), the merge enforces it with an
+//!   entry guard and reports [`crate::LinkWarning::ContainmentGuardInserted`].
+//!   Only the unchecked mode, which has no declarations, stops at derivation.
 //! - **Tier C** — own static data or table/element use: merging would require
 //!   relocating data and rewriting absolute addresses, which needs relocation
 //!   metadata the static merge does not consume. Rejected with a clear error.
@@ -78,8 +82,8 @@
 //! What merging globals changes is how often the shape occurs: a stack-pointer
 //! global is standard in the artifacts this feature exists to accept, whereas a
 //! bare address constant is not. Closing it needs the callee-side counterpart of
-//! the pointee-size channel issue #420 tracks — a claim about what a returned
-//! integer *means* — and neither exists today.
+//! the pointee-size channel the containment proof reads — a claim about what a
+//! returned integer *means* — and no declaration carries one today.
 //!
 //! # Merging globals excludes placing external data segments
 //!

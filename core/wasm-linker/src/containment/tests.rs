@@ -957,3 +957,122 @@ fn a_bound_no_argument_can_meet_is_a_rejection_not_a_guard() {
         "{outcome:?}"
     );
 }
+
+// ===========================================================================
+// Strength-reduced loops: a pointer tied to a counter
+// ===========================================================================
+
+/// The shape an optimizer leaves for `for i in 0..n { p[i] = -1 }`: the index
+/// is gone, the pointer is bumped, and a clamped count falls to zero.
+const COUNTED_BUMP: &str = "(local i32)
+     local.get 1 i32.const 0 local.get 1 i32.const 0 i32.gt_s select local.set 1
+     (loop
+       (block local.get 1 br_if 0 return)
+       local.get 1 i32.const -1 i32.add local.set 1
+       local.get 0 i32.const -1 i32.store
+       local.get 0 i32.const STEP i32.add local.set 0
+       br 0)";
+
+#[test]
+fn a_pointer_bumped_while_a_clamped_count_falls_is_guarded_by_the_count() {
+    let wat = module("(param i32 i32)", &COUNTED_BUMP.replace("STEP", "4"));
+    // A negative count is clamped by the body and must stay callable.
+    admitted(&wat, &[Some(16), None], &guard(&[(1, None, Some(4))]));
+    escapes(&wat, &[Some(16), None], &[BASE, 5]);
+}
+
+#[test]
+fn the_tie_between_pointer_and_count_carries_the_stride() {
+    let wat = module("(param i32 i32)", &COUNTED_BUMP.replace("STEP", "8"));
+    // Stores of four bytes eight apart: the last one starts at 8 * (n - 1).
+    admitted(&wat, &[Some(16), None], &guard(&[(1, None, Some(2))]));
+    admitted(&wat, &[Some(20), None], &guard(&[(1, None, Some(3))]));
+    admitted(&wat, &[Some(11), None], &guard(&[(1, None, Some(1))]));
+}
+
+#[test]
+fn a_count_that_does_not_fall_on_every_trip_ties_nothing() {
+    // The pointer moves on every trip but the count only on some, so the count
+    // says nothing about how far the pointer has gone.
+    let wat = module(
+        "(param i32 i32)",
+        "(loop
+           (block local.get 1 br_if 0 return)
+           local.get 0 i32.load8_u if
+             local.get 1 i32.const -1 i32.add local.set 1
+           end
+           local.get 0 i32.const 1 i32.store8
+           local.get 0 i32.const 1 i32.add local.set 0
+           br 0)",
+    );
+    rejected(&wat, &[Some(16), None]);
+}
+
+#[test]
+fn a_count_reloaded_inside_the_loop_ties_nothing() {
+    // The count is overwritten from memory mid-loop: whatever tied it to the
+    // pointer before no longer does.
+    let wat = module(
+        "(param i32 i32)",
+        "(loop
+           (block local.get 1 br_if 0 return)
+           local.get 0 i32.load8_u local.set 1
+           local.get 0 i32.const 1 i32.store8 offset=1
+           local.get 0 i32.const 1 i32.add local.set 0
+           br 0)",
+    );
+    rejected(&wat, &[Some(16), None]);
+}
+
+#[test]
+fn an_index_counting_up_beside_a_bumped_pointer_is_tied_too() {
+    // i = 0; while (i <s n) { *p = -1; p += 4; i++ }
+    let wat = module(
+        "(param i32 i32)",
+        "(local i32)
+         (block (loop
+           local.get 2 local.get 1 i32.ge_s br_if 1
+           local.get 0 i32.const -1 i32.store
+           local.get 0 i32.const 4 i32.add local.set 0
+           local.get 2 i32.const 1 i32.add local.set 2
+           br 0))",
+    );
+    admitted(&wat, &[Some(16), None], &guard(&[(1, None, Some(4))]));
+    escapes(&wat, &[Some(16), None], &[BASE, 5]);
+}
+
+// ===========================================================================
+// A body a foreign optimizer wrote
+// ===========================================================================
+
+/// `sum_n` from the committed `rustc` artifact: the loop a real optimizer
+/// emitted for `while i < n { total += *p.offset(i) }`, not one written to
+/// suit the analysis.
+#[test]
+fn the_committed_rustc_pointer_walk_is_guarded_by_its_length() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/test_data/wasmlib/rustlib.wasm"
+    );
+    let bytes = std::fs::read(path).expect("the committed artifact is readable");
+    let module = ParsedModule::parse(&bytes).expect("parse");
+    let root = module.exported_func_index("sum_n").expect("exports sum_n");
+    let verdict = |regions: &[Option<u32>]| {
+        verify_containment(&module, &[root], root, Some(regions)).map_err(|e| match e {
+            ContainmentError::Escape(reason) => reason,
+            ContainmentError::Link(e) => format!("link error: {e}"),
+        })
+    };
+    assert_eq!(
+        verdict(&[Some(16), None]),
+        Ok(guard(&[(1, None, Some(4))])),
+        "four declared elements admit a count of at most four"
+    );
+    assert_eq!(
+        verdict(&[Some(64), None]),
+        Ok(guard(&[(1, None, Some(16))])),
+        "the bound must follow the declared size"
+    );
+    let scalar = verdict(&[None, None]).expect_err("a scalar pointer grants nothing");
+    assert!(scalar.contains("not an address"), "got: {scalar}");
+}

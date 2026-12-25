@@ -253,11 +253,12 @@ compound argument at a `mut` `external fn` parameter unless it is rooted at a
 `mut` binding, which a `const` is not, and the repair it suggests copies the
 constant into a `mut` binding on the stack; a closure that stores through a
 parameter not declared `mut` fails the
-[declared write-set check](#the-declared-write-set-check). That covers the
-declared path and nothing more. Tier B proves derivation, not containment, so
-an address the program passes as a scalar `i32`, or a displacement past a
-granted buffer, can reach a constant exactly as it can reach a caller's frame —
-the gap issue #420 tracks.
+[declared write-set check](#the-declared-write-set-check). The undeclared
+paths, an address passed as a scalar `i32` or a displacement past a granted
+buffer, are refused by
+[containment](#containment-in-the-declared-region): a scalar grants no memory
+and a compound parameter grants exactly its own bytes, so neither reaches a
+constant.
 
 ### The Example from the Repository
 
@@ -278,13 +279,17 @@ external fn sum(a: i32, b: i32) -> i32;
 external fn neg(a: i32) -> i32;
 use { sum, neg } from arith;
 
-external fn store_at(mut ptr: i32, val: i32);
-external fn load_at(ptr: i32) -> i32;
+external fn store_at(mut cell: [i32; 1], val: i32);
+external fn load_at(cell: [i32; 1]) -> i32;
 use { store_at, load_at } from memlib;
 
-external fn sort_pair(mut ptr: i32);
+external fn sort_pair(mut pair: [i32; 2]);
 use { sort_pair } from sortlib;
 ```
+
+The memory-touching declarations take arrays, not `i32` addresses: the declared
+type is what tells the linker how many bytes each body may touch (see
+[Containment in the Declared Region](#containment-in-the-declared-region)).
 
 `arith` is pure arithmetic (Tier A). `memlib` and `sortlib` access memory only
 through the caller-supplied pointer (Tier B). `sort_pair` transitively calls a
@@ -495,6 +500,89 @@ inner2(addr, count):
   count is i32.const 0x8000 → Const, mask = {} → mask ⊄ trusted → Tier C ✗
 ```
 
+### Containment in the Declared Region
+
+Derivation says whose address a value is. It says nothing about how far from
+it the access lands: `p + 1048576` and `p + (i << 2)` for any `i` both derive
+from the caller's parameters. So every Tier-B closure linked under its
+`external fn` declaration is held to a second proof, **containment**.
+
+Each parameter grants the bytes of its declared type. An array or struct
+parameter is an address, and grants `size_of(type)` bytes starting there. A
+scalar parameter grants none. The compiler lowers those sizes next to the
+write set, and the linker proves that every load, store, `memory.copy` and
+`memory.fill` in the closure stays inside one of the granted regions.
+
+```inference
+external fn poke(mut p: [i32; 2]);
+use { poke } from pokelib;
+```
+
+```wat
+(func (export "poke") (param i32)
+  local.get 0
+  i32.const 7
+  i32.store offset=12)   ;; bytes 12..16 of an 8-byte array
+```
+
+```text
+error: merged external `pokelib::poke` is not proven to stay inside the memory
+its `external fn` declaration grants: function 0: a 4-byte store may reach
+byte 12 of parameter 0, past its 8 declared bytes
+```
+
+The analysis is an abstract interpretation of the merged bytes. A value is an
+offset range from at most one declared pointer parameter, with a stride; its
+bounds may be affine in one scalar argument, so `4*n - 4` is a bound it can
+hold. Comparisons refine ranges on each branch, a loop is widened to the
+bounds its own body compares against, and calls inside the closure are
+followed. The analysis is sound and incomplete: an access it cannot bound is
+rejected, including one that happens to be safe for a reason it does not
+model, such as a walk that stops on a sentinel stored in memory.
+
+| Body | Declared as | Verdict |
+|------|-------------|---------|
+| `store at p + 12` | `p: [i32; 2]` | rejected |
+| `store at p + 4` | `p: [i32; 2]` | linked |
+| `load at p` | `p: i32` | rejected, a scalar grants no memory |
+| `store at p + (i << 2)` | `p: [i32; 4], i: i32` | linked, guarded `0 <= i <= 3` |
+| `if (i >=u 4) return; store at p + (i << 2)` | `p: [i32; 4], i: i32` | linked, no guard |
+| `for k in 0..n { load p + 4*k }` | `p: [i32; 4], n: i32` | linked, guarded `n <= 4` |
+| `while (load p) { p += 4 }` | `p: [i32; 4]` | rejected, no upper bound |
+
+**Entry guards.** A library routine that takes a buffer and a length is safe
+exactly when the length fits the buffer, and no analysis of its body can make
+that true for every argument. When containment holds only under a bound on
+scalar arguments, the merge enforces the bound. It prepends a test to the
+merged body:
+
+```wat
+local.get 1      ;; n
+i32.const 4
+i32.gt_s
+if unreachable end
+```
+
+and reports a `ContainmentGuardInserted` warning stating the condition. A call
+that violates it traps at entry instead of reading or writing past the declared
+type. Three properties of the guard are worth knowing. It is sufficient, not
+necessary, so it can refuse a call that would have stayed inside. It lives in
+the body, so a call to that function from inside the library meets it as well.
+And a body two imports resolve to is guarded by the intersection of what each
+needs.
+
+**What the proof assumes.** The argument really does point at `size_of(type)`
+bytes of linear memory ending below 2^32, which Inference codegen guarantees
+for every compound argument it passes. The proof covers accesses only. It
+makes no claim about an integer an external returns, and it rejects a
+recursive closure outright.
+
+**The unchecked mode stops at derivation.** A caller of the library API that
+passes no declarations gives the linker no sizes, so there is nothing to hold
+a body to. In that mode the end of the memory is the only limit, and a
+`TierBInMultiPageMemory` warning says so when the output reserves more than
+one page.
+
 ### The Declared Write-Set Check
 
 Tier-B admission proves that every memory address a closure computes *derives
@@ -530,16 +618,15 @@ declaring **no** `mut` parameter, never skipped — see
 for the two `contracts` modes that decide whether the check runs at all, and
 for which callers use each one.
 
-**This check licenses derivation-to-a-parameter, not containment within it** —
-the same limit [Tier-B Provenance Analysis](#tier-b-provenance-analysis)
-describes. `W ⊆ D` bounds which parameter a store's *address* derives from; it
-says nothing about which *bytes* the store touches, or whether they stay
-inside the region the caller meant that parameter to grant. A declaration
+**This check by itself licenses derivation-to-a-parameter, not containment
+within it.** `W ⊆ D` bounds which parameter a store's *address* derives from;
+it says nothing about which *bytes* the store touches. A declaration
 `external fn writer(mut a: [i32; 2], b: [i32; 2]);` whose body stores at `a +
-8` — past `a`'s own two elements — links cleanly, because the address still
-derives from parameter 0. Closing that gap needs the numeric/interval domain
-issue #420 tracks; the write-set check narrows *which* parameter a store may
-be attributed to, not *where* within it the store lands.
+8` — past `a`'s own two elements — passes it, because the address still
+derives from parameter 0. That link is refused all the same, by
+[containment](#containment-in-the-declared-region), which runs beside this
+check: the write set says *which* parameter a store may be attributed to, and
+containment says *where* within it the store lands.
 
 That narrower guarantee is nonetheless enough to license one thing safely:
 `core/wasm-codegen`'s by-reference optimization elides a compound parameter's
@@ -548,25 +635,24 @@ parameter at all. An empty declared set forces the structural "no `Store`
 access anywhere" fact above, and a closure that never stores cannot disturb a
 caller's elided copy — no containment property is needed for that narrower
 claim. A *mixed* declaration (`writer(mut a, b)`) still costs every parameter
-it reaches a copy, including `b`'s: per-position elision is deliberately not
-implemented, because it would need the containment property this check does
-not have. See `core/wasm-codegen/docs/arrays-and-memory.md` for the codegen
+it reaches a copy, including `b`'s: per-position elision is not implemented.
+It would rest on the containment proof, which codegen does not consult. See `core/wasm-codegen/docs/arrays-and-memory.md` for the codegen
 side of this decision.
 
 The attributed set can also be broader than "this parameter is itself a
-written-through address" suggests, for a reason distinct from the
-containment gap above: the attribution is affine, and it counts every
+written-through address" suggests, for a reason that has nothing to do with
+containment: the attribution is affine, and it counts every
 parameter that may *contribute* to a store's address, not only the one
 playing the role of base pointer. The ordinary scaled-index write `mem[ptr +
 (idx << 2)] = val` attributes to both `ptr` and `idx` — `idx` never denotes
 an address on its own, but it scales one, and the affine form the
 attribution tracks does not distinguish that role from a base pointer's. A
-declaration `external fn set_elem(ptr: i32, idx: i32, val: i32);` bound to a
+declaration `external fn set_elem(ptr: [i32; 4], idx: i32, val: i32);` bound to a
 body that writes this way must therefore mark `idx`, not only `ptr`, `mut` —
-`set_elem(mut ptr: i32, mut idx: i32, val: i32);` — or the link fails naming
+`set_elem(mut ptr: [i32; 4], mut idx: i32, val: i32);` — or the link fails naming
 parameter 1, even though nothing about `idx`'s own value is a location the
-body writes *to*. This runs in the same conservative direction as the
-containment gap: attributing too broadly can force a wider declaration than
+body writes *to*. The error runs in the conservative direction: attributing
+too broadly can force a wider declaration than
 the informal reading of `mut` suggests, never let an actual write through
 undeclared.
 
@@ -756,6 +842,7 @@ in for it (see
 | `LinkError::InvalidMergedModule(msg)` | The post-merge structural validator rejected the merged output; this is a guard against allow-list gaps — it converts a potential silent miscompile into a clean diagnostic |
 | `LinkError::UndeclaredExternWrite { module, field, param_index, param_name }` | A Tier-B closure's attributed write set is not covered by its `external fn` declaration's `mut` parameters (checked mode only — see [The Declared Write-Set Check](#the-declared-write-set-check)); the message names the offending parameter and, when the declaration uses an unnamed form, says to name it before it can be marked `mut` |
 | `LinkError::UndescribedExternWrite { module, field, param_index }` | A Tier-B closure may store through a parameter, and the checked-mode contract list supplied for this link holds no entry at all for this import — named or unnamed. An import nothing describes is held to writing nothing, so the store is refused rather than admitted unchecked |
+| `LinkError::ExternEscapesDeclaredRegion { module, field, reason }` | A Tier-B closure is not proven to keep every load and store inside the bytes its `external fn` declaration grants (checked mode only — see [Containment in the Declared Region](#containment-in-the-declared-region)); `reason` names the access and the region it may leave, or says that the address came through a scalar parameter, which grants none |
 | `LinkError::DuplicateWriteContract { module, field }` | The checked-mode contract list holds more than one entry for the same `(module, field)` import; the linker has no basis to choose which one governs |
 | `LinkError::UnresolvedObligationSymbol { symbol, merged_roots }` | A function symbol the main module's `inference.hspecs` obligations apply is carried by no function of the merged output. `merged_roots` lists every `<module>::<field>` the merge did satisfy, so the message can say what was on offer. |
 | `LinkError::AmbiguousObligationSymbol { symbol, carriers }` | Two or more functions of the merged output carry one applied obligation symbol. `carriers` says where each came from — the program's own code, a satisfied import, or a linked module's private function. |

@@ -29,7 +29,7 @@ mod extern_link_toolchain_tests {
     use crate::utils::get_test_data_path;
     use inf_wasmparser::{Parser, Payload};
     use inference::wasm_link::{SearchPath, resolve_external_modules};
-    use inference::{LinkWarning, analyze, link_with_warnings, parse, type_check};
+    use inference::{GuardedParam, LinkWarning, analyze, link_with_warnings, parse, type_check};
     use inference_wasm_codegen::{
         CodegenOptions, MemoryLayout, MemoryLayoutSource, MemoryRequest, codegen,
     };
@@ -481,10 +481,22 @@ mod extern_link_toolchain_tests {
             "toolchain_tier_b_exec",
             16,
         );
+        // The loop is safe exactly when `n` fits the four declared elements.
+        // The merge proves that much from rustc's bytes and enforces it.
         assert_eq!(
-            warnings.len(),
-            1,
-            "a Tier-B merge into a multi-page memory owes exactly one warning; got {warnings:?}"
+            warnings,
+            vec![LinkWarning::ContainmentGuardInserted {
+                module: "rustlib".to_string(),
+                field: "sum_n".to_string(),
+                conditions: vec![GuardedParam {
+                    param: 1,
+                    min: None,
+                    max: Some(4),
+                }],
+                param_names: vec![Some("p".to_string()), Some("n".to_string())],
+            }],
+            "the count must be bounded by the declared array, and a negative count, which the \
+             artifact clamps itself, must stay callable"
         );
 
         let (mut store, instance) = instantiate(&linked);
@@ -531,29 +543,33 @@ mod extern_link_toolchain_tests {
             "every frame those buffers lived in must be unwound; a merged body that walked the \
              shadow stack down would leave all five results above unchanged"
         );
+
+        // One element past the array is where containment ends. Before the
+        // guard this call returned 100 plus whatever the frame held next.
+        total
+            .call(&mut store, 5)
+            .expect_err("a count past the declared array must trap at the external's entry");
     }
 
-    /// Tier B into a memoryless main: the merge adopts the external's memory and
-    /// says what that costs.
+    /// Tier B into a main that asked for one page: the merge adopts the
+    /// external's sixteen, and the walk is still held to the declared array.
     ///
-    /// The warning is the one thing a user gets telling them the merge proved
-    /// derivation and not containment, and its page count is the number that
-    /// makes the difference material — a single page usually traps an
-    /// out-of-region address, sixteen do not.
-    ///
-    /// The linker's own tests already hold the warning's fields and its rendered
-    /// sentence to their shapes, against WAT fixtures. What they cannot state is
-    /// the number: a fixture chooses its page count, and here sixteen is what a
-    /// foreign toolchain declared and a memoryless main inherited without
-    /// choosing anything. That is the assertion this test exists for; the field
-    /// list and the rendered text come along because a page count nobody reads is
-    /// not the point.
+    /// Sixteen pages are where derivation alone stops being enough: an address
+    /// past the caller's buffer lands in valid memory instead of trapping. The
+    /// program did not choose that size, a foreign toolchain declared it. So
+    /// this is the configuration in which the only thing between `sum_n` and
+    /// the rest of the memory is the containment proof, and the test holds the
+    /// link to having made it: the one warning is the guard, not a statement
+    /// that reach is unbounded.
     #[test]
-    fn a_memoryless_main_adopts_the_externals_memory_and_is_warned_about_its_reach() {
+    fn a_main_adopting_the_externals_memory_still_holds_the_walk_to_its_array() {
         let (linked, warnings) = link_against_artifact(
-            "external fn sum_n(p: i32, n: i32) -> i32;\n\
+            "external fn sum_n(p: [i32; 2], n: i32) -> i32;\n\
              use { sum_n } from rustlib;\n\
-             pub fn total(p: i32, n: i32) -> i32 { return sum_n(p, n); }",
+             pub fn total(n: i32) -> i32 {\n\
+                 let values: [i32; 2] = [10, 20];\n\
+                 return sum_n(values, n);\n\
+             }",
             "toolchain_tier_b_warning",
             1,
         );
@@ -561,8 +577,8 @@ mod extern_link_toolchain_tests {
         assert_eq!(
             sections(&linked).memory_pages,
             vec![16],
-            "the main declares no memory of its own, so the merged module must be the \
-             external's sixteen pages"
+            "the merged module must be the external's sixteen pages, adopted by a main that \
+             asked for one"
         );
 
         let [warning] = warnings.as_slice() else {
@@ -570,18 +586,60 @@ mod extern_link_toolchain_tests {
         };
         assert_eq!(
             warning,
-            &LinkWarning::TierBInMultiPageMemory {
-                fields: vec!["sum_n".to_string()],
-                pages: 16,
+            &LinkWarning::ContainmentGuardInserted {
+                module: "rustlib".to_string(),
+                field: "sum_n".to_string(),
+                conditions: vec![GuardedParam {
+                    param: 1,
+                    min: None,
+                    max: Some(2),
+                }],
+                param_names: vec![Some("p".to_string()), Some("n".to_string())],
             },
-            "the warning must name the external whose reach is unbounded, and the page count \
-             must be the reconciled memory's — which here is the external's own declaration, \
-             adopted by a main that asked for one page"
+            "the bound must follow the declared type, two elements here"
         );
         assert!(
-            warning.to_string().contains("16 pages"),
-            "the rendered warning must state the page count a reader is meant to weigh; \
-             got: {warning}"
+            warning.to_string().contains("`n` <= 2"),
+            "the rendered warning must state the condition a caller has to meet; got: {warning}"
+        );
+
+        let (mut store, instance) = instantiate(&linked);
+        let total: TypedFunc<i32, i32> = instance
+            .get_typed_func(&mut store, "total")
+            .expect("the merged module exports `total`");
+        assert_eq!(total.call(&mut store, 2).expect("executes"), 30);
+        total
+            .call(&mut store, 3)
+            .expect_err("three elements of a two-element array must trap, sixteen pages or not");
+    }
+
+    /// The declaration the previous revision of this suite linked: the pointer
+    /// as a bare `i32`. A scalar says nothing about how many bytes it is good
+    /// for, so the walk has no region to stay inside and the link is refused.
+    #[test]
+    fn the_walk_declared_over_a_bare_address_does_not_link() {
+        let source = "external fn sum_n(p: i32, n: i32) -> i32;\n\
+             use { sum_n } from rustlib;\n\
+             pub fn total(p: i32, n: i32) -> i32 { return sum_n(p, n); }";
+        let arena = parse(source).expect("main source parses");
+        let typed = type_check(arena).expect("main source type-checks");
+        analyze(&typed).expect("main source passes analysis");
+        let mut search_path = SearchPath::new();
+        search_path.push_lib_dir(wasmlib_dir());
+        let externals = resolve_external_modules(&typed, &search_path, None)
+            .expect("the committed artifact resolves and validates");
+        let output = codegen(&typed, "toolchain_bare_address", CodegenOptions::default())
+            .expect("main codegen succeeds");
+        let error = link_with_warnings(
+            output.wasm(),
+            &externals.module_bytes(),
+            Some(&externals.contracts),
+        )
+        .expect_err("a walk through a scalar must not link");
+        let text = error.to_string();
+        assert!(
+            text.contains("rustlib::sum_n") && text.contains("a scalar parameter grants none"),
+            "the refusal must name the external and say why a scalar is not enough; got: {text}"
         );
     }
 }

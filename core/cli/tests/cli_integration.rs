@@ -5343,52 +5343,77 @@ fn missing_source_file_exits_one() {
         .stderr(predicate::str::contains("path not found"));
 }
 
-// Linker warnings on a build that merges an external.
+// Containment of a merged external, as a real process reports it.
 //
-// The merge admits an external at Tier B by proving every memory address it
-// forms derives from a parameter of the call; it cannot prove the address stays
-// inside the buffer that parameter points into. A single fixed page hid that gap
-// — a reach past the caller's buffer left the memory and trapped — and a larger
-// memory removes the backstop, so the merge says so.
+// The merge holds a linked external to the memory its `external fn` declaration
+// grants: an array parameter grants its own bytes and a scalar grants none. A
+// body that stays inside only for some values of a scalar argument links behind
+// an entry guard, and the merge says so; a body that may leave is refused.
 //
-// The linker's own suite pins when the warning is *raised*. What only a real
-// process can show is that it is *delivered*: that the driver prints it, on
-// stderr, without turning an advisory into a failed build. Deleting the print
-// loop leaves every library assertion satisfied.
+// The linker's own suite pins when each verdict is *reached*. What only a real
+// process can show is that it is *delivered*: that the driver prints the
+// warning on stderr without turning an advisory into a failed build, and that
+// a refusal fails the build and withholds the artifact. Deleting the print loop
+// leaves every library assertion satisfied.
 
-/// A `.wasm` whose one export reads linear memory at an address taken straight
-/// from its parameter — the shape the merge admits at Tier B.
-const TIER_B_LOAD_LIB: &str = r#"
+/// A `.wasm` whose one export reads element `i` of the array at `p`, with no
+/// check of `i` — safe exactly when `i` indexes the declared array.
+const INDEXED_LOAD_LIB: &str = r#"
 (module
-  (type (;0;) (func (param i32) (result i32)))
+  (type (;0;) (func (param i32 i32) (result i32)))
   (memory (;0;) 1)
-  (func (;0;) (type 0) (param i32) (result i32)
+  (func (;0;) (type 0) (param i32 i32) (result i32)
     local.get 0
+    local.get 1
+    i32.const 2
+    i32.shl
+    i32.add
     i32.load)
-  (export "load_at" (func 0)))
+  (export "get_at" (func 0)))
 "#;
 
-/// A program binding that export. The array is what makes the main module
-/// declare a memory at all: with none, the merge would adopt the external's one
-/// page and `--memory-pages` would have nothing to enlarge.
-const CALLS_TIER_B_EXTERNAL: &str = "\
-external fn load_at(p: i32) -> i32;
-use { load_at } from memlib;
+/// The same export ignoring `i` and reading element zero: inside the array for
+/// every argument, so nothing needs guarding.
+const FIRST_ELEMENT_LIB: &str = r#"
+(module
+  (type (;0;) (func (param i32 i32) (result i32)))
+  (memory (;0;) 1)
+  (func (;0;) (type 0) (param i32 i32) (result i32)
+    local.get 0
+    i32.load)
+  (export "get_at" (func 0)))
+"#;
+
+/// The same export reading one element past a four-element array.
+const PAST_THE_END_LIB: &str = r#"
+(module
+  (type (;0;) (func (param i32 i32) (result i32)))
+  (memory (;0;) 1)
+  (func (;0;) (type 0) (param i32 i32) (result i32)
+    local.get 0
+    i32.load offset=16)
+  (export "get_at" (func 0)))
+"#;
+
+/// A program binding that export over a four-element array.
+const CALLS_INDEXING_EXTERNAL: &str = "\
+external fn get_at(p: [i32; 4], i: i32) -> i32;
+use { get_at } from memlib;
 
 pub fn main() -> i32 {
-    let scratch: [i32; 4] = [0, 0, 0, 0];
-    return load_at(scratch[0]);
+    let scratch: [i32; 4] = [10, 20, 30, 40];
+    return get_at(scratch, 2);
 }
 ";
 
-/// Stages the program and its external side by side, returning the temp
+/// Stages the program and one of the externals side by side, returning the temp
 /// directory, the entry path, and the `--wasm-dep` value binding `memlib` to the
 /// assembled `.wasm`.
-fn tier_b_project() -> (assert_fs::TempDir, std::path::PathBuf, String) {
+fn containment_project(lib_wat: &str) -> (assert_fs::TempDir, std::path::PathBuf, String) {
     let temp = assert_fs::TempDir::new().unwrap();
-    let entry = write_source(temp.path(), "main.inf", CALLS_TIER_B_EXTERNAL);
+    let entry = write_source(temp.path(), "main.inf", CALLS_INDEXING_EXTERNAL);
     let lib = temp.child("memlib.wasm");
-    let bytes = wat::parse_str(TIER_B_LOAD_LIB).expect("the external fixture is valid WAT");
+    let bytes = wat::parse_str(lib_wat).expect("the external fixture is valid WAT");
     std::fs::write(lib.path(), bytes).unwrap();
     let dep = format!(
         "memlib={}",
@@ -5397,8 +5422,8 @@ fn tier_b_project() -> (assert_fs::TempDir, std::path::PathBuf, String) {
     (temp, entry, dep)
 }
 
-/// A build whose merged external addresses memory through its parameter, into a
-/// memory of more than one page, reports the gap on stderr and still succeeds.
+/// A build whose merged external is inside its declared array only for some
+/// indices reports the guard on stderr and still succeeds.
 ///
 /// A warning is not an error, so the exit status and the artifact are asserted
 /// alongside the text: a driver that printed the message and then aborted would
@@ -5406,15 +5431,62 @@ fn tier_b_project() -> (assert_fs::TempDir, std::path::PathBuf, String) {
 ///
 /// `Linked 1 external module(s)` is asserted because it is what makes the rest
 /// attributable. Without it, a fixture whose external silently failed to bind
-/// would produce no warning for a reason that has nothing to do with the page
-/// count, and the negative control below would pass for that reason too.
+/// would produce no warning for a reason that has nothing to do with the body,
+/// and the negative control below would pass for that reason too.
 ///
-/// The text is matched on the claim, not the sentence: the two halves of the
-/// distinction the warning exists to draw, the name the user knows the function
-/// by, and the page count that made it worth saying.
+/// The text is matched on the claim, not the sentence: the name the user knows
+/// the function by, the condition a caller has to meet, and what happens to a
+/// call that does not.
 #[test]
-fn a_tier_b_external_merged_into_a_multi_page_memory_warns_on_stderr() {
-    let (temp, entry, dep) = tier_b_project();
+fn an_external_guarded_to_its_declared_array_warns_on_stderr() {
+    let (temp, entry, dep) = containment_project(INDEXED_LOAD_LIB);
+
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
+    cmd.current_dir(temp.path())
+        .arg(&entry)
+        .arg("--wasm-dep")
+        .arg(&dep);
+
+    let assert = cmd
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Linked 1 external module(s)"))
+        .stdout(predicate::str::contains("WASM generated"));
+
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("warning:") && stderr.contains("memlib::get_at"),
+        "the warning must name the external the user bound, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("0 <= `i` <= 3"),
+        "the warning must state the condition in the declaration's own names, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("traps"),
+        "the warning must say what a call outside the condition now does, got:\n{stderr}"
+    );
+
+    let artifact = temp.child("out").child("main.wasm");
+    assert!(
+        artifact.path().exists(),
+        "a warning must not withhold the artifact"
+    );
+    let wat = wat_of(&std::fs::read(artifact.path()).unwrap());
+    assert!(
+        wat.contains("unreachable"),
+        "the guard the warning describes must be in the emitted module:\n{wat}"
+    );
+}
+
+/// The same program over an external that needs no bound merges silently.
+///
+/// This is what makes the warning a condition rather than a constant: a driver
+/// that printed the message for every memory-touching external would pass the
+/// test above unchanged.
+#[test]
+fn an_external_inside_its_array_for_every_argument_merges_without_warning() {
+    let (temp, entry, dep) = containment_project(FIRST_ELEMENT_LIB);
 
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
     cmd.current_dir(temp.path())
@@ -5432,38 +5504,17 @@ fn a_tier_b_external_merged_into_a_multi_page_memory_warns_on_stderr() {
 
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
     assert!(
-        stderr.contains("load_at"),
-        "the warning must name the external the user bound, got:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("derives from a parameter"),
-        "the warning must state what the merge does prove, got:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("stays within the buffer"),
-        "the warning must state what the merge does not prove, got:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("2 pages"),
-        "the warning must name the memory that removed the backstop, got:\n{stderr}"
-    );
-
-    assert!(
-        temp.child("out").child("main.wasm").path().exists(),
-        "a warning must not withhold the artifact"
+        !stderr.contains("warning:"),
+        "an external proven inside its declared array owes no warning, even in a memory of \
+         more than one page, got:\n{stderr}"
     );
 }
 
-/// The same program and the same external, built without `--memory-pages`, merge
-/// silently.
-///
-/// This is what makes the warning a condition rather than a constant: a driver
-/// that printed the message unconditionally would pass the test above unchanged.
-/// The emitted page count is asserted so the silence is attributable to the one
-/// page and not to the external having dropped out of the build.
+/// An external that reads past its declared array fails the build, names
+/// itself and the access, and leaves no artifact behind.
 #[test]
-fn the_same_external_in_a_single_page_build_merges_without_warning() {
-    let (temp, entry, dep) = tier_b_project();
+fn an_external_reading_past_its_declared_array_fails_the_build() {
+    let (temp, entry, dep) = containment_project(PAST_THE_END_LIB);
 
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
     cmd.current_dir(temp.path())
@@ -5471,27 +5522,15 @@ fn the_same_external_in_a_single_page_build_merges_without_warning() {
         .arg("--wasm-dep")
         .arg(&dep);
 
-    let assert = cmd
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Linked 1 external module(s)"))
-        .stdout(predicate::str::contains("WASM generated"));
-
+    let assert = cmd.assert().failure();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
     assert!(
-        !stderr.contains("warning:"),
-        "a single-page build must merge the same external silently, got:\n{stderr}"
+        stderr.contains("memlib::get_at") && stderr.contains("16 declared bytes"),
+        "the refusal must name the external and the region it left, got:\n{stderr}"
     );
     assert!(
-        !stderr.contains("derives from a parameter"),
-        "the Tier-B claim must not be reported at one page, got:\n{stderr}"
-    );
-
-    let artifact = temp.child("out").child("main.wasm");
-    let wat = wat_of(&std::fs::read(artifact.path()).unwrap());
-    assert!(
-        wat.contains("(memory (;0;) 1 1)"),
-        "the silence must come from a one-page reconciled memory:\n{wat}"
+        !temp.child("out").child("main.wasm").path().exists(),
+        "a refused link must not leave an artifact"
     );
 }
 

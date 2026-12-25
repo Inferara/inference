@@ -900,13 +900,16 @@ fn render_guarded_param(guard: &GuardedParam, names: &[Option<String>]) -> Strin
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkWarning {
     /// One or more externals were admitted at Tier B — their memory accesses
-    /// are proven to *derive from* the caller's pointers — into an output
-    /// reserving more than one 64 KiB page.
+    /// are proven to *derive from* the caller's pointers — with no
+    /// `external fn` declaration to hold them to (the unchecked mode), into an
+    /// output reserving more than one 64 KiB page.
     ///
-    /// Tier B carries no sizes, so it cannot show an access *stays within* the
-    /// buffer the caller granted (see the `provenance` module). With a single
-    /// page, an address past that buffer is usually past the memory too and
-    /// traps; that backstop is incidental, and a larger memory removes it.
+    /// Without a declaration the linker knows no sizes, so it cannot show an
+    /// access *stays within* the buffer the caller granted (see the
+    /// `provenance` module). With a single page, an address past that buffer is
+    /// usually past the memory too and traps; that backstop is incidental, and
+    /// a larger memory removes it. An external linked under its declaration is
+    /// held to the `containment` proof instead and never appears here.
     ///
     /// `fields` names the satisfied import fields, which is how the user knows
     /// these functions.
@@ -1134,13 +1137,15 @@ impl fmt::Display for LinkWarning {
                 write!(
                     f,
                     "merged {subject} {names} {verb} linear memory through caller-supplied \
-                     pointers: the merge proves every address derives from a parameter of the \
-                     call, not that it stays within the buffer that parameter points into — the \
-                     analysis carries no sizes. The reconciled memory reserves {pages} pages, so \
+                     pointers, and this link carries no `external fn` declarations: the merge \
+                     proves every address derives from a parameter of the call, not that it \
+                     stays within the buffer that parameter points into, because nothing told it \
+                     how large that buffer is. The reconciled memory reserves {pages} pages, so \
                      an address past the caller's buffer lands in valid memory, possibly a region \
                      another merged module owns, where a single page would usually have trapped. \
                      This states the limit of what the merge proves, not a fault found in the \
-                     merged code; issue #420 tracks the containment analysis that would close it."
+                     merged code; linking with the declarations holds each access to the declared \
+                     type's bytes."
                 )
             }
             LinkWarning::ContainmentGuardInserted {

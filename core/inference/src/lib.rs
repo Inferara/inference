@@ -360,7 +360,7 @@ pub use inference_wasm_linker::LinkError;
 /// declares the imports an embedder is asked to satisfy, host functions, its
 /// memory or both, which is that path's whole purpose. A caller must not read
 /// self-containment off the type.
-pub use inference_wasm_linker::{LinkOutput, LinkWarning, OverriddenMaximum};
+pub use inference_wasm_linker::{GuardedParam, LinkOutput, LinkWarning, OverriddenMaximum};
 
 /// Re-export of the static-merge linker's policy inputs, so a caller of
 /// [`link_with_options`] can say what the merge should do with the verification

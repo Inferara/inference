@@ -608,21 +608,13 @@ struct or array argument at a `mut` position must be rooted at a `mut`
 binding, exactly as an assignment through that binding would require. A
 scalar argument is out of A047's scope, deliberately: a scalar passes a
 value rather than a region, so there is no binding at the call site for the
-rule to check, and the documented `external fn store_at(mut ptr: i32, val:
-i32);` idiom is unaffected. This is an accepted gap, not an absence of
-risk: the shadow stack occupies `[0, stack_size)` of the very same linear
-memory a scalar `i32` addresses, and under the default layout — one page,
-entirely stack — a caller's own frame sits just below address 65536, so
-`store_at(65528, 7)` overwrites that caller's own locals through a plain
-`i32.store`. The linker admits it, because Tier B's derivation proof does not
-bound *where* a parameter-derived address lands, only that it derives from a
-parameter; A047 stays silent, because a scalar carries no binding for it to
-check. The exemption is kept anyway, to preserve the book's own
-`external fn store_at(mut ptr: i32, val: i32);` idiom — the declaration still
-has to say `mut`, because the linker's write-set check is type-agnostic; what
-the exemption buys is that the *call site* is not held to a `mut` binding,
-since the argument is an integer rather than a region. Closing the gap the
-exemption leaves open is tracked in issue #420.
+rule to check. The exemption costs nothing: a scalar parameter grants a
+linked body no memory, so a store through an address the program passed as a
+plain `i32` is refused at link by the containment check (see
+[The WASM Linker](the-wasm-linker.md#containment-in-the-declared-region)),
+whatever the call site says. The declaration still has to say `mut` on a
+scalar that scales a written address, such as an index, because the linker's
+write-set check is type-agnostic.
 
 ### Target limits
 
