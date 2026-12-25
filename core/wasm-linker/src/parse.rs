@@ -962,6 +962,28 @@ mod tests {
         assert_eq!(external.globals[0].init, GlobalInit::Unsupported);
     }
 
+    /// The initializer the issue's library has, `global.get` of an imported
+    /// global, is still refused in the main module: deferring the refusal is
+    /// for externals only.
+    #[test]
+    fn a_global_get_initializer_is_still_refused_for_the_main_module() {
+        let bytes = wat::parse_str(
+            r#"(module
+                 (import "env" "__memory_base" (global i32))
+                 (global i32 (global.get 0)))"#,
+        )
+        .expect("valid WAT");
+
+        match ParsedModule::parse(&bytes) {
+            Err(LinkError::UnsupportedConstruct(msg)) => assert!(
+                msg.contains("unsupported global initializer for the static merge")
+                    && msg.contains("GlobalGet"),
+                "{msg}"
+            ),
+            other => panic!("expected UnsupportedConstruct, got {:?}", other.map(|_| ())),
+        }
+    }
+
     #[test]
     fn counts_non_function_imports_separately() {
         // A memory import and a global import are non-function imports; only the
