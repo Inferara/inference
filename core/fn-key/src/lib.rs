@@ -27,9 +27,12 @@
 //! [`MERGED_SEPARATOR`]'s `::`, which that alphabet cannot produce. The proof
 //! translation resolves an obligation symbol against the post-merge section by
 //! string equality, so the disjointness is what stops an obligation about the
-//! program's own function from being answered by a linked external's body. Both
-//! schemes live here so the one namespace they write into — and the argument
-//! that they cannot meet in it — can be read in one place.
+//! program's own function from being answered by a linked external's body. The
+//! routines the compiler synthesizes belong to neither scheme: a library's copy
+//! may keep its bare name, and [`RESERVED_ROUTINE_PREFIX`] says why that name
+//! meets neither half. Both schemes and the prefix live here so the one
+//! namespace they write into — and the argument that they cannot meet in it —
+//! can be read in one place.
 
 #![warn(clippy::pedantic)]
 
@@ -61,11 +64,15 @@ const METHOD_SEPARATOR: &str = ".";
 /// `::` is what makes them disjoint, and the lexer closes the argument: a
 /// compiled function's symbol is a join of Inference identifiers
 /// (`[A-Za-z_][A-Za-z0-9_]*`) over `.` alone, so it is drawn from
-/// `[A-Za-z0-9_.]` and contains no `:`; every merged name contains `::`.
-/// No merged name can equal a compiled function's symbol, whatever a program
+/// `[A-Za-z0-9_.]` and contains no `:`; every [`merged_name`] contains `::`.
+/// No such name can equal a compiled function's symbol, whatever a program
 /// names its modules, structs and functions — so nothing has to be renamed,
 /// reserved, or diagnosed to keep a source module and a linked logical module
 /// of the same name apart.
+///
+/// One kind of merged body may go without the separator: a routine the compiler
+/// synthesized, which can keep its bare name. That name is told apart from the
+/// program's by being reserved instead; see [`RESERVED_ROUTINE_PREFIX`].
 ///
 /// It is `::` rather than some other `:`-bearing string because a logical
 /// module is *already* written that way in source (`use { hash } from
@@ -82,6 +89,25 @@ const METHOD_SEPARATOR: &str = ".";
 /// validation: what a merged module is actually *held* to is the post-merge
 /// check that every obligation symbol resolves to exactly one function.
 pub const MERGED_SEPARATOR: &str = "::";
+
+/// The prefix of the name of every routine code generation synthesizes, such as
+/// `__inf_mul128_u`.
+///
+/// A routine derives from no function of the source, so it has no [`FnKey`] and
+/// its symbol is a fixed identifier. Code generation writes it as it is, and the
+/// static-merge linker keeps it for a library's copy when no function of the
+/// merged module has that name, so this is the one kind of merged body whose
+/// name does not carry [`MERGED_SEPARATOR`].
+///
+/// What keeps such a name apart from the program's functions is that it is
+/// reserved: code generation refuses a function, free, method or inside a spec,
+/// whose own name starts with the prefix. A module or a struct may be named with
+/// it, but the symbols of their functions contain a `.`, and no routine's name
+/// does. The linker therefore takes only a name that is a plain identifier for a
+/// routine's. A main module or a library from elsewhere is not held to any of
+/// this, so the linker also looks at the names the program really carries, and at
+/// those its obligations apply, before it leaves a routine's name bare.
+pub const RESERVED_ROUTINE_PREFIX: &str = "__inf_";
 
 /// Marks a merged body that is *internal* to its external module: reachable
 /// from a closure root, but named by nothing an Inference declaration can
@@ -144,6 +170,10 @@ pub fn fold_spec_name(module_path: &[String], spec: &str) -> String {
 /// [`FnKey::name_section_symbol`]s, so they live beside it: the section is one
 /// namespace, and collocating its producers is what keeps the argument that
 /// they cannot collide in one place.
+///
+/// A copy of a routine the compiler synthesized can be merged under its bare
+/// name instead, which no function here formats; see
+/// [`RESERVED_ROUTINE_PREFIX`].
 ///
 /// Four separations, each closing a distinct way two bodies could meet:
 ///
@@ -421,10 +451,11 @@ impl FnKey {
     /// This is the program half of that namespace. Every component is an
     /// Inference identifier and `.` is the only joiner, so the result is drawn
     /// from `[A-Za-z0-9_.]` and can never equal a [`merged_name`], all of which
-    /// carry [`MERGED_SEPARATOR`]. A proof-mode obligation minted from a
-    /// source-level call therefore resolves to the program's own function even
-    /// when a linked external's logical module is named after one of the
-    /// program's source files.
+    /// carry [`MERGED_SEPARATOR`], nor the bare name a merged routine may keep,
+    /// which [`RESERVED_ROUTINE_PREFIX`] reserves. A proof-mode obligation
+    /// minted from a source-level call therefore resolves to the program's own
+    /// function even when a linked external's logical module is named after one
+    /// of the program's source files.
     ///
     /// The free and method variants render their full [`Display`](Self) form,
     /// defining file included, so two files defining one bare name stay as

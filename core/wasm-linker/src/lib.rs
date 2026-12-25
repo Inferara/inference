@@ -20,41 +20,53 @@
 //! 4. **dedups** the closure's function types into the output type section,
 //! 5. **appends** the closure's bodies after the main module's, rewriting every
 //!    internal index reference (`call`, `call_indirect` type, …) into the
-//!    unified index space,
+//!    unified index space. A copy of a 128-bit arithmetic routine the output
+//!    already has is left out, and calls to it go to that one (see the `routine`
+//!    module),
 //! 6. **removes** the satisfied import and redirects the main module's calls to
 //!    it onto the merged body.
 //!
 //! ## Feasibility tiers
 //!
-//! - **Tier A** — the closure touches no linear memory and names no table.
-//!   Merged.
-//! - **Tier B** — memory through caller-passed pointers only. Merged onto the
-//!   single shared linear memory; no address relocation needed.
+//! - **Tier A** — the closure touches none of the program's linear memory and
+//!   names no table. Merged. It may have stack frames; see below.
+//! - **Tier B** — memory through caller-passed pointers, beside its own stack
+//!   frames. Merged onto the single shared linear memory; no address relocation
+//!   needed.
 //! - **Tier C** — the module declares a data or element segment, or the closure
-//!   names the table space. Merging would require relocation metadata the static
-//!   merge does not consume, so it is **rejected** with
+//!   names the table space or reaches memory at an address that neither comes from
+//!   the caller nor lies in a stack frame. Merging would require relocation
+//!   metadata the static merge does not consume, so it is **rejected** with
 //!   [`LinkError::RequiresRelocatableBuild`] rather than producing an unsound
 //!   module. A table the module merely *declares* and no body touches is inert
 //!   and is not a reason; see the `tier` module.
 //!
 //! Globals are classified on use, not declaration: a closure that reads or
-//! writes one is Tier A — or Tier B if it also touches memory — and the
-//! external's globals are merged into the output above main's with its accessors
-//! remapped, an admission kept sound by address provenance tagging a
+//! writes one is Tier A — or Tier B if it also touches the program's memory —
+//! and the external's globals are merged into the output above main's with its
+//! accessors remapped, an admission kept sound by address provenance tagging a
 //! global-derived value `NotParam`, so a closure that computes a memory address
 //! through a global is still rejected.
 //!
-//! That is worth reading before touching either half of it, because two
-//! safeguards in this crate exist *for* the global-touching closure and read as
-//! redundant to anyone who believes it was excluded here. The provenance rule
-//! above is one. The other is that placing an external's data segments at their
-//! original addresses stays mutually exclusive with merging globals: an
-//! external's shadow-stack region is claimed by nothing this crate parses except
-//! the initializer of a mutable global, so a disjointness proof over declared
-//! segments and memory limits cannot see it, and a merged global carries that
-//! invisible claim into the output. Both arguments are written out in full in the
-//! `tier` module documentation. Relaxing either is a soundness change, not a
-//! cleanup.
+//! A stack pointer the external exports as `__stack_pointer`, which `infc` does,
+//! is the exception. The external shares the main module's pointer, so both use
+//! one stack, and its frames are admitted when three things hold: every function
+//! hands the pointer back as it found it, every access to a frame provably stays
+//! inside it ([`LinkError::LibraryFrameRefused`] otherwise), and the merged
+//! module's deepest call chain fits the stack
+//! ([`LinkError::StackBudgetExceeded`]).
+//!
+//! The admission of globals is worth reading before touching either half of it,
+//! because two safeguards in this crate exist *for* the global-touching closure
+//! and read as redundant to anyone who believes it was excluded here. That
+//! address provenance refuses a global-derived address is one. The other is
+//! that placing an external's data segments at their original addresses stays
+//! mutually exclusive with merging globals: an external's shadow-stack region
+//! is claimed by nothing this crate parses except the initializer of a mutable
+//! global, so a disjointness proof over declared segments and memory limits
+//! cannot see it, and a merged global carries that invisible claim into the
+//! output. Both arguments are written out in full in the `tier` module
+//! documentation. Relaxing either is a soundness change, not a cleanup.
 //!
 //! ## Entry point
 //!
@@ -90,14 +102,19 @@ mod merge;
 mod parse;
 mod provenance;
 mod rewrite;
+mod routine;
 mod safety;
 mod spec_funcs;
+mod stack_budget;
 mod tier;
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use inf_wasmparser::WasmFeatures;
 use thiserror::Error;
+
+pub use stack_budget::StackCharge;
 
 /// The WebAssembly feature subset the static-merge linker supports.
 ///
@@ -200,6 +217,47 @@ pub const BOUNDS_ELIDED_SECTION_NAME: &str = bounds_elided::SECTION_NAME;
 /// [`BOUNDS_ELIDED_SECTION_NAME`] and for the same reason.
 pub const BOUNDS_ELIDED_SECTION_VERSION: u32 = bounds_elided::VERSION;
 
+/// What a library function does with its stack frame, or with a pointer into one,
+/// that the linker cannot show to be safe; see [`LinkError::LibraryFrameRefused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameRefusal {
+    /// It reads or writes a frame at an address computed at run time.
+    RunTimeAddress,
+    /// Its frame is larger than the 128 bytes a build without bulk memory zeroes
+    /// store by store, and it is zeroed by a loop.
+    LargeFrame {
+        /// The frame's size.
+        bytes: u32,
+    },
+    /// It names `__stack_pointer` outside the prologue and the epilogue `infc`
+    /// emits.
+    NotCanonical,
+    /// One of its pointer parameters receives a frame address from one caller and
+    /// the program's own pointer from another.
+    MixedPointer,
+    /// It copies between a frame and the program's memory with `memory.copy`.
+    BulkCopy {
+        /// Whether a build without bulk memory would copy, or zero the frame, in
+        /// a loop, which the linker refuses as well.
+        exceeds_unrolled_copy: bool,
+    },
+    /// It reads or writes past an end of the frame its pointer points into.
+    OutsideFrame,
+}
+
+/// What about the program's own stack keeps a library's frames off it; see
+/// [`LinkError::ProgramStackUnsupported`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramStackProblem {
+    /// The program declares a memory but exports no `__stack_pointer` starting
+    /// inside it, so nothing says which of its addresses are free. `module` and
+    /// `field` name an import whose frames need placing.
+    NoStackPointer { module: String, field: String },
+    /// This function of the program names `__stack_pointer` outside the prologue
+    /// and the epilogue `infc` emits, so its frame cannot be measured.
+    NotCanonical { function: String },
+}
+
 /// Why a static merge could not be produced.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum LinkError {
@@ -236,18 +294,66 @@ pub enum LinkError {
     /// table the module merely *declares* and no body touches is not a reason.
     ///
     /// Globals are classified on use, not declaration: a closure that reads or
-    /// writes one is Tier A — or Tier B if it also touches memory — and the
-    /// external's globals are merged into the output above main's with its
+    /// writes one is Tier A — or Tier B if it also touches the program's memory —
+    /// and the external's globals are merged into the output above main's with its
     /// accessors remapped, an admission kept sound by address provenance tagging
     /// a global-derived value `NotParam`, so a closure that computes a memory
     /// address through a global is still rejected. Such a rejection arrives
     /// through the provenance clause of the `tier` module and never names a
     /// global in `reasons`.
+    ///
+    /// The one exception is a recognized stack pointer, which the library shares
+    /// with the program: an address inside a stack frame is admitted, and one that
+    /// cannot be shown to be is [`LinkError::LibraryFrameRefused`].
     #[error(
         "external function `{field}` requires a relocatable build: {}",
         .reasons.join("; ")
     )]
     RequiresRelocatableBuild { field: String, reasons: Vec<String> },
+
+    /// A merged function has a stack frame, or a pointer into one, and does
+    /// something with it that the linker cannot show to be safe.
+    ///
+    /// A library shares the program's stack. Its frames are admitted only when
+    /// every access to them provably stays inside and every function restores the
+    /// stack pointer, since anything else could reach the program's own frames.
+    #[error("{}", render_frame_refusal(.module, .field, .function, *.reason))]
+    LibraryFrameRefused {
+        module: String,
+        field: String,
+        /// The library's name for the function, else its index there.
+        function: String,
+        reason: FrameRefusal,
+    },
+
+    /// The merged module's deepest call chain needs more stack than there is.
+    ///
+    /// Analysis rule A036 bounds the program's own frames and cannot see a
+    /// library's, so a link that lets a library use the stack measures the result.
+    #[error("{}", render_stack_budget_exceeded(.chain, *.needed, *.available))]
+    StackBudgetExceeded {
+        /// The chain in call order. Its byte counts sum to `needed`.
+        chain: Vec<StackCharge>,
+        needed: u64,
+        available: u32,
+    },
+
+    /// Functions of the merged module that use stack call each other in a cycle,
+    /// so no bound on the stack exists.
+    #[error(
+        "cannot bound the linked program's stack: {} is recursive and uses stack; rewrite it as \
+         a loop",
+        render_cycle(.cycle)
+    )]
+    StackUnbounded {
+        /// The functions in call order; the last calls the first. A library's
+        /// function is named with its module.
+        cycle: Vec<String>,
+    },
+
+    /// A library uses the stack, and the program's own stack cannot take it.
+    #[error("{}", render_program_stack_problem(.0))]
+    ProgramStackUnsupported(ProgramStackProblem),
 
     /// A WASM construct the static merge does not model (e.g. a reference-typed
     /// value, a non-constant global initializer, or a transitively-imported
@@ -333,7 +439,7 @@ pub enum LinkError {
     /// part in the verdict. On the live pipeline every bound import contributes
     /// an entry, so this reports a gap between the front end and the linker
     /// rather than a source defect, and it fails closed: an undescribed import
-    /// is held to writing nothing, never exempted.
+    /// is held to writing nothing outside its own stack frames, never exempted.
     #[error(
         "merged external `{module}::{field}` may store through the address parameter \
          {param_index} denotes, and the write-set contract supplied for this link describes no \
@@ -614,6 +720,105 @@ pub enum LinkError {
     },
 }
 
+/// The message of [`LinkError::LibraryFrameRefused`]: what the function does and
+/// what its author, or the program's, can do about it.
+fn render_frame_refusal(
+    module: &str,
+    field: &str,
+    function: &str,
+    reason: FrameRefusal,
+) -> String {
+    let cause = match reason {
+        FrameRefusal::RunTimeAddress => format!(
+            "`{function}` accesses its stack frame at an address computed at run time, and the \
+             linker can only prove a constant position stays inside the frame. In the library, \
+             index local arrays with literals, or have the caller pass the array as a parameter; \
+             or compile the library's source as part of this program"
+        ),
+        FrameRefusal::LargeFrame { bytes } => format!(
+            "`{function}` has a {bytes}-byte stack frame. Without bulk memory, a frame above 128 \
+             bytes is zeroed by a loop, which the linker cannot prove stays inside the frame. \
+             Make its local arrays and structs smaller, or compile the library's source as part \
+             of this program"
+        ),
+        FrameRefusal::NotCanonical => format!(
+            "`{function}` does not handle `__stack_pointer` the way `infc` does, so the linker \
+             cannot show the program's own frames survive the call. Rebuild the library from \
+             source with `infc`, without `[build.wasm-opt]`"
+        ),
+        FrameRefusal::MixedPointer => format!(
+            "`{function}` receives a pointer to the library's own frame from one caller and a \
+             pointer from this program from another, and the linker proves only one kind per \
+             parameter. Give the two callers separate functions"
+        ),
+        FrameRefusal::BulkCopy {
+            exceeds_unrolled_copy,
+        } => {
+            let remedy = if exceeds_unrolled_copy {
+                "Compile the library's source as part of this program"
+            } else {
+                "Rebuild the library without `bulk-memory`, or compile its source as part of \
+                 this program"
+            };
+            format!(
+                "`{function}` copies a struct or array between its stack frame and a pointer from \
+                 this program with `memory.copy`, which the linker cannot check. {remedy}"
+            )
+        }
+        FrameRefusal::OutsideFrame => format!(
+            "`{function}` accesses memory outside the stack frame its pointer points into, which \
+             `infc` never emits. Rebuild the library from source with `infc`, without \
+             `[build.wasm-opt]`"
+        ),
+    };
+    format!("linked function `{module}::{field}` cannot be merged: {cause}")
+}
+
+/// The message of [`LinkError::StackBudgetExceeded`].
+fn render_stack_budget_exceeded(chain: &[StackCharge], needed: u64, available: u32) -> String {
+    let links: Vec<String> = chain
+        .iter()
+        .map(|link| match link {
+            StackCharge::Reserve { export, bytes } => {
+                format!("the caller of `{export}` ({bytes} bytes)")
+            }
+            StackCharge::Function { name, bytes } => format!("`{name}` ({bytes} bytes)"),
+        })
+        .collect();
+    let over = needed.saturating_sub(u64::from(available));
+    format!(
+        "the linked program's deepest call chain, {}, needs {needed} bytes of stack, {over} more \
+         than the {available} it has; frames inside linked libraries count, which analysis rule \
+         A036 cannot see",
+        links.join(" -> ")
+    )
+}
+
+/// The members of a call cycle, closed by repeating the first.
+fn render_cycle(cycle: &[String]) -> String {
+    let members: Vec<String> = cycle
+        .iter()
+        .chain((cycle.len() > 1).then(|| &cycle[0]))
+        .map(|name| format!("`{name}`"))
+        .collect();
+    members.join(" -> ")
+}
+
+/// The message of [`LinkError::ProgramStackUnsupported`].
+fn render_program_stack_problem(problem: &ProgramStackProblem) -> String {
+    match problem {
+        ProgramStackProblem::NoStackPointer { module, field } => format!(
+            "cannot place the stack frames of `{module}::{field}`: the program declares a memory \
+             but exports no `__stack_pointer` inside it, so the linker cannot tell which addresses \
+             are free. Build the program with `infc`"
+        ),
+        ProgramStackProblem::NotCanonical { function } => format!(
+            "cannot measure the program's stack: `{function}` changes `__stack_pointer` in a form \
+             `infc` does not emit. If `infc` built this module, please report it as a compiler bug"
+        ),
+    }
+}
+
 /// The closing clause of [`LinkError::CheckedGuardUnderReachabilitySpec`],
 /// which is the only part of that message the two origins do not share.
 ///
@@ -736,10 +941,10 @@ fn render_adopted_unmerged_symbol(
 /// Renders [`LinkError::UnresolvedObligationSymbol`].
 ///
 /// The two subspaces of the merged `name` section fail for different reasons and
-/// have different repairs, and the symbol says which one it belongs to: a merged
-/// external body's name carries `::`, which no compiled Inference function's
-/// name can, because every segment of one is an identifier and the joiner is a
-/// dot.
+/// have different repairs, and the symbol says which one it belongs to: the name
+/// of a body that satisfies an import carries `::`, which no compiled Inference
+/// function's name can, because every segment of one is an identifier and the
+/// joiner is a dot.
 fn render_unresolved_obligation(symbol: &str, merged_roots: &[String]) -> String {
     if !symbol.contains(inference_fn_key::MERGED_SEPARATOR) {
         return format!(
@@ -1268,15 +1473,28 @@ pub enum ExternalSpecPolicy {
 /// contract.
 ///
 /// Deliberately **not** `#[non_exhaustive]`: a field added here governs what
-/// enters a proof artifact, and a struct literal that stops compiling is the
-/// loud notice that decision deserves. `#[non_exhaustive]` would instead let
-/// every existing caller keep compiling with the new field silently defaulted —
-/// the same argument the exhaustive matches in the merge pass are written for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// enters a proof artifact, or which programs link at all, and a struct literal
+/// that stops compiling is the loud notice that decision deserves.
+/// `#[non_exhaustive]` would instead let every existing caller keep compiling with
+/// the new field silently defaulted — the same argument the exhaustive matches in
+/// the merge pass are written for.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LinkOptions {
     /// What the merge does with the verification sections a linked external
     /// carries.
     pub external_specs: ExternalSpecPolicy,
+    /// For each export, by name, the bytes of stack already taken when a host
+    /// enters the program through it. Empty when nothing wraps the exports.
+    ///
+    /// A pass that runs after the link may put a wrapper around an export that
+    /// takes stack of its own, as the Stellar ABI rewrite does for a method
+    /// returning a 128-bit integer. Those bytes are charged to the call chains
+    /// that start there, on top of the frames the linker measures. A name that is
+    /// no function export is ignored.
+    ///
+    /// Read only when a library uses the stack; otherwise the linker measures
+    /// nothing, and analysis rule A036 has bounded the program on its own.
+    pub entry_stack_reserves: BTreeMap<String, u32>,
 }
 
 /// A completed merge: the unified module bytes and every [`LinkWarning`] the
@@ -1309,9 +1527,6 @@ pub struct LinkOutput {
 /// [`LinkOptions::default`], and [`link`] is that with the warnings discarded.
 /// See [`link`] for the resolution rules, the fail-closed contract, the two
 /// `contracts` modes, and the error conditions.
-///
-/// `options` is taken by reference although the struct is `Copy` today, so a
-/// later field that is not `Copy` does not churn four signatures.
 ///
 /// # Errors
 ///
@@ -1404,7 +1619,8 @@ pub fn link_with_warnings(
 ///   the tests whose subject is the merge itself.
 /// * `Some(list)` — **checked.** Every satisfied import is held to a declared
 ///   write set. An import `list` does not mention is held to the claim that it
-///   writes nothing, so any store through a parameter rejects it; a missing
+///   writes nothing outside its own stack frames, so any store through a
+///   parameter rejects it; a missing
 ///   entry is never a skipped check. It rejects under its own
 ///   [`LinkError::UndescribedExternWrite`], because the repair for an import
 ///   nothing described is not the one for a declaration that covered too little.
@@ -1432,6 +1648,12 @@ pub fn link_with_warnings(
 /// `mut` ([`LinkError::UndeclaredExternWrite`]), or a merged closure stores and
 /// no entry described its import at all
 /// ([`LinkError::UndescribedExternWrite`]).
+///
+/// A library with stack frames adds four: a frame the linker cannot show to be
+/// safe ([`LinkError::LibraryFrameRefused`]), a program whose stack it cannot
+/// share ([`LinkError::ProgramStackUnsupported`]), a call chain that does not fit
+/// the stack ([`LinkError::StackBudgetExceeded`]), and one with no bound
+/// ([`LinkError::StackUnbounded`]).
 ///
 /// A main module carrying proof obligations is additionally held to naming
 /// functions the merged module has: an applied symbol no function of the output
