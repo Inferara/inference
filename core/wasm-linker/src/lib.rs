@@ -417,6 +417,37 @@ pub enum LinkError {
         carriers: Vec<String>,
     },
 
+    /// A reachability specification the program declares reaches a merged
+    /// external that carries a containment entry guard
+    /// ([`LinkWarning::ContainmentGuardInserted`]).
+    ///
+    /// The guard is a trap the library did not ship. Under an `exists` or
+    /// `unique` obligation it changes which runs succeed, so the emitted
+    /// theorem would be about a function the user did not write. This is the
+    /// counterpart of [`Self::CheckedGuardUnderReachabilitySpec`], whose
+    /// documentation explains the judgment both protect.
+    #[error(
+        "the reachability specification function `{spec_function}` reaches {guarded_function}, a \
+         function linked module `{external}` supplies and the merge guarded on entry so that it \
+         stays inside the memory its `external fn` declaration grants. That guard traps for the \
+         arguments outside it, which the library's own body did not. An `exists`- or \
+         `unique`-quantified obligation is a claim about running the specification body, so a \
+         trap the linker added removes successful runs the program as written has: an `exists` \
+         claim can lose its witness, and a `unique` claim can come to hold by accident. Claim the \
+         property from a `forall`-bodied specification instead, declare the parameter with a \
+         type whose bytes cover what the library touches so that no guard is needed, or keep the \
+         specification off that call path"
+    )]
+    ContainmentGuardUnderReachabilitySpec {
+        /// The obligation's own `fn_symbol`.
+        spec_function: String,
+        /// The guarded function as the merged module's `name` section spells
+        /// it, or its index when the section does not name it.
+        guarded_function: String,
+        /// The logical module the guarded body was linked under.
+        external: String,
+    },
+
     /// A reachability specification the program declares reaches, through
     /// calls, a merged body that traps on arithmetic overflow.
     ///

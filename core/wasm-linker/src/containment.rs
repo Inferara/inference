@@ -2041,6 +2041,13 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                 Some(_) => {}
                 None => {
                     if let Some(local) = operand.local {
+                        if !kept {
+                            // `new` states the value under another
+                            // representative modulo 2^N, and a relation
+                            // over this local is about the old one: met with
+                            // it, a bound from each would be combined.
+                            st.rels.retain(|rel| rel.a != local && rel.b != local);
+                        }
                         st.narrow_local(local, new);
                     }
                 }

@@ -1499,3 +1499,29 @@ fn a_call_chain_within_the_nesting_limit_is_still_followed() {
     wat.push(')');
     admitted(&wat, &[Some(16)], &EntryGuard::default());
 }
+
+#[test]
+fn a_tie_is_dropped_when_an_unsigned_test_restates_its_local() {
+    // n falls while i rises, so the two are tied; the loop runs while
+    // `n <u i + 4`. For a negative n that test reads n as a huge unsigned
+    // number, and what it says must not be met with the tie's reading of the
+    // signed one: n = -20 leaves at once and stores at p - 20.
+    let wat = module(
+        "(param i32 i32)",
+        "(local i32 i32)
+         (block (loop
+           (br_if 1 (i32.eqz (i32.lt_u (local.get 1) (i32.add (local.get 2) (i32.const 4)))))
+           (local.set 2 (i32.add (local.get 2) (i32.const 1)))
+           (local.set 1 (i32.add (local.get 1) (i32.const -1)))
+           (br 0)))
+         (i32.store8 (i32.add (local.get 0) (local.get 1)) (i32.const -1))",
+    );
+    sound(&wat, &[Some(16), None]);
+    if let Ok(found) = analyze(&wat, &[Some(16), None]) {
+        assert!(
+            found.params.iter().any(|g| g.param == 1 && g.min.is_some()),
+            "a negative n writes below p, so an admitting guard must bound it below: {found:?}"
+        );
+    }
+    escapes(&wat, &[Some(16), None], &[BASE, -20]);
+}

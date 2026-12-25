@@ -641,7 +641,9 @@ body two imports share is guarded by the intersection of what each needs.
 An import whose closure calls a body guarded for another import needs no guard
 of its own and still traps where that call leaves the guard; the merge reports
 `LinkWarning::ContainmentGuardReached` for it, naming both imports and the
-condition. Calls and nested blocks open at once are bounded in total across the
+condition. An `exists` or `unique` specification whose calls reach a guarded
+body is refused with `LinkError::ContainmentGuardUnderReachabilitySpec`, since
+the added trap changes which runs succeed. Calls and nested blocks open at once are bounded in total across the
 call chain, and a closure past the bound is refused, not analyzed.
 
 A guard can also cut off an access no region could hold. A walk declared over a

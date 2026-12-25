@@ -1907,12 +1907,41 @@ impl Plan {
         // With nothing guarded anywhere, or nothing to walk from, no walk can
         // reach a trap. The merged call graph is built below only when one is
         // going to run.
-        if guards.all.is_empty() || roots.is_empty() {
+        // The bodies the merge itself guarded on entry for containment trap
+        // too, and no input's `inference.checked` section lists them: the
+        // guard was added here.
+        let mut contained: BTreeMap<u32, usize> = BTreeMap::new();
+        for &(ext_idx, source) in self.entry_guards.keys() {
+            if let Some(&out) = self.merged_index.get(&(ext_idx, source)) {
+                contained.insert(out, ext_idx);
+            }
+        }
+        if (guards.all.is_empty() && contained.is_empty()) || roots.is_empty() {
             return Ok(());
         }
         let graph = self.merged_call_graph(main, externals)?;
         for root in roots {
-            let hit = match graph.reachable_from(root.index) {
+            let reached = graph.reachable_from(root.index);
+            let hit = match &reached {
+                Some(set) => contained.iter().find(|(idx, _)| set.contains(idx)),
+                None => contained.iter().next(),
+            };
+            if let Some((&idx, &ext_idx)) = hit {
+                let guarded_function = self
+                    .func_name_entries(main)
+                    .into_iter()
+                    .find(|(entry_idx, _)| *entry_idx == idx)
+                    .map_or_else(
+                        || format!("the unnamed function at index {idx}"),
+                        |(_, name)| format!("`{name}`"),
+                    );
+                return Err(LinkError::ContainmentGuardUnderReachabilitySpec {
+                    spec_function: root.symbol,
+                    guarded_function,
+                    external: externals[ext_idx].logical_module.clone(),
+                });
+            }
+            let hit = match &reached {
                 Some(set) => guards.all.keys().find(|idx| set.contains(idx)).copied(),
                 None => guards.all.keys().next().copied(),
             };

@@ -581,6 +581,13 @@ call passes an argument outside the guard. The merge reports this as a
 `ContainmentGuardReached` warning naming `big`, the import whose body it calls,
 and the condition, so the trap is explained at link time.
 
+A guard is a trap the library did not ship, so it may not sit under an `exists`
+or `unique` specification: removing successful runs can cost an `exists` claim
+its witness and make a `unique` claim hold by accident. A reachability
+specification whose calls reach a guarded body is refused with
+`ContainmentGuardUnderReachabilitySpec`, the same way one reaching an overflow
+guard is. A `forall` specification over the same body links.
+
 The analysis follows calls by walking the callee for each caller, and bounds
 the total of calls and nested blocks open at once. A closure past that bound is
 refused with `ExternEscapesDeclaredRegion` rather than analyzed.
