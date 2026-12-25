@@ -751,6 +751,23 @@ impl Plan {
             if verdict == Tier::B && !tier_b_fields.contains(field) {
                 tier_b_fields.push(field.clone());
             }
+            // A closure that uses a global brings the external's globals into
+            // the output, so this is where one of them has to be emittable. An
+            // initializer the parse could not model is refused here, naming the
+            // import whose code needs it; until a closure uses a global, such a
+            // global is never emitted and is nobody's problem.
+            if cl.effects.uses_globals
+                && external
+                    .globals
+                    .iter()
+                    .any(|global| global.init == GlobalInit::Unsupported)
+            {
+                return Err(LinkError::UnsupportedConstruct(format!(
+                    "external module providing `{field}` uses a global, and declares one whose \
+                     initializer the static merge does not model (only i32.const/i64.const are \
+                     modeled)"
+                )));
+            }
             external_contributes_globals[ext_idx] |= cl.effects.uses_globals;
 
             // Record this external's memory for the shared output memory: its
@@ -1192,7 +1209,7 @@ impl Plan {
         if !self.out_globals.is_empty() {
             let mut globals = GlobalSection::new();
             for g in &self.out_globals {
-                globals.global(map_global_type(g)?, &map_global_init(g.init));
+                globals.global(map_global_type(g)?, &map_global_init(g.init)?);
             }
             module.section(&globals);
         }
@@ -3493,10 +3510,16 @@ fn map_global_type(g: &GlobalDef) -> Result<EncGlobalType, LinkError> {
     })
 }
 
-fn map_global_init(init: GlobalInit) -> ConstExpr {
+fn map_global_init(init: GlobalInit) -> Result<ConstExpr, LinkError> {
     match init {
-        GlobalInit::I32(v) => ConstExpr::i32_const(v),
-        GlobalInit::I64(v) => ConstExpr::i64_const(v),
+        GlobalInit::I32(v) => Ok(ConstExpr::i32_const(v)),
+        GlobalInit::I64(v) => Ok(ConstExpr::i64_const(v)),
+        // The plan refuses an external whose globals it carries when one of
+        // them has such an initializer, so none reaches emission; this keeps
+        // that a refusal rather than a wrong constant if the plan ever changes.
+        GlobalInit::Unsupported => Err(LinkError::UnsupportedConstruct(
+            "a global whose initializer the static merge does not model reached emission".into(),
+        )),
     }
 }
 

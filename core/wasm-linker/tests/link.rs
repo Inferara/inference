@@ -2933,6 +2933,75 @@ fn external_importing_its_environment_is_unsupported() {
     }
 }
 
+/// A position-independent external: its own global is initialized from the
+/// `__memory_base` it imports. That is the build `RequiresRelocatableBuild`
+/// advises, so its refusal has to name the real obstacle, the environment
+/// import. Before #421 the initializer was read at parse, ahead of that check,
+/// and the link reported `unsupported global initializer for the static merge:
+/// GlobalGet { global_index: 0 }`, about a global the merge never emits.
+#[test]
+fn position_independent_external_is_refused_for_its_environment_import() {
+    let main = main_with_sum_and_sub();
+    let lib = wasm(
+        r#"
+        (module
+          (type (;0;) (func (param i32 i32) (result i32)))
+          (import "env" "__memory_base" (global (;0;) i32))
+          (global (;1;) i32 (global.get 0))
+          (func (;0;) (type 0) (param i32 i32) (result i32)
+            local.get 0
+            local.get 1
+            i32.add)
+          (func (;1;) (type 0) (param i32 i32) (result i32)
+            local.get 0
+            local.get 1
+            i32.sub)
+          (export "sum" (func 0))
+          (export "sub" (func 1)))
+        "#,
+    );
+
+    let err = link(&main, &[&lib]).expect_err("an environment import must be rejected");
+    match err {
+        LinkError::UnsupportedConstruct(msg) => {
+            assert!(
+                msg.contains("external module providing `sum` imports its environment"),
+                "the message must name the environment import: {msg}"
+            );
+            assert!(
+                !msg.contains("global initializer"),
+                "the initializer of a global the merge never emits is not the problem: {msg}"
+            );
+        }
+        other => panic!("expected UnsupportedConstruct, got {other:?}"),
+    }
+}
+
+/// The same refusal with and without a global of the external's own: the two
+/// shapes have one cause and now report it identically.
+#[test]
+fn an_environment_import_reads_the_same_with_and_without_an_own_global() {
+    let main = main_with_sum_and_sub();
+    let body = r#"
+          (func (;0;) (type 0) (param i32 i32) (result i32)
+            local.get 0
+            local.get 1
+            i32.add)
+          (func (;1;) (type 0) (param i32 i32) (result i32)
+            local.get 0
+            local.get 1
+            i32.sub)
+          (export "sum" (func 0))
+          (export "sub" (func 1)))"#;
+    let header = r#"(module
+          (type (;0;) (func (param i32 i32) (result i32)))
+          (import "env" "__memory_base" (global (;0;) i32))"#;
+    let without = wasm(&format!("{header}{body}"));
+    let with = wasm(&format!("{header}\n(global (;1;) i32 (global.get 0)){body}"));
+    let refusal = |lib: &[u8]| link(&main, &[lib]).expect_err("must be rejected").to_string();
+    assert_eq!(refusal(&with), refusal(&without));
+}
+
 // -- Invalid input -----------------------------------------------------------
 
 #[test]
