@@ -618,9 +618,11 @@ cannot bound it rejects.
 | `store at p + 12` | `p: [i32; 2]` | rejected, 4 bytes at offset 12 of 8 |
 | `store at p + 4` | `p: [i32; 2]` | linked |
 | `store at p` | `p: i32` | rejected, a scalar grants no memory |
+| `if (n > 0) store at p` | `p: i32, n: i32` | linked, guarded `n <= 0` |
 | `store at p + (i << 2)` | `p: [i32; 4], i: i32` | linked, guarded `0 <= i <= 3` |
 | `if (i >=u 4) return; store at p + (i << 2)` | same | linked, no guard |
 | `for i in 0..n { load p + 4*i }` | `p: [i32; 4], n: i32` | linked, guarded `n <= 4` |
+| `n = max(n, 0); while (n--) { load p; p += 4 }` | `p: [i32; 4], n: i32` | linked, guarded `n <= 4` |
 | `while (load p) { p += 4 }` | `p: [i32; 4]` | rejected, no upper bound |
 | `p + q` with both declared arrays | any | rejected, two regions in one address |
 
@@ -636,6 +638,12 @@ past the declared type. The guard is sufficient, not necessary, so it can
 refuse a call that would in fact have stayed inside; it is placed in the body
 itself, so calls to that function from inside the library meet it too; and a
 body two imports share is guarded by the intersection of what each needs.
+
+A guard can also cut off an access no region could hold. A walk declared over a
+bare address, `sum_n(p: i32, n: i32)`, has nothing to stay inside, but it
+touches memory only when `n > 0`; it links guarded by `n <= 0`, the calls in
+which it reads nothing. An access through a scalar on every path has no such
+guard and is rejected.
 
 **What the proof assumes.** The caller's argument really does point at
 `size_of(type)` bytes of linear memory that end below 2^32. Inference codegen

@@ -71,7 +71,9 @@ use { poke } from pokelib;
 This is why a memory-touching external takes an array or a struct and not an
 `i32` address. `external fn load_at(ptr: i32) -> i32;` bound to a body that
 loads through `ptr` does not link, because nothing in the declaration says how
-many bytes that address is good for.
+many bytes that address is good for. (A body that reaches such a load only for
+some arguments links guarded to the rest, which is rarely what was meant: the
+warning names the condition.)
 
 A routine that takes a buffer and a length is safe only when the length fits
 the buffer. For that shape the linker proves containment under a bound on the

@@ -42,7 +42,7 @@
 //! real memory, so `base + o` then does not wrap and the bytes are the ones
 //! the caller granted.
 //!
-//! Three ingredients make loops provable:
+//! Four ingredients make loops provable:
 //!
 //! - **Branch refinement.** A comparison remembers its operands, and the edge
 //!   out of an `if` or `br_if` narrows them: after `i <u 16` holds, `i` is in
@@ -53,6 +53,12 @@
 //!   `ptr != end` loops close on `n - 1` and `end - stride`.
 //! - **Strides.** The congruence `o == r (mod m)` is what turns `ptr != end`
 //!   into `ptr <= end - 4` for a pointer bumped by four.
+//! - **Ties between locals.** An optimizer strength-reduces `p[i]` into a
+//!   pointer bumped by four beside a counter falling by one, and then neither
+//!   local is compared with anything that bounds the pointer. Two locals that
+//!   step by constants around a loop are tied by `a == q*b + c` ([`Rel`]),
+//!   and the counter's exit test bounds the pointer through the tie. This is
+//!   the loop `rustc` emits for `while i < n { total += *p.offset(i) }`.
 //!
 //! ## Length parameters and the entry guard
 //!
@@ -65,6 +71,16 @@
 //! guard to the root body, so the merged function traps before its first
 //! instruction when the condition does not hold, and reports what it inserted
 //! ([`crate::LinkWarning::ContainmentGuardInserted`]).
+//!
+//! Two refinements keep the guard from refusing more than it must. A body
+//! that clamps a count (`n > 0 ? n : 0`) behaves differently on each side of
+//! zero, so when a proof needs a scalar non-negative the negative half is
+//! proved separately and the two ranges are joined when they meet: `sum_n` is
+//! guarded by `n <= 4`, and a negative count, which reads nothing, still runs.
+//! And an access no region can hold, one through a scalar, is not always
+//! fatal: when only some arguments reach it, the guard cuts those off. The
+//! same `sum_n` declared over `p: i32` links guarded by `n <= 0`, the calls in
+//! which it touches no memory.
 //!
 //! The guard is a box: an inclusive signed range per scalar parameter. It is
 //! sufficient, not always necessary. A bound found on one path constrains

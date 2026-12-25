@@ -535,8 +535,9 @@ The analysis is an abstract interpretation of the merged bytes. A value is an
 offset range from at most one declared pointer parameter, with a stride; its
 bounds may be affine in one scalar argument, so `4*n - 4` is a bound it can
 hold. Comparisons refine ranges on each branch, a loop is widened to the
-bounds its own body compares against, and calls inside the closure are
-followed. The analysis is sound and incomplete: an access it cannot bound is
+bounds its own body compares against, two locals stepping by constants around
+a loop are tied to each other (the pointer an optimizer bumps beside a falling
+counter), and calls inside the closure are followed. The analysis is sound and incomplete: an access it cannot bound is
 rejected, including one that happens to be safe for a reason it does not
 model, such as a walk that stops on a sentinel stored in memory.
 
@@ -548,6 +549,8 @@ model, such as a walk that stops on a sentinel stored in memory.
 | `store at p + (i << 2)` | `p: [i32; 4], i: i32` | linked, guarded `0 <= i <= 3` |
 | `if (i >=u 4) return; store at p + (i << 2)` | `p: [i32; 4], i: i32` | linked, no guard |
 | `for k in 0..n { load p + 4*k }` | `p: [i32; 4], n: i32` | linked, guarded `n <= 4` |
+| `n = max(n, 0); while (n--) { load p; p += 4 }` | `p: [i32; 4], n: i32` | linked, guarded `n <= 4` |
+| `if (n > 0) load at p` | `p: i32, n: i32` | linked, guarded `n <= 0` |
 | `while (load p) { p += 4 }` | `p: [i32; 4]` | rejected, no upper bound |
 
 **Entry guards.** A library routine that takes a buffer and a length is safe
@@ -570,6 +573,13 @@ necessary, so it can refuse a call that would have stayed inside. It lives in
 the body, so a call to that function from inside the library meets it as well.
 And a body two imports resolve to is guarded by the intersection of what each
 needs.
+
+The guard is no wider than the proof needs in two common cases. A body that
+clamps its count, `n > 0 ? n : 0`, is proved separately for negative `n`, so
+the guard is `n <= 4` and a negative count still runs. And an access no region
+can hold is cut off when only some arguments reach it: the same walk declared
+over a bare address, `sum_n(p: i32, n: i32)`, links guarded by `n <= 0`, the
+calls in which it reads nothing.
 
 **What the proof assumes.** The argument really does point at `size_of(type)`
 bytes of linear memory ending below 2^32, which Inference codegen guarantees
