@@ -42,7 +42,8 @@ pub(crate) struct ClosureEffects {
 /// The result of closing over an exported function.
 #[derive(Debug, Clone)]
 pub(crate) struct Closure {
-    /// Local function indices to copy, in ascending order (deterministic).
+    /// Local function indices the output needs a body for, in ascending order
+    /// (deterministic).
     pub local_func_indices: Vec<u32>,
     pub effects: ClosureEffects,
 }

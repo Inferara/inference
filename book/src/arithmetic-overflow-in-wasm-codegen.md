@@ -171,7 +171,7 @@ A single equality is exhaustive because the operands are canonical sign-extended
 
 `MIN % -1` is `0` at every width — the mathematically correct remainder, always representable — and is intentionally **not** trapped; only `x % 0` traps (natively). The trap *kind* differs by width: the narrow guard traps as `unreachable`, while `i32`/`i64` report wasm's native integer-overflow trap. It is the trap-or-not contract, not the trap code, that is width-uniform.
 
-`u128` and `i128` have no division instruction at all. A 128-bit `/` or `%` calls one of two routines the module synthesizes, `__inf_divmod128_u` or `__inf_divmod128_s`, which take the dividend's and the divisor's words and the address of a 32-byte region of the caller's frame, and store the quotient at `+0` and the remainder at `+16`; the call site loads the pair its operator asked for. Given the 32 writable bytes the call site provides from its frame, the routines trap for no operand values — their two division instructions, one `i64.div_u` and one `i64.rem_u` on the path where both operands fit one word, run only behind a test that the divisor is not zero — so every trap is the call site's, made *before* the call and, like every 128-bit trap, through `if unreachable end`:
+`u128` and `i128` have no division instruction at all. A 128-bit `/` or `%` calls one of two routines the module synthesizes, `__inf_divmod128_u` or `__inf_divmod128_s`, which take the dividend's and the divisor's words and the address of a 32-byte region of the caller's frame, and store the quotient at `+0` and the remainder at `+16`; the call site loads the pair its operator asked for. Given the 32 writable bytes the call site provides from its frame, the routines trap for no operand values — every `i64.div_u` and `i64.rem_u` in them runs only behind a test that the divisor's low word is not zero — so every trap is the call site's, made *before* the call and, like every 128-bit trap, through `if unreachable end`:
 
 ```wat
 ;; [n.lo, n.hi, d.lo, d.hi]
@@ -187,7 +187,12 @@ local.get $__frame_ptr  i64.load offset=<region>        ;; offset=<region + 16> 
 local.get $__frame_ptr  i64.load offset=<region + 8>    ;; offset=<region + 24> for `%`
 ```
 
-So at 128 bits a zero divisor traps as `unreachable`, where `i32`/`i64` division by zero reports wasm's native trap; `i128::MIN / -1` traps as `unreachable` too, and `i128::MIN % -1` is `0`, as at every other width. The division itself is the restoring shift–subtract algorithm, a loop of exactly 128 iterations over the dividend's bits that the fast path for an operand pair fitting one word each skips — chosen over faster long divisions for the simplicity of the invariant a proof has to follow.
+So at 128 bits a zero divisor traps as `unreachable`, where `i32`/`i64` division by zero reports wasm's native trap; `i128::MIN / -1` traps as `unreachable` too, and `i128::MIN % -1` is `0`, as at every other width. The division itself depends on the divisor:
+
+- **A divisor below 2^64** takes no loop. The dividend's high word is divided first, which gives the quotient's high word and a remainder `r` below the divisor; the quotient's low word is then that of `r·2^64 + n.lo`. When `r` is zero, which covers every pair of operands that both fit one word, that is one more 64-bit division. Otherwise it is found in two 32-bit digits: by dividing twice when the divisor is below 2^32, and, for a longer divisor, by shifting both numbers left until the divisor's top bit is set, estimating each digit from the divisor's high half and correcting the estimate at most twice.
+- **A divisor of 2^64 or more** takes the restoring shift–subtract algorithm, a loop of exactly 64 iterations over the dividend's low word. The dividend's high word is the first partial remainder, because it is always below such a divisor. The loop is chosen over a faster long division for the simplicity of the invariant a proof has to follow.
+
+The cost of each path is under [128-bit multiplication and division](#128-bit-multiplication-and-division).
 
 ### Exported ABI Parameter Guards
 
@@ -596,8 +601,8 @@ Measured sizes, in bytes (a routine's body with its locals declarations; a call 
 |---------|-----------:|
 | `__inf_mul128_u` | 409 |
 | `__inf_mul128_s` | 536 |
-| `__inf_divmod128_u` | 175 |
-| `__inf_divmod128_s` | 302 |
+| `__inf_divmod128_u` | 608 |
+| `__inf_divmod128_s` | 737 |
 
 | Call site | Bytes |
 |-----------|------:|
@@ -605,6 +610,15 @@ Measured sizes, in bytes (a routine's body with its locals declarations; a call 
 | wrapping `*`, `u128` or `i128` | 15 |
 | `/` or `%` at `u128`, `%` at `i128` | 30 |
 | `/` at `i128` (adds the `MIN / -1` check) | 75 |
+
+What a division costs to run follows from [the path its divisor takes](#division-and-modulo). Measured as the mean Wasmtime fuel of one run of `__inf_divmod128_u` alone, without its call site, over operands of evenly spread bit lengths:
+
+| Operands | Mean fuel |
+|----------|----------:|
+| both below 2^64 | 39 |
+| dividend of 2^64 or more, divisor below 2^32 | 73 |
+| dividend of 2^64 or more, divisor from 2^32 up to 2^64 | 235 |
+| both of 2^64 or more | 3001 |
 
 ## Limitations and Open Questions
 
