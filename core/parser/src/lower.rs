@@ -1289,18 +1289,29 @@ impl<'s> Lowering<'s> {
                         self.alloc_simple_type(location, SimpleTypeKind::Unit)
                     }
                 };
-                // The length is optional in the grammar (`[T]` has none). The
-                // legacy `Builder` unwraps a missing length and panics on such
-                // inputs; we instead stay total (the never-panic contract,
-                // design §8) by synthesizing a `UnitLiteral` size. This only
-                // affects inputs the legacy parser cannot handle, so it never
-                // perturbs oracle parity (those sources are skipped).
+                // The grammar accepts `[T]` so that the parse recovers, but an
+                // array type has a length and `[T]` is not one. It is reported
+                // here; the `UnitLiteral` size keeps lowering total, and is the
+                // sentinel later phases read as "already diagnosed", which is
+                // only true because of this error (#385). A type with no
+                // element either was reported above, and one message is enough.
+                let has_element = self.first_type_child(node).is_some();
                 let size = match self.array_length(node) {
                     Some(length_node) => self.lower_expression(length_node),
-                    None => self.arena.exprs.alloc(ExprData {
-                        location,
-                        kind: Expr::UnitLiteral,
-                    }),
+                    None => {
+                        if has_element {
+                            self.push_error(
+                                node,
+                                "Array type is missing its length: an array type is written \
+                                 `[T; N]` with a positive length, such as `[i32; 4]`"
+                                    .to_string(),
+                            );
+                        }
+                        self.arena.exprs.alloc(ExprData {
+                            location,
+                            kind: Expr::UnitLiteral,
+                        })
+                    }
                 };
                 self.arena.types.alloc(TypeData {
                     location,
@@ -3902,6 +3913,48 @@ mod tests {
         let result = parse("fn f() { let x: [ = 0; }");
         assert!(!result.errors.is_empty());
         assert_eq!(function_count(&result.arena), 1);
+    }
+
+    /// `[T]` is not an array type: the length is part of the type. The grammar
+    /// accepts it so the parse recovers, and lowering used to give it a
+    /// placeholder length with no diagnostic, so `let values: [i32] = [42];`
+    /// compiled to a module (#385).
+    #[test]
+    fn an_array_type_without_a_length_is_an_error() {
+        for source in [
+            "fn f() { let values: [i32] = [42]; }",
+            "fn f(values: [i32]) {}",
+            "fn f() -> [bool] { return [true]; }",
+            "fn f() { let grid: [[u8]; 2] = [[1], [2]]; }",
+            "struct S { xs: [i64]; }",
+        ] {
+            let result = parse(source);
+            let messages: Vec<&str> = result.errors.iter().map(|e| e.message.as_str()).collect();
+            assert_eq!(
+                messages,
+                ["Array type is missing its length: an array type is written `[T; N]` with a \
+                  positive length, such as `[i32; 4]`"],
+                "{source}"
+            );
+        }
+        // The error is at the type, and the rest of the file is still lowered.
+        let result = parse("fn f() { let values: [i32] = [42]; }\nfn g() {}");
+        assert_eq!(function_count(&result.arena), 2);
+        let span = result.errors[0].span;
+        assert_eq!((span.start_line, span.start_column), (1, 22));
+    }
+
+    /// A well-formed array type draws no error, and a type with no element is
+    /// reported once, as a missing element.
+    #[test]
+    fn the_missing_length_error_is_only_for_a_missing_length() {
+        assert!(parse("fn f() { let values: [i32; 1] = [42]; }").errors.is_empty());
+        let no_element = parse("fn f() { let x: [ = 0; }");
+        assert!(
+            no_element.errors.iter().all(|e| !e.message.contains("missing its length")),
+            "{:?}",
+            no_element.errors
+        );
     }
 
     #[test]
