@@ -17,7 +17,7 @@
 # fuzz build before the image's toolchain catches up.
 export CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback
 
-for crate in core/inference core/wasm-linker tools/inf-wasmparser; do
+for crate in core/inference core/wasm-linker core/wasm-to-v tools/inf-wasmparser; do
   (
     cd "$crate"
     cargo fuzz build -O --debug-assertions
@@ -51,6 +51,8 @@ seed_corpus compile '*.inf' tests/test_data
 seed_corpus validate '*.wasm' tests/test_data
 seed_corpus link '*' core/wasm-linker/fuzz/seeds/link
 seed_corpus link_memory '*' core/wasm-linker/fuzz/seeds/link_memory
+seed_corpus translate '*' core/wasm-to-v/fuzz/seeds/translate
+seed_corpus translate '*.wasm' tests/test_data
 
 # The source-level targets mutate with the language's tokens.
 cp core/inference/fuzz/inf.dict "$OUT/front_end.dict"

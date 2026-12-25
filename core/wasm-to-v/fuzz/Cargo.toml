@@ -1,0 +1,36 @@
+[package]
+name = "inference-wasm-to-v-translator-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Detach this crate from the parent Inference workspace, as
+# `core/wasm-linker/fuzz` does: `cargo fuzz` needs a nightly toolchain that is
+# not part of the default build, so this target must never be pulled into
+# `cargo build`/`cargo test`. The parent's `core/*` glob only matches direct
+# children of `core/`, so `core/wasm-to-v/fuzz` is already excluded; the empty
+# `[workspace]` table makes this directory its own workspace root as well.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+inference-wasm-to-v-translator = { path = ".." }
+inference-hassert = { path = "../../hassert" }
+# Held at the version the parent workspace holds it at (the root `Cargo.toml`),
+# which this detached workspace cannot inherit, so the two entries move together.
+rustc-hash = "2.1.3"
+
+# The fuzz target is its own binary. `test = false`/`doc = false` keep the
+# harness out of the normal test/doc build path.
+[[bin]]
+name = "translate"
+path = "fuzz_targets/translate.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
