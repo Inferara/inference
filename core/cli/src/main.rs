@@ -1443,14 +1443,121 @@ fn eprint_module_name_host_binder_error(name: &str, rename: &str) {
 /// nothing, so its caller does not invoke this — a dry run leaves existing
 /// artifacts untouched.
 ///
-/// A missing file is not an error (nothing to clear); a removal failure is
-/// ignored because the subsequent write would surface any genuine IO problem
-/// with a precise message, and a transient failure must not abort an
-/// otherwise-valid build. The directory itself is left untouched — it is created
-/// on the success path exactly as before.
-fn clear_stale_outputs(output_dir: &std::path::Path, source_fname: &str) {
-    let _ = fs::remove_file(output_dir.join(format!("{source_fname}.wasm")));
-    let _ = fs::remove_file(output_dir.join(format!("{source_fname}.v")));
+/// A missing file is not an error (nothing to clear), and neither is an output
+/// path that is not a directory. Any other removal failure
+/// is: an artifact that could not be removed is still on disk, and a run that
+/// went on would end with the old `.v` beside a new `.wasm`, or the old `.wasm`
+/// after a rejection, which is what this function exists to prevent. The later
+/// write cannot be relied on to surface the problem, since a plain compile
+/// never writes the `.v` it failed to remove. The directory itself is left
+/// untouched — it is created on the success path exactly as before.
+///
+/// # Errors
+///
+/// Returns the message to print when an artifact exists and cannot be removed.
+fn clear_stale_outputs(output_dir: &std::path::Path, source_fname: &str) -> Result<(), String> {
+    for extension in ["wasm", "v"] {
+        let stale = output_dir.join(format!("{source_fname}.{extension}"));
+        match fs::remove_file(&stale) {
+            Ok(()) => {}
+            // No file is there, or the output path is not a directory at all,
+            // which creating it reports in its own words once the build has
+            // something to write.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => {
+                return Err(format!(
+                    "Error: cannot remove `{}`, which an earlier build left: {e}. Nothing was \
+                     built, because the new artifacts would sit beside it and describe a \
+                     different program. Remove it, or choose another --out-dir.",
+                    stale.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The artifact path of this build that is the source file itself, if one is.
+///
+/// A build clears `<stem>.wasm` and `<stem>.v` in the output directory before it
+/// reads the source, so a source that carries one of those names in that
+/// directory (`infc program.wasm --out-dir .`) would be deleted as its own stale
+/// output. Paths are compared after resolving links, and only when both exist:
+/// a directory that is not there yet holds no source.
+fn output_that_is_the_source(
+    source: &std::path::Path,
+    output_dir: &std::path::Path,
+    source_fname: &str,
+) -> Option<PathBuf> {
+    let source = fs::canonicalize(source).ok()?;
+    ["wasm", "v"]
+        .into_iter()
+        .map(|extension| output_dir.join(format!("{source_fname}.{extension}")))
+        .find(|artifact| fs::canonicalize(artifact).is_ok_and(|artifact| artifact == source))
+}
+
+/// One artifact of a build: where it goes, its bytes, and the name the
+/// messages about it use (`WASM`, `V`).
+struct Artifact<'a> {
+    path: PathBuf,
+    bytes: &'a [u8],
+    label: &'static str,
+}
+
+/// Writes every artifact of a build, or none of them.
+///
+/// Each artifact is first written in full beside its destination, under a name
+/// no build reads, and only once every one is on disk are they moved into
+/// place. A failure at any point removes whatever this call wrote, the ones
+/// already moved included, so a build that asked for a `.wasm` and a `.v` never
+/// exits with one and not the other. The destinations hold nothing to restore:
+/// [`clear_stale_outputs`] emptied them before the build ran.
+///
+/// # Errors
+///
+/// Returns the message to print when the directory or an artifact cannot be
+/// written.
+fn publish_artifacts(output_dir: &std::path::Path, artifacts: &[Artifact<'_>]) -> Result<(), String> {
+    fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create output directory: {e}"))?;
+    let staged: Vec<PathBuf> = artifacts
+        .iter()
+        .map(|artifact| {
+            let name = artifact
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            artifact
+                .path
+                .with_file_name(format!(".{name}.{}.tmp", process::id()))
+        })
+        .collect();
+    let discard = |published: usize| {
+        for path in &staged {
+            let _ = fs::remove_file(path);
+        }
+        for artifact in &artifacts[..published] {
+            let _ = fs::remove_file(&artifact.path);
+        }
+    };
+    for (artifact, staged_path) in artifacts.iter().zip(&staged) {
+        if let Err(e) = fs::write(staged_path, artifact.bytes) {
+            discard(0);
+            return Err(format!("Failed to write {} file: {e}", artifact.label));
+        }
+    }
+    for (index, (artifact, staged_path)) in artifacts.iter().zip(&staged).enumerate() {
+        if let Err(e) = fs::rename(staged_path, &artifact.path) {
+            discard(index);
+            return Err(format!("Failed to write {} file: {e}", artifact.label));
+        }
+    }
+    Ok(())
 }
 
 /// Runs the compiler driver on an explicitly sized stack.
@@ -1699,7 +1806,19 @@ fn run() {
     // `-v` — must not disturb a previous build's artifacts, so clearing is gated
     // on this run actually emitting something.
     if need_codegen && (args.generate_wasm_output || args.generate_v_output) {
-        clear_stale_outputs(&output_path, &source_fname);
+        if let Some(artifact) = output_that_is_the_source(&path, &output_path, &source_fname) {
+            eprintln!(
+                "Error: this build writes `{}`, which is the source file itself. Nothing was \
+                 built. Give the source a name that does not end in `.wasm` or `.v`, such as \
+                 `{source_fname}.inf`, or choose another --out-dir.",
+                artifact.display()
+            );
+            process::exit(1);
+        }
+        if let Err(message) = clear_stale_outputs(&output_path, &source_fname) {
+            eprintln!("{message}");
+            process::exit(1);
+        }
     }
 
     // Refuse a `.v` for a source file name that is not UTF-8 before any phase
@@ -2148,29 +2267,33 @@ fn run() {
             None
         };
 
+        let mut artifacts = Vec::new();
         if args.generate_wasm_output {
-            let wasm_file_path = output_path.join(format!("{source_fname}.wasm"));
-            if let Err(e) = fs::create_dir_all(&output_path) {
-                eprintln!("Failed to create output directory: {e}");
-                process::exit(1);
-            }
-            if let Err(e) = fs::write(&wasm_file_path, wasm_bytes) {
-                eprintln!("Failed to write WASM file: {e}");
-                process::exit(1);
-            }
-            println!("WASM generated at: {}", wasm_file_path.to_string_lossy());
+            artifacts.push(Artifact {
+                path: output_path.join(format!("{source_fname}.wasm")),
+                bytes: wasm_bytes,
+                label: "WASM",
+            });
         }
-        if let Some(v_output) = v_output {
-            let v_file_path = output_path.join(format!("{source_fname}.v"));
-            if let Err(e) = fs::create_dir_all(&output_path) {
-                eprintln!("Failed to create output directory: {e}");
+        if let Some(v_output) = &v_output {
+            artifacts.push(Artifact {
+                path: output_path.join(format!("{source_fname}.v")),
+                bytes: v_output.as_bytes(),
+                label: "V",
+            });
+        }
+        if !artifacts.is_empty() {
+            if let Err(message) = publish_artifacts(&output_path, &artifacts) {
+                eprintln!("{message}");
                 process::exit(1);
             }
-            if let Err(e) = fs::write(&v_file_path, v_output) {
-                eprintln!("Failed to write V file: {e}");
-                process::exit(1);
+            for artifact in &artifacts {
+                println!(
+                    "{} generated at: {}",
+                    artifact.label,
+                    artifact.path.to_string_lossy()
+                );
             }
-            println!("V generated at: {}", v_file_path.to_string_lossy());
         }
     }
     process::exit(0);
@@ -3495,5 +3618,64 @@ mod tests {
                 argv[1]
             );
         }
+    }
+
+    /// A set of artifacts is published whole or not at all: when the second
+    /// cannot be moved into place, the first, already in place, is removed
+    /// again and no staging file is left (#381).
+    #[test]
+    fn publish_artifacts_removes_what_it_published_when_a_later_one_fails() {
+        let dir = std::env::temp_dir().join(format!("infc-publish-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let blocked = dir.join("main.v");
+        fs::create_dir_all(blocked.join("occupied")).unwrap();
+        let artifacts = [
+            Artifact {
+                path: dir.join("main.wasm"),
+                bytes: b"\0asm",
+                label: "WASM",
+            },
+            Artifact {
+                path: blocked,
+                bytes: b"(* proof *)",
+                label: "V",
+            },
+        ];
+
+        let error = publish_artifacts(&dir, &artifacts).unwrap_err();
+
+        let left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(error.starts_with("Failed to write V file"), "{error}");
+        assert_eq!(left, ["main.v"], "only the pre-existing directory remains");
+    }
+
+    /// Every artifact of a successful publication is in place with its bytes.
+    #[test]
+    fn publish_artifacts_writes_every_artifact() {
+        let dir = std::env::temp_dir().join(format!("infc-publish-ok-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let artifacts = [
+            Artifact {
+                path: dir.join("main.wasm"),
+                bytes: b"\0asm",
+                label: "WASM",
+            },
+            Artifact {
+                path: dir.join("main.v"),
+                bytes: b"(* proof *)",
+                label: "V",
+            },
+        ];
+
+        publish_artifacts(&dir, &artifacts).unwrap();
+
+        let wasm = fs::read(dir.join("main.wasm")).unwrap();
+        let v = fs::read(dir.join("main.v")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!((wasm.as_slice(), v.as_slice()), (&b"\0asm"[..], &b"(* proof *)"[..]));
     }
 }

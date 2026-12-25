@@ -7401,3 +7401,105 @@ fn a_non_constant_initializer_is_refused_with_the_constant_named() {
         "got:\n{stderr}"
     );
 }
+
+/// A source file that carries the name of one of its own artifacts in the
+/// output directory is refused before anything is removed. The build clears
+/// `<stem>.wasm` and `<stem>.v` before it reads the source, so `infc
+/// program.wasm --out-dir .` used to delete the program and then fail to read
+/// it (#380).
+#[test]
+fn a_source_named_as_its_own_artifact_is_refused_and_kept() {
+    for (name, extra) in [("program.wasm", None), ("program.v", Some("-v"))] {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let source = temp.child(name);
+        std::fs::copy(example_file("trivial.inf"), source.path()).unwrap();
+        let before = std::fs::read(source.path()).unwrap();
+
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
+        cmd.current_dir(temp.path()).arg(name).arg("--out-dir").arg(".");
+        if let Some(flag) = extra {
+            cmd.arg(flag);
+        }
+        cmd.assert()
+            .failure()
+            .stderr(predicate::str::contains("which is the source file itself"));
+
+        assert_eq!(
+            std::fs::read(source.path()).ok(),
+            Some(before),
+            "`{name}` must survive a build that would have written over it"
+        );
+    }
+}
+
+/// A build that cannot remove an artifact an earlier build left fails before it
+/// compiles anything. A plain compile used to ignore the failure, exit 0 and
+/// leave the earlier build's `.v`, a proof of a program that is no longer the
+/// source, beside the new `.wasm` (#381).
+#[cfg(unix)]
+#[test]
+fn a_stale_proof_that_cannot_be_removed_fails_the_build() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = assert_fs::TempDir::new().unwrap();
+    let source = temp.child("main.inf");
+    std::fs::copy(example_file("with_spec.inf"), source.path()).unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin!("infc"))
+        .current_dir(temp.path())
+        .arg("main.inf")
+        .arg("--mode")
+        .arg("proof")
+        .assert()
+        .success();
+    let out = temp.child("out");
+    let stale_proof = std::fs::read(out.child("main.v").path()).unwrap();
+
+    std::fs::copy(example_file("trivial.inf"), source.path()).unwrap();
+    std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    // A user that ignores permissions (root in a container) can still remove
+    // the file, and then there is no failure to observe.
+    let permissions_bind = std::fs::write(out.child("probe").path(), b"").is_err();
+
+    let result = Command::new(assert_cmd::cargo::cargo_bin!("infc"))
+        .current_dir(temp.path())
+        .arg("main.inf")
+        .assert();
+    std::fs::set_permissions(out.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !permissions_bind {
+        return;
+    }
+
+    result
+        .failure()
+        .stderr(predicate::str::contains("cannot remove"))
+        .stdout(predicate::str::contains("WASM generated").not());
+    assert_eq!(
+        std::fs::read(out.child("main.v").path()).unwrap(),
+        stale_proof,
+        "the read-only directory still holds the earlier proof"
+    );
+}
+
+/// A proof build whose `.v` cannot be written leaves no `.wasm` either. The
+/// `.wasm` used to be written and announced first, so the build exited 1 with a
+/// runnable module on disk and no proof beside it (#381).
+#[test]
+fn a_proof_build_that_cannot_write_its_proof_leaves_no_module() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    std::fs::copy(example_file("trivial.inf"), temp.child("main.inf").path()).unwrap();
+    temp.child("out").child("main.v").create_dir_all().unwrap();
+
+    Command::new(assert_cmd::cargo::cargo_bin!("infc"))
+        .current_dir(temp.path())
+        .arg("main.inf")
+        .arg("--mode")
+        .arg("proof")
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("WASM generated").not());
+
+    assert!(
+        !temp.child("out").child("main.wasm").path().exists(),
+        "a proof build that failed must not leave out/main.wasm behind"
+    );
+}
