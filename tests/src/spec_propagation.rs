@@ -1713,6 +1713,71 @@ mod scenario_6b_embedded_data_validation {
         assert_eq!(message, "name section: duplicate local-name subsection");
     }
 
+    /// An index named twice inside one subsection is refused, for the same
+    /// reason a repeated subsection is: the second name would replace the first.
+    #[test]
+    fn an_index_named_twice_in_one_subsection_is_rejected() {
+        let message = parse_rejection(
+            translate_embedded(&wasm_with_name_section(&function_names(&[
+                (0, "entry"),
+                (0, "renamed"),
+            ]))),
+            "function 0 is named twice",
+        );
+        assert_eq!(message, "name section: function index 0 is named twice");
+
+        // Local-names subsection: function 0 listed twice.
+        let mut body = Vec::new();
+        encode_leb128_u32(2, &mut body); // two function entries
+        for _ in 0..2 {
+            encode_leb128_u32(0, &mut body); // function 0
+            encode_leb128_u32(0, &mut body); // no locals named
+        }
+        let message = parse_rejection(
+            translate_embedded(&wasm_with_name_section(&name_subsection(2, &body))),
+            "the locals of function 0 are listed twice",
+        );
+        assert_eq!(
+            message,
+            "name section: the locals of function index 0 are named twice"
+        );
+
+        // Local-names subsection: local 0 of function 0 named twice.
+        let mut body = Vec::new();
+        encode_leb128_u32(1, &mut body); // one function entry
+        encode_leb128_u32(0, &mut body); // function 0
+        encode_leb128_u32(2, &mut body); // two names
+        for name in ["a", "b"] {
+            encode_leb128_u32(0, &mut body); // local 0
+            encode_leb128_u32(1, &mut body);
+            body.extend_from_slice(name.as_bytes());
+        }
+        let message = parse_rejection(
+            translate_embedded(&wasm_with_name_section(&name_subsection(2, &body))),
+            "local 0 is named twice",
+        );
+        assert_eq!(
+            message,
+            "name section: local 0 of function index 0 is named twice"
+        );
+    }
+
+    /// A module with no function bodies has no defined function for a spec to
+    /// name, and the refusal says so rather than printing an empty range.
+    #[test]
+    fn a_spec_index_in_a_module_without_bodies_is_rejected() {
+        let wasm = wat::parse_str("(module)").expect("the empty module is well-formed");
+        let mut explicit: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        explicit.insert("Reach".to_string(), vec![0]);
+        let err = rejection(translate(&wasm, &explicit), "there is no function 0");
+        assert_out_of_range(&err, "Reach", 0, 0, 0);
+        assert!(
+            err.to_string()
+                .ends_with("defined functions are none (the module has no function bodies)"),
+            "{err}"
+        );
+    }
+
     /// A function name for an index the module does not have is refused.
     #[test]
     fn a_function_name_index_out_of_range_is_rejected() {
