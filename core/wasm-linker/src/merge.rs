@@ -356,6 +356,33 @@ fn validate_contracts(contracts: Option<&[ImportWriteSet]>) -> Result<(), LinkEr
 /// restricted-feature pass alone could mask the real defect behind a feature
 /// name, so the broad pass classifies malformedness first and the narrow pass
 /// classifies version.
+/// Refuses an external whose globals are about to reach the output when one
+/// of them has an initializer the parse could not model.
+///
+/// A closure that uses a global brings the external's globals into the output,
+/// so that is where one of them has to be emittable, and the refusal names the
+/// import whose code needs it. Until a closure uses a global, such a global is
+/// never emitted and is nobody's problem.
+///
+/// No module the public `link` accepts gets here with such a global today: the
+/// two initializers a valid external can spell besides the integer constants
+/// are a float constant, which the feature gate refuses first, and a
+/// `global.get` of an import, which makes the external one that imports its
+/// environment. This is the backstop for the day one of those gates moves.
+fn refuse_unemittable_globals(external: &ParsedModule, field: &str) -> Result<(), LinkError> {
+    if external
+        .globals
+        .iter()
+        .any(|global| global.init == GlobalInit::Unsupported)
+    {
+        return Err(LinkError::UnsupportedConstruct(format!(
+            "external module providing `{field}` uses a global, and declares one whose \
+             initializer the static merge does not model (only i32.const/i64.const are modeled)"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_external(logical_module: &str, bytes: &[u8]) -> Result<(), LinkError> {
     inf_wasmparser::validate(bytes).map_err(|e| {
         LinkError::Parse(format!(
@@ -893,22 +920,8 @@ impl Plan {
             if admission.tier == Tier::B && !tier_b_fields.contains(field) {
                 tier_b_fields.push(field.clone());
             }
-            // A closure that uses a global brings the external's globals into
-            // the output, so this is where one of them has to be emittable. An
-            // initializer the parse could not model is refused here, naming the
-            // import whose code needs it; until a closure uses a global, such a
-            // global is never emitted and is nobody's problem.
-            if cl.effects.uses_globals
-                && external
-                    .globals
-                    .iter()
-                    .any(|global| global.init == GlobalInit::Unsupported)
-            {
-                return Err(LinkError::UnsupportedConstruct(format!(
-                    "external module providing `{field}` uses a global, and declares one whose \
-                     initializer the static merge does not model (only i32.const/i64.const are \
-                     modeled)"
-                )));
+            if cl.effects.uses_globals {
+                refuse_unemittable_globals(external, field)?;
             }
             if admission.uses_stack
                 && let Some(pointer) = external.stack_pointer()
@@ -3733,6 +3746,36 @@ mod tests {
 
     use super::*;
     use inf_wasmparser::MemoryType;
+
+    /// The merge-time backstop for an external global the parse could not
+    /// model. `link` cannot reach it: the feature gate refuses the float
+    /// global used here before the merge starts. The parse does not run that
+    /// gate, so the parsed module is handed to the check directly.
+    #[test]
+    fn an_external_global_the_parse_could_not_model_is_refused_when_emitted() {
+        let wat = |init: &str| {
+            let text = format!(
+                "(module (global (mut i32) (i32.const 1)) (global {init}) \
+                 (func (export \"f\") (result i32) global.get 0))"
+            );
+            let bytes = wat::parse_str(&text).expect("valid WAT");
+            ParsedModule::parse_external(&bytes, "lib", false).expect("an external parses")
+        };
+
+        let modeled = wat("i64 (i64.const 2)");
+        assert!(refuse_unemittable_globals(&modeled, "f").is_ok());
+
+        let unmodeled = wat("f32 (f32.const 1)");
+        assert_eq!(unmodeled.globals[1].init, GlobalInit::Unsupported);
+        match refuse_unemittable_globals(&unmodeled, "f") {
+            Err(LinkError::UnsupportedConstruct(msg)) => assert!(
+                msg.contains("external module providing `f` uses a global")
+                    && msg.contains("only i32.const/i64.const are modeled"),
+                "{msg}"
+            ),
+            other => panic!("expected UnsupportedConstruct, got {other:?}"),
+        }
+    }
 
     fn mem(initial: u64, maximum: Option<u64>) -> MemoryType {
         MemoryType {

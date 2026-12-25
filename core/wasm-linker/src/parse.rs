@@ -943,6 +943,25 @@ mod tests {
         ParsedModule::parse(&bytes).expect("parse")
     }
 
+    /// The main module's globals are always re-emitted, so an initializer the
+    /// merge does not model is refused at parse. The same global in an external
+    /// is recorded and left to the merge (#421).
+    #[test]
+    fn an_unmodeled_global_initializer_is_refused_for_main_and_recorded_for_an_external() {
+        let bytes = wat::parse_str("(module (global f32 (f32.const 1)))").expect("valid WAT");
+
+        match ParsedModule::parse(&bytes) {
+            Err(LinkError::UnsupportedConstruct(msg)) => assert!(
+                msg.contains("unsupported global initializer for the static merge"),
+                "{msg}"
+            ),
+            other => panic!("expected UnsupportedConstruct, got {:?}", other.map(|_| ())),
+        }
+
+        let external = ParsedModule::parse_external(&bytes, "lib", false).expect("parses");
+        assert_eq!(external.globals[0].init, GlobalInit::Unsupported);
+    }
+
     #[test]
     fn counts_non_function_imports_separately() {
         // A memory import and a global import are non-function imports; only the
