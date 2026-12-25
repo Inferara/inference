@@ -3,31 +3,36 @@
 //! Whether an external function can be merged into the single shared linear
 //! memory depends on what its transitive closure touches:
 //!
-//! - **Tier A** — no linear-memory access: the closure computes, and may read or
-//!   write its own module's globals, but never loads or stores. Merge is a copy
-//!   + re-index of functions, types and globals.
-//! - **Tier B** — memory via caller-passed pointers only: the closure
-//!   loads/stores through addresses the caller supplies, but defines no static
-//!   data of its own and names no table or element entry. The one shared memory
-//!   is enough; no address relocation is needed. Admission to
-//!   Tier B requires *proof* (via [`crate::provenance`]) that every memory
-//!   address derives from a function parameter — a closure that fabricates an
+//! - **Tier A** — no access to the program's linear memory: the closure
+//!   computes, may read or write its own module's globals, and loads and stores
+//!   only inside its own stack frames. Merge is a copy + re-index of functions,
+//!   types and globals, less the 128-bit routines the output already has a copy of
+//!   (see [`crate::routine`]).
+//! - **Tier B** — memory via caller-passed pointers, beside the closure's own
+//!   stack frames: the closure loads/stores through addresses the caller
+//!   supplies, but defines no static data of its own and names no table or
+//!   element entry. The one shared memory is enough; no address relocation is
+//!   needed. Admission to Tier B requires *proof* (via [`crate::provenance`])
+//!   that every memory address derives from a function parameter or lies in a
+//!   frame of the closure — a closure that fabricates an
 //!   address from a constant or its own state would alias the host program's
 //!   memory and is rejected as Tier C instead.
 //!   Tier B admission proves *derivation*, not *containment*: the addresses are
 //!   shown to flow from caller parameters, not to stay inside the region the
-//!   caller granted. `p + 1048576`, `p + q` and `2p` are all admitted, and a
+//!   caller granted. `p + 1048576` and `p + q` are both admitted, and a
 //!   loop may walk a caller pointer off the end of any buffer. See the "What
 //!   this proves, and what it does not" section of [`crate::provenance`] before
 //!   relying on Tier B for a bounds property; issue #420 tracks closing it.
-//! - **Tier C** — own static data or table/element use: merging would require
-//!   relocating data and rewriting absolute addresses, which needs relocation
-//!   metadata the static merge does not consume. Rejected with a clear error.
+//! - **Tier C** — own static data, table/element use, or a memory address that
+//!   neither comes from the caller nor lies in a stack frame: merging would
+//!   require relocating data and rewriting absolute addresses, which needs
+//!   relocation metadata the static merge does not consume. Rejected with a clear
+//!   error.
 //!
 //! Globals cut across the tiers rather than deciding one: a closure may read or
-//! write them at either tier, and [`crate::merge`] carries the whole global
-//! section of every external that touches one into the output, re-indexed above
-//! the main module's. What that is and is not sound for is the subject of the
+//! write them at either tier, and [`crate::merge`] carries the global section of
+//! every external that touches one into the output, re-indexed above the main
+//! module's. What that is and is not sound for is the subject of the
 //! next section.
 //!
 //! Tiers A and B turn on what the closure *uses*, not on what its module
@@ -48,14 +53,24 @@
 //! compiled for; merged onto a shared memory laid out for the host program, the
 //! index is right and the address means something else entirely.
 //!
-//! Two things keep the admitted set narrower than that sounds:
+//! One global is not lifted at all: a **recognized stack pointer**, a mutable
+//! `i32` the external exports as `__stack_pointer` and starts inside the memory it
+//! declares. It means the same thing in
+//! every module, the lowest address in use of the stack, so the external's
+//! accesses go to the main module's own. That is admitted only when every
+//! function of the closure names it exactly as `infc` does
+//! ([`crate::provenance::uses_shared_stack`]), every access to a frame stays
+//! inside it, and the deepest call chain of the merged module fits the stack.
 //!
-//! - When the closure touches memory it is Tier B, so [`crate::provenance`] runs
-//!   and treats every value read from a global as `NotParam`. An address computed
-//!   through a global therefore fails the derivation proof and the closure is
-//!   rejected — which is exactly the shadow-stack idiom (`global.get $sp`,
-//!   subtract a frame, store through it) that a real lld artifact uses. Those
-//!   externals remain Tier C.
+//! For every other global, two things keep the admitted set narrower than that
+//! sounds:
+//!
+//! - When the closure touches memory, [`crate::provenance`] runs and treats every
+//!   value read from a global as `NotParam`. An address computed through a global
+//!   therefore fails the derivation proof and the closure is rejected — which is
+//!   what happens to the shadow-stack idiom (`global.get $sp`, subtract a frame,
+//!   store through it) of a real lld artifact, whose pointer is not exported.
+//!   Those externals remain Tier C.
 //! - The main module cannot name an external's globals at all. Main's own
 //!   indices are unchanged by the merge, externals' are appended above them, and
 //!   a main module that *imports* a global is rejected outright, so no merged
@@ -66,11 +81,11 @@
 //! a seed. That much is genuinely per-module state and merges correctly.
 //!
 //! The protection above is conditional, and worth stating as such: provenance
-//! runs only when `effects.uses_memory`. A closure that touches no memory is
-//! Tier A and is never analyzed, so nothing constrains what the values it
-//! computes from its globals *mean*. An external that returns `global.get
-//! $__stack_pointer` to a caller which then dereferences it is admitted, and the
-//! address it hands over is wrong.
+//! runs only when `effects.uses_memory`. For a closure that touches no memory
+//! nothing constrains what the values it computes from its globals *mean*, a
+//! recognized stack pointer apart. An external that returns an unexported
+//! `global.get $__stack_pointer` to a caller which then dereferences it is
+//! admitted, and the address it hands over is wrong.
 //!
 //! That escape is not opened by merging globals — it is the general fact that
 //! nothing analyzes a scalar an external returns. The same external written as
@@ -128,30 +143,42 @@ pub(crate) enum WriteContract<'a> {
     /// The checked mode's contract list holds no entry for this import.
     ///
     /// Checked exactly as an empty [`WriteContract::Declared`] — "nothing
-    /// declared" is the claim that the closure writes nothing, so a store still
-    /// rejects — and never as [`WriteContract::Unchecked`]. It is a separate
-    /// variant only so the rejection can say which of the two it is: no
-    /// declaration reached the linker, as against a declaration that reached it
-    /// and covered too little.
+    /// declared" is the claim that the closure writes nothing outside its own
+    /// stack frames, so any other store still rejects — and never as
+    /// [`WriteContract::Unchecked`]. It is a separate variant only so the
+    /// rejection can say which of the two it is: no declaration reached the
+    /// linker, as against a declaration that reached it and covered too little.
     Unmentioned,
+}
+
+/// What the merge must know about an admitted closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Admission {
+    pub tier: Tier,
+    /// Whether some function of the closure has a frame on the shared stack, so
+    /// that the merged module needs one stack pointer and a check that every
+    /// frame fits.
+    pub uses_stack: bool,
 }
 
 /// The feasibility tier of a merge candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tier {
-    /// Pure function: touches no linear memory, names no table, and its module
-    /// declares no data or element segment.
+    /// Touches none of the program's linear memory, names no table, and its
+    /// module declares no data or element segment. The closure may use memory of
+    /// its own: stack frames every access provably stays inside.
     ///
     /// Globals are classified on use, not declaration: a closure that reads or
-    /// writes one is Tier A — or Tier B if it also touches memory — and the
-    /// external's globals are merged into the output above main's with its
+    /// writes one is Tier A — or Tier B if it also touches the program's memory —
+    /// and the external's globals are merged into the output above main's with its
     /// accessors remapped, an admission kept sound by address provenance tagging
     /// a global-derived value `NotParam`, so a closure that computes a memory
     /// address through a global is still rejected. The module documentation above
     /// gives the argument in full, including why merging globals is mutually
     /// exclusive with a future data-segment placement.
     A,
-    /// Memory through caller-passed pointers only.
+    /// Memory through caller-passed pointers, beside the closure's own stack
+    /// frames.
     B,
 }
 
@@ -171,8 +198,9 @@ pub(crate) enum Tier {
 /// address-provenance analysis ([`provenance::verify_param_addressing`]) proves
 /// every memory access — in the closure `root` and in every function it
 /// transitively calls — addresses memory through a value derived from the
-/// **root export's** parameters, on every reachable control-flow path. The
-/// analysis is interprocedural: the root's parameters are the trusted caller
+/// **root export's** parameters, or stays inside a stack frame of the closure, on
+/// every reachable control-flow path. A closure that does only the latter is Tier
+/// A. The analysis is interprocedural: the root's parameters are the trusted caller
 /// pointers, and an inner function's parameter is trusted only when *every*
 /// reachable call site passes it a param-derived argument (a sound greatest
 /// fixpoint over the call graph that handles self- and mutual recursion). A
@@ -181,7 +209,8 @@ pub(crate) enum Tier {
 /// a value laundered across a `call` boundary that the call site does not
 /// justify, or an indirect/table-dispatched call result would silently alias the
 /// host program's own linear memory, so it is rejected as Tier C rather than
-/// merged.
+/// merged. When a stack frame is behind the refusal, it is a
+/// [`LinkError::LibraryFrameRefused`] that says so.
 ///
 /// A Tier-B closure is additionally held to `contract`: the parameters it may
 /// store through must be covered by what the `external fn` declaration marked
@@ -198,7 +227,7 @@ pub(crate) fn classify(
     logical_module: &str,
     field: &str,
     contract: &WriteContract<'_>,
-) -> Result<Tier, LinkError> {
+) -> Result<Admission, LinkError> {
     let reasons = tier_c_reasons(module, &closure.effects);
     if !reasons.is_empty() {
         return Err(LinkError::RequiresRelocatableBuild {
@@ -207,35 +236,52 @@ pub(crate) fn classify(
         });
     }
 
-    if closure.effects.uses_memory {
-        let write_set =
-            provenance::verify_param_addressing(module, &closure.local_func_indices, root, field)?;
-        check_write_contract(&write_set, logical_module, field, contract)?;
-        Ok(Tier::B)
+    // Before the memory gate, because a closure that touches no memory can still
+    // leave the shared stack pointer somewhere the program's frames are not.
+    let funcs = &closure.local_func_indices;
+    let uses_stack =
+        closure.effects.uses_globals && provenance::uses_shared_stack(module, funcs, field)?;
+
+    let tier = if closure.effects.uses_memory {
+        let addressing = provenance::verify_param_addressing(module, funcs, root, field)?;
+        check_write_contract(&addressing.write_set, logical_module, field, contract)?;
+        if uses_stack && addressing.stays_in_frames {
+            Tier::A
+        } else {
+            Tier::B
+        }
     } else {
-        // Tier A performs no memory access at all, so its write set is empty by
-        // construction and every contract is satisfied. That is held as an
+        // The closure performs no memory access at all, so its write set is empty
+        // by construction and every contract is satisfied. That is held as an
         // invariant of `safety::check_operator` — every load, store, fill, copy,
         // init, size and grow arm sets `uses_memory`, so a closure reaching here
         // contains no store to attribute — rather than re-derived by a second
         // scan, which could disagree with the flag the tier itself turns on.
         // `tier_a_closure_satisfies_every_contract` pins it.
-        Ok(Tier::A)
-    }
+        Tier::A
+    };
+    Ok(Admission { tier, uses_stack })
 }
 
-/// Holds a Tier-B closure's may-write set to what the `external fn` declaration
+/// Holds a memory-using closure's may-write set to what the `external fn` declaration
 /// permits.
 ///
 /// The two arms are checked differently on purpose:
 ///
 /// * **`D = ∅`** — the declaration marks no parameter `mut`, so the claim it
 ///   makes is the strong one a caller takes a licence from: *this closure writes
-///   nothing, anywhere*. It is therefore checked **structurally**, against
-///   [`RootWriteSet::never_stores`] — "the merged bytes record no store" — and
-///   not by observing that the attributed parameter set came out empty. A
-///   consumer resting on the licence then inherits none of the attribution's
-///   assumptions.
+///   nothing outside its own stack frames*. It is therefore checked
+///   **structurally**, against [`RootWriteSet::never_stores`] — "the merged bytes
+///   record no other store" — and not by observing that the attributed parameter
+///   set came out empty. A consumer resting on the licence then inherits none of
+///   the attribution's assumptions.
+///
+///   A store into the closure's own frame needs no `mut`, and the licence, which
+///   is to skip a defensive copy of an argument, survives it: every struct or
+///   array a caller passes lies at or above the stack pointer it calls with, and
+///   the frame lies below. For a proof the claim is that memory at or above the caller's stack
+///   pointer is unchanged and the pointer is restored, not that all of memory is
+///   unchanged.
 /// * **`D ≠ ∅`** — the declaration names the parameters the body may write
 ///   through, so the attributed set must be covered by it. This arm is the one
 ///   the attribution governs.
@@ -412,6 +458,7 @@ mod tests {
             root_export,
             &WriteContract::Unchecked,
         )
+        .map(|admission| admission.tier)
     }
 
     /// The Tier-C reasons for `root`'s closure, or an empty vector when the
@@ -569,11 +616,12 @@ mod tests {
     #[test]
     fn a_global_used_to_address_memory_is_still_tier_c() {
         // The soundness boundary of the globals admission, at the classifier
-        // rather than through the public API. This closure stores through
-        // `global.get $__stack_pointer` — the shadow-stack idiom, and the case
-        // where a merged global's *value* is a claim about a memory layout the
-        // merged output does not have. Provenance tags a global read `NotParam`,
-        // so the derivation proof fails and the whole closure is rejected.
+        // rather than through the public API. This closure stores through an
+        // unexported `global.get $__stack_pointer` — the shadow-stack idiom of an
+        // external whose pointer is not recognized, and the case where a merged
+        // global's *value* is a claim about a memory layout the merged output does
+        // not have. Provenance tags a global read `NotParam`, so the derivation
+        // proof fails and the whole closure is rejected.
         //
         // The rejection must come from provenance, not from a surviving globals
         // reason: a `RequiresRelocatableBuild` naming globals here would mean the

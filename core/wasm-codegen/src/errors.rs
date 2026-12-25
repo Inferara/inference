@@ -450,7 +450,7 @@ pub(crate) enum CodegenError {
          for the routines the compiler generates; rename the function",
         .location.start_line,
         .location.start_column,
-        prefix = crate::wide_runtime::RESERVED_PREFIX
+        prefix = inference_fn_key::RESERVED_ROUTINE_PREFIX
     )]
     ReservedFunctionName { name: String, location: Location },
 }
