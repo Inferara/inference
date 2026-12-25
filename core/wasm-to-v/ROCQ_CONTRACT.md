@@ -345,17 +345,20 @@ Within that context, the translator depends on:
   A segment of at most 4096 bytes is one chain,
   `(encode b0%Zst) :: … :: nil`, on one line. A longer segment is split
   into chains of 4096 bytes, the last one shorter, joined to the right by
-  `List.app` with one chain per line:
-  `List.app (c0) (List.app (c1) (c2))`. The two spellings denote the
+  `Init.Datatypes.app` with one chain per line:
+  `Init.Datatypes.app (c0) (Init.Datatypes.app (c1) (c2))`. The two spellings denote the
   same `list byte`, and the split one reduces to the single chain by
   computation, so a consumer that needs the bytes as a literal computes
   `moddata_init` first. The split exists because a `coqc` built on
   OCaml 4 recurses once per element of a `::` chain on the system stack:
   under the default 8 MB stack a 16 KiB chain type-checks and a 32 KiB
-  one ends in `Error: Stack overflow.` `List.app` is written by name
-  because `++` means `cat` once mathcomp's `seq` is in scope. The stub
-  declares nothing for this: `List.app` is the standard library's, from
-  the preamble's `List` import.
+  one ends in `Error: Stack overflow.` The append is written by name
+  because `++` means `cat` once mathcomp's `seq` is in scope, and
+  qualified as `Init.Datatypes.app` because a function named `app` is
+  emitted unescaped ahead of the module record: in a module named `List`
+  that definition is itself `List.app` and would capture the shorter
+  spelling. The stub declares nothing for this: the name is the standard
+  library's own.
 - `BI_br_table : list N -> N -> basic_instruction` — the explicit label
   vector **and** the default label. The default is a separate immediate
   in the binary format and never appears in the vector, and a table whose

@@ -1900,7 +1900,7 @@ pub(crate) mod gate {
     /// The chain-length assertion is the part that fails without the fix on
     /// every machine. A `coqc` built on OCaml 5 keeps its own stack and
     /// accepts the long chain, so on such a machine the compile below checks
-    /// that the `List.app` form elaborates to a `list byte`, not the overflow.
+    /// that the split form elaborates to a `list byte`, not the overflow.
     #[cfg(unix)]
     #[test]
     fn a_large_data_segment_type_checks_under_the_default_stack() {
@@ -1952,6 +1952,60 @@ pub(crate) mod gate {
         assert!(
             output.status.success(),
             "coqc rejected a 64 KiB data segment under a {DEFAULT_STACK_KIB} KiB stack:\n{}{}\n\
+             work dir kept for inspection: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            work.display()
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A module named `List` with a function named `app` keeps its long data
+    /// segment readable.
+    ///
+    /// Inside `List.v` the emitted `Definition app : module_func` is itself
+    /// `List.app`, and it comes before the module record. Joining the chains
+    /// with `List.app` therefore applied a `module_func` to two lists, and
+    /// `coqc` refused the file. The chains are joined by a name no emitted
+    /// definition can take.
+    #[test]
+    fn a_split_data_segment_is_not_captured_by_a_function_named_app() {
+        let module_name = "List";
+        let wat = data_segment_wat(2 * DATA_CHUNK_BYTES)
+            .replace("(func (export \"f\")", "(func $app (export \"app\")");
+        let v = translate_wat(module_name, &wat);
+        assert!(
+            v.contains("Definition app : module_func"),
+            "the fixture's function is emitted as `app`"
+        );
+        assert!(
+            v.contains("Init.Datatypes.app (") && !v.contains("List.app"),
+            "the chains are joined by a name this file's own `app` cannot capture"
+        );
+        let Some(coqc) = find_coqc() else {
+            eprintln!(
+                "skipped: coqc not found (set COQC or put coqc on PATH). \
+                 A module `List` with a function `app` and a split data segment was \
+                 translated; type-checking it was not run."
+            );
+            return;
+        };
+        let work = compile_stub(&coqc, module_name);
+        let v_path = work.join(format!("{module_name}.v"));
+        std::fs::write(&v_path, &v).expect("write the .v");
+        let output = Command::new(&coqc)
+            .arg("-Q")
+            .arg(work.join("wasm"))
+            .arg("Wasm")
+            .arg("-Q")
+            .arg(work.join("wasm_verifier"))
+            .arg("WasmVerifier")
+            .arg(&v_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn {coqc}: {e}"));
+        assert!(
+            output.status.success(),
+            "coqc rejected module `List` with a function `app` and a split data segment:\n{}{}\n\
              work dir kept for inspection: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),

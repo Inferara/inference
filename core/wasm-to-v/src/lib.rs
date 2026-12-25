@@ -5749,7 +5749,7 @@ mod data_segment_chunking {
         );
         let at_limit = data_bytes_literal(&pattern(DATA_CHUNK_BYTES));
         assert!(
-            !at_limit.contains("List.app") && !at_limit.contains('\n'),
+            !at_limit.contains("Datatypes.app") && !at_limit.contains('\n'),
             "a segment of exactly the limit is still one chain"
         );
         assert_eq!(
@@ -5781,9 +5781,9 @@ mod data_segment_chunking {
             );
             let chains = len.div_ceil(DATA_CHUNK_BYTES);
             assert_eq!(
-                literal.matches("List.app (").count(),
+                literal.matches("Init.Datatypes.app (").count(),
                 chains - 1,
-                "{len} bytes: {chains} chains are joined by one `List.app` fewer"
+                "{len} bytes: {chains} chains are joined by one append fewer"
             );
             assert_eq!(
                 literal.lines().count(),
@@ -5803,9 +5803,12 @@ mod data_segment_chunking {
         let bytes = pattern(2 * DATA_CHUNK_BYTES + 2);
         let literal = data_bytes_literal(&bytes);
         let lines: Vec<&str> = literal.lines().collect();
-        assert!(lines[0].starts_with("List.app ((encode ") && lines[0].ends_with(" :: nil)"));
         assert!(
-            lines[1].starts_with("      (List.app ((encode ") && lines[1].ends_with(" :: nil)")
+            lines[0].starts_with("Init.Datatypes.app ((encode ") && lines[0].ends_with(" :: nil)")
+        );
+        assert!(
+            lines[1].starts_with("      (Init.Datatypes.app ((encode ")
+                && lines[1].ends_with(" :: nil)")
         );
         assert!(lines[2].starts_with("      ((encode ") && lines[2].ends_with(" :: nil))"));
     }

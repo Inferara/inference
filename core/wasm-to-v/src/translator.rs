@@ -3501,25 +3501,35 @@ fn byte_literal(byte: u8) -> String {
 /// this length, a quarter of the largest one measured to work.
 pub(crate) const DATA_CHUNK_BYTES: usize = 4096;
 
+/// The standard library's list append, as the emitted file names it.
+///
+/// It is written by name and not as `++`: that notation means `cat` once
+/// mathcomp's `seq` is in scope, and which one a file gets would depend on its
+/// imports. And it is qualified this far, not as `List.app` or bare `app`: a
+/// function named `app` is emitted under that name unescaped, before the module
+/// record, and in a module named `List` that definition is itself `List.app`.
+/// No emitted definition can be `Init.Datatypes.app`, since a module name is
+/// one identifier and the definitions of the file sit directly under it.
+pub(crate) const LIST_APP: &str = "Init.Datatypes.app";
+
 /// Spells the bytes of one data segment as a `list byte`.
 ///
 /// A segment of at most [`DATA_CHUNK_BYTES`] bytes is one chain,
 /// `b0 :: b1 :: … :: nil`, with each element spelled by [`byte_literal`]. A
-/// longer one is that many bytes per chain, joined by `List.app`, one chain per
-/// line:
+/// longer one is that many bytes per chain, joined by [`LIST_APP`], one chain
+/// per line:
 ///
 /// ```text
-/// List.app (b0 :: … :: nil)
-///       (List.app (b4096 :: … :: nil)
+/// Init.Datatypes.app (b0 :: … :: nil)
+///       (Init.Datatypes.app (b4096 :: … :: nil)
 ///       (b8192 :: … :: nil))
 /// ```
 ///
 /// The two spellings denote the same list, and the second reduces to the first
-/// by computation. `List.app` is written by name, not as `++`: that notation
-/// means `cat` once mathcomp's `seq` is in scope, and which one a file gets
-/// would depend on its imports. The nesting depth is the number of chains, so
+/// by computation. The nesting depth is the number of chains, so
 /// a 16 MiB segment nests as deep as one chain is long.
 pub(crate) fn data_bytes_literal(bytes: &[u8]) -> String {
+    let join = format!("{LIST_APP} (");
     let chain = |chunk: &[u8]| {
         let mut out = String::with_capacity(chunk.len() * 20 + 3);
         for &byte in chunk {
@@ -3539,7 +3549,7 @@ pub(crate) fn data_bytes_literal(bytes: &[u8]) -> String {
         if i > 0 {
             out.push_str("\n      (");
         }
-        out.push_str("List.app (");
+        out.push_str(&join);
         out.push_str(&chain(chunk));
         out.push(')');
     }
