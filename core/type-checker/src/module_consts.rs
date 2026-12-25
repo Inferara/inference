@@ -28,6 +28,24 @@
 //! whose value is only known when the program runs is refused with
 //! [`TypeCheckError::NonConstantInitializer`].
 //!
+//! Constness is a property of the initializer's syntax, not of its values: the
+//! whole initializer is searched for a call or an `@` before any of it is
+//! computed, so one in an operand evaluation would never reach — the right of
+//! `false && g() > 0`, or of `true || @` — is refused like any other. Editing a
+//! literal therefore never turns a constant expression into a non-constant one
+//! or back (#529).
+//!
+//! # What the evaluator leaves to analysis
+//!
+//! An initializer is an expression context every analysis expression rule
+//! visits, so a form a rule refuses in a function body is refused here by the
+//! same rule, with the same code and wording. The evaluator therefore does not
+//! report those forms itself: a literal outside its type's range (A022, or
+//! A046 for a detached `-`), a string (A048) and a unit value (A049) stop the
+//! computation silently, leaving the constant without a value, and the rule
+//! reports them. What the evaluator does report is what only computing can
+//! find: a value that would trap at run time.
+//!
 //! # Evaluation follows the program's own arithmetic
 //!
 //! Each operator computes what the emitted instruction would, at the operand's
@@ -368,6 +386,59 @@ pub(crate) fn evaluate(ctx: &TypedContext) -> (FxHashMap<DefId, ConstValue>, Vec
     (values, evaluator.errors)
 }
 
+/// How [`TypeCheckError::NonConstantInitializer`] names a function call.
+const A_FUNCTION_CALL: &str = "a function call";
+/// How [`TypeCheckError::NonConstantInitializer`] names an `@`.
+const AN_UZUMAKI: &str = "`@`, a non-deterministic value,";
+
+/// Appends every function call and `@` under `expr`, in source order, with the
+/// noun phrase that names it. A reference to another module constant is a
+/// leaf: that constant's own initializer is searched when it is computed.
+fn collect_non_constant_constructs(
+    ctx: &TypedContext,
+    expr: ExprId,
+    found: &mut Vec<(ExprId, &'static str)>,
+) {
+    let mut search = |child: ExprId| collect_non_constant_constructs(ctx, child, found);
+    match &ctx.arena()[expr].kind {
+        Expr::FunctionCall { .. } => found.push((expr, A_FUNCTION_CALL)),
+        Expr::Uzumaki => found.push((expr, AN_UZUMAKI)),
+        Expr::Binary { left, right, .. } => {
+            search(*left);
+            search(*right);
+        }
+        Expr::PrefixUnary { expr: inner, .. }
+        | Expr::Parenthesized { expr: inner }
+        | Expr::ArithMode { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::MemberAccess { expr: inner, .. }
+        | Expr::TypeMemberAccess { expr: inner, .. } => search(*inner),
+        Expr::ArrayIndexAccess { array, index } => {
+            search(*array);
+            search(*index);
+        }
+        Expr::StructLiteral { fields, .. } => {
+            for (_, field) in fields {
+                search(*field);
+            }
+        }
+        Expr::ArrayLiteral { elements } => {
+            for element in elements {
+                search(*element);
+            }
+        }
+        // The count is the array's length, a literal the type checker has
+        // already held to the size rule, and is not an operand.
+        Expr::ArrayRepeat { value, .. } => search(*value),
+        Expr::Identifier(_)
+        | Expr::NumberLiteral { .. }
+        | Expr::BoolLiteral { .. }
+        | Expr::StringLiteral { .. }
+        | Expr::UnitLiteral
+        | Expr::Type(_) => {}
+    }
+}
+
 /// A type error with the file label of the file it belongs to: the
 /// `::`-joined module path, or `None` for the entry file.
 type LabeledError = (Option<String>, TypeCheckError);
@@ -417,10 +488,30 @@ impl Evaluator<'_> {
             file_label: (!module_path.is_empty()).then(|| module_path.join("::")),
             mode: ArithMode::DEFAULT,
         };
-        let result = self.expr(*value, &frame).ok();
+        let result = if self.refuse_non_constant_constructs(*value, &frame) {
+            None
+        } else {
+            self.expr(*value, &frame).ok()
+        };
         self.in_progress.remove(&def_id);
         self.results.insert(def_id, result.clone());
         result
+    }
+
+    /// Refuses every function call and `@` written anywhere in the initializer
+    /// `root`, and says whether there was one.
+    ///
+    /// The search is over the syntax, operands evaluation would skip included,
+    /// so whether an initializer is a constant expression does not depend on
+    /// the values in it. A call is reported once, at the call: what its
+    /// arguments hold cannot make it constant, so they are not searched.
+    fn refuse_non_constant_constructs(&mut self, root: ExprId, frame: &Frame<'_>) -> bool {
+        let mut found = Vec::new();
+        collect_non_constant_constructs(self.ctx, root, &mut found);
+        for &(expr, construct) in &found {
+            let _ = self.refuse(frame, construct, expr);
+        }
+        !found.is_empty()
     }
 
     fn refuse(&mut self, frame: &Frame<'_>, construct: &'static str, expr: ExprId) -> Stop {
@@ -487,14 +578,10 @@ impl Evaluator<'_> {
                         value: parsed,
                         number,
                     }),
-                    _ => Err(self.fail(
-                        frame,
-                        ConstEvalFailure::LiteralOutOfRange {
-                            literal: value.clone(),
-                            number,
-                        },
-                        expr,
-                    )),
+                    // Analysis reports a literal outside its type's range
+                    // wherever it is written, initializers included: A022, or
+                    // A046 when a detached `-` is what put it out of range.
+                    _ => Err(Stop),
                 }
             }
             Expr::BoolLiteral { value } => Ok(ConstValue::Bool(*value)),
@@ -569,8 +656,8 @@ impl Evaluator<'_> {
                     )),
                 }
             }
-            Expr::FunctionCall { .. } => Err(self.refuse(frame, "a function call", expr)),
-            Expr::Uzumaki => Err(self.refuse(frame, "`@`, a non-deterministic value,", expr)),
+            // Refused, wherever they are written, before evaluation starts.
+            Expr::FunctionCall { .. } | Expr::Uzumaki => Err(Stop),
             // An identifier that names no module constant names nothing a
             // module scope can see, which inference has already reported.
             // Strings and the unit value are refused by their own analysis

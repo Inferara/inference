@@ -32,8 +32,8 @@
 //!
 //! The initializer of a `const` is walked like any other expression, so an
 //! annotation written there is held to exactly this rule — a body-level one as
-//! a statement of its body, and a module-scope one, which no body walk reaches,
-//! through [`crate::walker::for_each_module_const_initializer`]. The type
+//! a statement of its body, and a module-scope one beside it, since
+//! [`crate::walker::walk_expression_roots`] visits both. The type
 //! checker computes a module constant under the same arithmetic a body runs, so
 //! an annotation there governs exactly what it would in a body.
 //!
@@ -48,9 +48,7 @@
 use inference_ast::nodes::Expr;
 
 use crate::errors::{AnalysisDiagnostic, LabeledDiagnostic};
-use crate::walker::{
-    contains_governed_operator, for_each_module_const_initializer, for_each_stmt_expr, walk_expr,
-};
+use crate::walker::{contains_governed_operator, walk_expr};
 
 crate::rule! {
     /// An arithmetic-mode annotation must contain an operator it can govern.
@@ -78,12 +76,9 @@ crate::rule! {
                 ));
             });
         };
-        crate::walker::walk_function_bodies(ctx, &mut |stmt_id, walk_ctx| {
-            for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |expr_id| {
-                check_expr(expr_id, &walk_ctx.module_path);
-            });
+        crate::walker::walk_expression_roots(ctx, &mut |expr_id, walk_ctx| {
+            check_expr(expr_id, &walk_ctx.module_path);
         });
-        for_each_module_const_initializer(ctx, &mut check_expr);
         errors
     }
 }

@@ -240,6 +240,14 @@ Most rules need to visit every statement in every function body and inspect the 
 This ensures every function body in the program is visited regardless of where it is defined: top-level functions, struct methods, and functions inside spec blocks are all covered by a single call to `walk_function_bodies`. There is no module arm because
 [modules are files](module-hierarchy-and-multi-file-compilation.md), not AST nodes — `walk_function_bodies` reaches an imported module's bodies by iterating every source file in the `TypedContext`.
 
+### `walk_expression_roots`: bodies and constant initializers
+
+A rule about an expression form (an index, a literal, an operator, an argument) uses `walk_expression_roots` instead. It calls the visitor with every expression a body statement holds directly and with the initializer of every module-scope `const`, so the rule sees both through one entry point. An initializer is an expression context like any other: `const Y: i32 = - -42;` is A033 and `const X: i32 = T[K];` with a 64-bit `K` is A019, exactly as in a body. For an initializer the `WalkContext` has both depths at zero and no non-deterministic block.
+
+A rule about statements or control flow (where a `break` or `return` may stand, what an assignment targets) has no initializer to look at and opts out by calling `walk_function_bodies` directly. The rules that also check declared types (A045, A048, A049 and the generic rule) walk definitions themselves and visit a constant's type and initializer there.
+
+Whether an initializer is a constant expression at all is decided by the type checker from its syntax: a function call or `@` anywhere in it is refused with `NonConstantInitializer`, including in an operand that evaluation would skip, such as the right side of `false && g() > 0`. The evaluator then only computes, and reports only a value that would trap at run time.
+
 ### Depth Tracking
 
 `WalkContext` carries four fields through the traversal:
@@ -743,6 +751,8 @@ errors.
 ### Decision: Shared Walker or Custom Traversal?
 
 Use the shared walker when the rule's check is a simple predicate on each statement given its current depth counters. The visitor closure receives a `StmtId` and a `&WalkContext` and needs only to inspect those two values.
+
+Use `walk_expression_roots` when the rule is about an expression form. It covers module-constant initializers as well as bodies, so the rule cannot forget them.
 
 Use a custom traversal when the check requires different scoping than the shared walker provides — specifically, when "does this enclosing construct contain a pattern" needs to stop recursion at different boundaries than loop/non-det nesting. A004 is the canonical example.
 

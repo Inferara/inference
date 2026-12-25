@@ -33,31 +33,29 @@ crate::rule! {
     fn check(ctx: &TypedContext) -> Vec<LabeledDiagnostic> {
         let mut errors = Vec::new();
         let arena = ctx.arena();
-        walker::walk_function_bodies(ctx, &mut |stmt_id, walk_ctx| {
+        walker::walk_expression_roots(ctx, &mut |expr_id, walk_ctx| {
             if walk_ctx.nondet_depth == 0 {
                 return;
             }
             let module_path = walk_ctx.module_path.clone();
-            walker::for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |expr_id| {
-                walker::walk_expr(arena, expr_id, &mut |sub_id| {
-                    if let Expr::StructLiteral { fields, .. } = &arena[sub_id].kind {
-                        for &(field_name_id, field_expr) in fields {
-                            if matches!(arena[field_expr].kind, Expr::Uzumaki)
-                                && let Some(ti) = ctx.get_node_typeinfo(NodeId::Expr(field_expr))
-                                && field_needs_named_slot(ctx, &ti.kind)
-                            {
-                                errors.push(LabeledDiagnostic::new(
-                                    module_path.clone(),
-                                    AnalysisDiagnostic::UzumakiOnCompoundField {
-                                        field: arena[field_name_id].name.clone(),
-                                        ty: ti.kind.to_string(),
-                                        location: arena[field_expr].location,
-                                    },
-                                ));
-                            }
+            walker::walk_expr(arena, expr_id, &mut |sub_id| {
+                if let Expr::StructLiteral { fields, .. } = &arena[sub_id].kind {
+                    for &(field_name_id, field_expr) in fields {
+                        if matches!(arena[field_expr].kind, Expr::Uzumaki)
+                            && let Some(ti) = ctx.get_node_typeinfo(NodeId::Expr(field_expr))
+                            && field_needs_named_slot(ctx, &ti.kind)
+                        {
+                            errors.push(LabeledDiagnostic::new(
+                                module_path.clone(),
+                                AnalysisDiagnostic::UzumakiOnCompoundField {
+                                    field: arena[field_name_id].name.clone(),
+                                    ty: ti.kind.to_string(),
+                                    location: arena[field_expr].location,
+                                },
+                            ));
                         }
                     }
-                });
+                }
             });
         });
         errors
