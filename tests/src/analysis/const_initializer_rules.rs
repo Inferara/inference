@@ -76,6 +76,10 @@ mod const_initializer_rules_tests {
         assert_same_rule_in_both("A022", "", "i8", "1 + 200", 4);
     }
 
+    /// Not a regression test for this fix: A046 reported a detached minus in an
+    /// initializer before it, and this passes with the fix reverted. It is here
+    /// so the table of rules in both positions is complete, and so the two
+    /// positions keep agreeing if A046's own reach changes.
     #[test]
     fn a046_a_detached_minus() {
         assert_same_rule_in_both("A046", "", "i32", "- 5", 0);
