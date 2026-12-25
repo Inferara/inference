@@ -7362,13 +7362,26 @@ fn a_variantless_enum_outside_a_specification_is_untouched() {
 /// The rule has to hold whether or not today's front end can produce the case.
 #[test]
 fn p018_counts_an_unresolvable_callee_as_trapping() {
-    // A parenthesized callee: type-checked, and none of the three shapes code
-    // generation resolves a call from.
-    let e = err(
+    // A parenthesized callee: none of the three shapes code generation
+    // resolves a call from. The type checker refuses it now, so the pass is
+    // driven over the context that refusal leaves behind, which is the only way
+    // left to put the shape in front of the arm.
+    let parsed = inference_parser::parse(
         "fn step(a: i32) -> i32 { return a + 1; } \
          spec S { fn f(lo: i32) exists { let n: i32 = @; assume { assert(n >= lo); } \
          (step)(n); assert(n >= lo); } }",
     );
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let outcome = inference_type_checker::check_with_diagnostics(parsed.arena);
+    assert!(
+        matches!(
+            outcome.errors.as_slice(),
+            [d] if matches!(d.error, inference_type_checker::errors::TypeCheckError::CalleeNotAFunction { .. })
+        ),
+        "the callee is the only thing the type checker refuses here"
+    );
+    let (_, diagnostics) = translate(&outcome.typed_context);
+    let e = diagnostics.join("\n");
     assert!(e.contains("error[P018]"), "{e}");
     assert!(
         e.contains("reaches a call whose callee code generation cannot resolve"),

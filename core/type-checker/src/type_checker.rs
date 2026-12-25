@@ -4564,6 +4564,15 @@ impl TypeChecker {
         let func_name = match &ctx.arena()[function_expr_id].kind {
             Expr::Identifier(ident_id) => ctx.arena()[*ident_id].name.clone(),
             _ => {
+                // Whatever reaches here names no function: a literal (`0()`),
+                // a parenthesized expression, another call's result, an enum
+                // variant. The call has no type, and without a diagnostic it
+                // would pass type checking untyped and be left for code
+                // generation to refuse (#573).
+                cov_mark::hit!(type_checker_callee_not_a_function);
+                self.push_error(TypeCheckError::CalleeNotAFunction {
+                    location: ctx.arena()[function_expr_id].location,
+                });
                 for arg in call_args {
                     self.infer_expression(arg.1, ctx);
                 }
