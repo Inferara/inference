@@ -454,8 +454,25 @@ impl Val {
         }
     }
 
+    /// The one number this value is, when it is a number: an address a
+    /// known distance past its base is not the constant of that distance.
     fn exact_const(&self) -> Option<i64> {
+        if self.base.is_some() {
+            return None;
+        }
         self.exact().filter(|l| l.is_const()).map(|l| l.c)
+    }
+
+    /// The constant as the machine reads it in an unsigned operation `bits`
+    /// wide. The analysis tracks a value up to a multiple of `2^bits`, so
+    /// the tracked integer is reduced first: `2^32 + 1` divides like `1`.
+    fn unsigned_const(&self, bits: u32) -> Option<u64> {
+        let n = self.exact_const()? as u64;
+        Some(if bits >= 64 {
+            n
+        } else {
+            n & ((1u64 << bits) - 1)
+        })
     }
 }
 
@@ -977,12 +994,22 @@ impl State {
         // satisfies it outright. At a loop header, two successive visits with
         // locals stepping by constants also propose the relation that ties
         // them; it is kept only while the next trip round re-establishes it.
+        // A relation is over offsets, so it says something about the merged
+        // local only where both sides measure it from the same base: one
+        // that is an address on one side and a number on the other merges to
+        // an unknown value, which the relation must not then bound.
         let holds = |st: &State, rel: &Rel| st.rels.contains(rel) || rel.holds_exactly(&st.locals);
+        let base = |st: &State, i: u32| st.locals.get(i as usize).map(|v| v.base);
+        let same_bases = |rel: &Rel| {
+            base(self, rel.a) == base(other, rel.a)
+                && base(self, rel.b) == Some(None)
+                && base(other, rel.b) == Some(None)
+        };
         let mut rels: Vec<Rel> = self
             .rels
             .iter()
             .chain(&other.rels)
-            .filter(|rel| holds(self, rel) && holds(other, rel))
+            .filter(|rel| same_bases(rel) && holds(self, rel) && holds(other, rel))
             .copied()
             .collect();
         if widen.is_some() {
@@ -2020,13 +2047,19 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
             }
             LocalTee { local_index } => {
                 let v = state.pop();
-                state.assign_local(*local_index, &v);
+                // On the stack during the assignment, so that a remembered
+                // comparison over this local is detached from it: the
+                // comparison is about the value the local held before.
                 state.stack.push(Slot {
                     val: v.val,
-                    local: Some(*local_index),
+                    local: None,
                     cond: v.cond,
                     shift: None,
                 });
+                state.assign_local(*local_index, &v);
+                if let Some(top) = state.stack.last_mut() {
+                    top.local = Some(*local_index);
+                }
             }
             I32Const { value } => state.push(Val::konst(i64::from(*value))),
             I64Const { value } => state.push(Val::konst(*value)),
@@ -2244,9 +2277,9 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                 };
                 let b = state.pop().val;
                 let a = state.pop().val;
-                let divisor = match (op, b.exact_const()) {
+                let divisor = match (op, b.unsigned_const(bits)) {
                     (I32ShrU | I64ShrU, Some(n)) => {
-                        let shift = (n as u64) % u64::from(bits);
+                        let shift = n % u64::from(bits);
                         (shift < 62).then(|| 1i128 << shift)
                     }
                     (_, Some(d)) if d > 0 => Some(i128::from(d)),
@@ -2267,22 +2300,24 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                 state.push(v);
             }
             I32RemU | I64RemU => {
+                let bits = if matches!(op, I32RemU) { 32 } else { 64 };
                 let b = state.pop().val;
                 state.pop();
-                state.push(match b.exact_const() {
-                    Some(d) if d > 0 => Val::range(0, d - 1),
-                    _ => Val::TOP,
-                });
+                let last = b
+                    .unsigned_const(bits)
+                    .and_then(|d| i64::try_from(d.checked_sub(1)?).ok());
+                state.push(last.map_or(Val::TOP, |m| Val::range(0, m)));
             }
             I32And | I64And => {
                 let b = state.pop().val;
                 let a = state.pop().val;
                 // `x & mask` with a non-negative mask is a number in
                 // `[0, mask]` whatever `x` is.
-                let mask = [a.exact_const(), b.exact_const()]
+                let bits = if matches!(op, I32And) { 32 } else { 64 };
+                let mask = [a.unsigned_const(bits), b.unsigned_const(bits)]
                     .into_iter()
                     .flatten()
-                    .filter(|m| *m >= 0)
+                    .filter_map(|m| i64::try_from(m).ok())
                     .min();
                 state.push(mask.map_or(Val::TOP, |m| Val::range(0, m)));
             }

@@ -1349,3 +1349,107 @@ fn no_generated_body_the_analysis_admits_writes_outside_its_region() {
          admitted) for this to be a check of anything"
     );
 }
+
+// ===========================================================================
+// Escapes found in review of the first version
+// ===========================================================================
+
+#[test]
+fn a_comparison_teed_over_its_own_operand_refines_nothing() {
+    // n = (n <u 16); if (!n) p[100] = -1. The remembered comparison is over
+    // the old `n`, which the tee has just replaced with the boolean.
+    let wat = module(
+        "(param i32 i32)",
+        "local.get 1 i32.const 16 i32.lt_u local.tee 1
+         if else local.get 0 i32.const 100 i32.add i32.const -1 i32.store end",
+    );
+    rejected(&wat, &[Some(16), None]);
+    escapes(&wat, &[Some(16), None], &[BASE, 40]);
+}
+
+#[test]
+fn a_tie_does_not_survive_a_local_that_is_an_address_on_one_path_only() {
+    // x is `p` on one path and a small counted number on the other; the tie
+    // between x and the counter holds only for the number, and must not make
+    // `p + x` look like `p + 12` when x is in fact `p`.
+    let wat = module(
+        "(param i32 i32)",
+        "(local i32 i32)
+         local.get 1
+         if local.get 0 local.set 2
+         else (loop
+                local.get 2 i32.const 4 i32.add local.set 2
+                local.get 3 i32.const 1 i32.add local.tee 3
+                i32.const 3 i32.ne br_if 0)
+         end
+         local.get 3 i32.const 4 i32.lt_u
+         if local.get 0 local.get 2 i32.add i32.const -1 i32.store end",
+    );
+    rejected(&wat, &[Some(16), None]);
+}
+
+#[test]
+fn a_divisor_is_the_value_the_machine_divides_by() {
+    // 65536 * 65536 + 1 is 1 in thirty-two bits, so the quotient is `i`.
+    let wat = module(
+        "(param i32 i32)",
+        "local.get 0
+         local.get 1 i32.const 65536 i32.const 65536 i32.mul i32.const 1 i32.add i32.div_u
+         i32.add i32.const -1 i32.store8",
+    );
+    sound(&wat, &[Some(16), None]);
+    assert!(
+        analyze(&wat, &[Some(16), None]).map_or(true, |g| g != EntryGuard::default()),
+        "the index is unbounded, so the body needs a guard or a refusal"
+    );
+    escapes(&wat, &[Some(16), None], &[BASE, 40]);
+}
+
+#[test]
+fn an_address_is_never_read_as_the_constant_of_its_offset() {
+    // `p + 4` is exactly four past `p`, and is not the number four: masking,
+    // dividing or taking a remainder by it bounds nothing.
+    for op in ["i32.and", "i32.rem_u", "i32.div_u", "i32.shr_u", "i32.mul"] {
+        let wat = module(
+            "(param i32 i32)",
+            &format!(
+                "local.get 0
+                 local.get 1 local.get 0 i32.const 4 i32.add {op}
+                 i32.add i32.const -1 i32.store8"
+            ),
+        );
+        rejected(&wat, &[Some(16), None]);
+    }
+}
+
+#[test]
+fn a_mask_or_modulus_that_wraps_is_reduced_first() {
+    // 2^32 + 3 masks like 3; 2^32 + 4 divides like 4.
+    for (konst, op, ok) in [
+        (
+            "i32.const 65536 i32.const 65536 i32.mul i32.const 3 i32.add",
+            "i32.and",
+            true,
+        ),
+        (
+            "i32.const 65536 i32.const 65536 i32.mul i32.const 4 i32.add",
+            "i32.rem_u",
+            true,
+        ),
+        (
+            "i32.const 65536 i32.const 65536 i32.mul",
+            "i32.rem_u",
+            false,
+        ),
+    ] {
+        let wat = module(
+            "(param i32 i32)",
+            &format!("local.get 0 local.get 1 {konst} {op} i32.add i32.const -1 i32.store8"),
+        );
+        if ok {
+            admitted(&wat, &[Some(4), None], &EntryGuard::default());
+        } else {
+            sound(&wat, &[Some(4), None]);
+        }
+    }
+}
