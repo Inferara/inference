@@ -10,9 +10,10 @@
 //! target holds `translate_bytes` to three properties:
 //!
 //! - it returns: a panic, an abort, a timeout or an out-of-memory is a crash;
-//! - an `Ok` has no dangling cons, a line that starts with `::`. That is the
-//!   mark of a list element that printed as nothing, which Rocq cannot parse
-//!   (#365);
+//! - an `Ok` has no dangling cons, a line of code that starts with `::`. That
+//!   is the mark of a list element that printed as nothing, which Rocq cannot
+//!   parse (#365). String literals and comments are left out of the scan,
+//!   because they carry names copied from the module;
 //! - an `Err` downcasts to `WasmToVError`, so the CLI can classify every
 //!   refusal. This is the `rejection_totality` unit test of the crate, on
 //!   inputs nobody wrote by hand.
@@ -53,6 +54,41 @@ use rustc_hash::FxHashMap;
 /// `MODULE_NAME` in `core/wasm-to-v/tests/fuzz_seeds.rs`.
 const MODULE_NAME: &str = "Fuzzed";
 
+/// Kept the same as `code_only` in `core/wasm-to-v/tests/fuzz_seeds.rs`.
+///
+/// `v` with the contents of every string literal and every comment removed,
+/// leaving what Rocq reads as code.
+///
+/// A WASM name is data: an import or export name is copied into a string
+/// literal and a local name into a comment, and either may hold a newline
+/// followed by `::`. That text is not a list element, so the dangling-cons
+/// scan must not see it. Rocq nests comments, lexes string literals inside
+/// them, and escapes a quote in a literal by doubling it.
+fn code_only(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars().peekable();
+    let mut comment_depth = 0usize;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                while let Some(inner) = chars.next() {
+                    if inner == '"' && chars.next_if_eq(&'"').is_none() {
+                        break;
+                    }
+                }
+                if comment_depth == 0 {
+                    out.push_str("\"\"");
+                }
+            }
+            '(' if chars.next_if_eq(&'*').is_some() => comment_depth += 1,
+            '*' if comment_depth > 0 && chars.next_if_eq(&')').is_some() => comment_depth -= 1,
+            _ if comment_depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 fuzz_target!(|data: &[u8]| {
     match translate_bytes(
         MODULE_NAME,
@@ -61,7 +97,11 @@ fuzz_target!(|data: &[u8]| {
         &HSpecMap::default(),
     ) {
         Ok(v) => {
-            if let Some(line) = v.lines().find(|line| line.trim_start().starts_with("::")) {
+            let code = code_only(&v);
+            if let Some(line) = code
+                .lines()
+                .find(|line| line.trim_start().starts_with("::"))
+            {
                 panic!("the emitted `.v` has a dangling cons, `{line}`:\n{v}");
             }
         }

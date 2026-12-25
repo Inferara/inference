@@ -56,6 +56,41 @@ enum Outcome {
     Rejected,
 }
 
+/// Kept the same as `code_only` in `fuzz_targets/translate.rs`.
+///
+/// `v` with the contents of every string literal and every comment removed,
+/// leaving what Rocq reads as code.
+///
+/// A WASM name is data: an import or export name is copied into a string
+/// literal and a local name into a comment, and either may hold a newline
+/// followed by `::`. That text is not a list element, so the dangling-cons
+/// scan must not see it. Rocq nests comments, lexes string literals inside
+/// them, and escapes a quote in a literal by doubling it.
+fn code_only(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut chars = v.chars().peekable();
+    let mut comment_depth = 0usize;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                while let Some(inner) = chars.next() {
+                    if inner == '"' && chars.next_if_eq(&'"').is_none() {
+                        break;
+                    }
+                }
+                if comment_depth == 0 {
+                    out.push_str("\"\"");
+                }
+            }
+            '(' if chars.next_if_eq(&'*').is_some() => comment_depth += 1,
+            '*' if comment_depth > 0 && chars.next_if_eq(&')').is_some() => comment_depth -= 1,
+            _ if comment_depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The fuzz target's checks, mirrored here so the replay is faithful: the call
 /// returns, an `Ok` has no dangling cons, and an `Err` is a `WasmToVError`.
 fn run(label: &str, bytes: &[u8]) -> Outcome {
@@ -66,7 +101,11 @@ fn run(label: &str, bytes: &[u8]) -> Outcome {
         &HSpecMap::default(),
     ) {
         Ok(v) => {
-            if let Some(line) = v.lines().find(|line| line.trim_start().starts_with("::")) {
+            let code = code_only(&v);
+            if let Some(line) = code
+                .lines()
+                .find(|line| line.trim_start().starts_with("::"))
+            {
                 panic!("{label}: the emitted `.v` has a dangling cons, `{line}`:\n{v}");
             }
             Outcome::Translates
@@ -161,6 +200,16 @@ fn seeds() -> Vec<(&'static str, Outcome, Vec<u8>)> {
                        end
                        i32.const 0
                        call $host))"#),
+        ),
+        // Names are data. A newline then `::` inside an import or export name
+        // lands in a string literal of the `.v`, not in a list.
+        (
+            "names_spelling_a_cons",
+            Translates,
+            wat(r#"(module
+                     (import "\n::" "\n::\"\n::" (func))
+                     (memory 1)
+                     (export "\n::" (memory 0)))"#),
         ),
         // The #365 headline: type entries that print as nothing must not leave
         // a dangling cons behind.
@@ -368,4 +417,15 @@ fn regenerate_fuzz_seeds() {
     for (name, _, bytes) in seeds() {
         fs::write(dir.join(name), bytes).expect("a seed can be written");
     }
+}
+
+/// The scan reads code only: a `::` that opens a line inside a string literal
+/// or a comment is name text, and one in code is still found.
+#[test]
+fn code_only_drops_literals_and_comments() {
+    assert_eq!(code_only("a \"x\n:: y\" ::\nb"), "a \"\" ::\nb");
+    assert_eq!(code_only("a \"q\"\"\n::\" b"), "a \"\" b");
+    assert_eq!(code_only("a (* c\n:: (* d *)\n:: *) b"), "a  b");
+    assert_eq!(code_only("a (* \"*)\n::\" *) b"), "a  b");
+    assert_eq!(code_only("x ::\n  :: nil"), "x ::\n  :: nil");
 }
