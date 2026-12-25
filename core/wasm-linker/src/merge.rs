@@ -25,8 +25,8 @@
 //! whose merged closure reads or writes a global has its global section appended
 //! after them. Main's indices being fixed is what leaves its bodies and its
 //! global exports untouched. An external's recognized stack pointer is left out:
-//! its accesses go to the main module's own, or to one the linker appends when
-//! main has no memory.
+//! its accesses go to the main module's own, or to one the linker appends and
+//! exports when main has no memory.
 //!
 //! ## Shared routines
 //!
@@ -89,7 +89,7 @@ use crate::closure;
 use crate::func_list::FuncList;
 use crate::parse::{
     DataOffset, DataSegment, DataSegmentKind, FuncSig, GlobalDef, GlobalInit, ParsedModule,
-    StackPointer, TypeEntry,
+    STACK_POINTER_EXPORT, StackPointer, TypeEntry,
 };
 use crate::rewrite::{BodyOrigin, IndexMap, call_edges, reencode_body};
 use crate::routine::{Routine, RoutineCopies};
@@ -1388,8 +1388,16 @@ impl Plan {
             module.section(&globals);
         }
 
-        // Export section: rewrite function-export indices into the output space.
-        if !main.exports.is_empty() {
+        // Export section: main's, with function indices rewritten into the output
+        // space, then a stack pointer the merge added. The name is what a later
+        // link knows a stack pointer by, so without it the output, linked as a
+        // library, would have frames nobody can recognize. Main may have given
+        // the name to something of its own, and two exports cannot share one.
+        let added_pointer = self.stack_pointer.filter(|pointer| {
+            pointer.index as usize >= main.globals.len()
+                && main.exports.iter().all(|export| export.name != STACK_POINTER_EXPORT)
+        });
+        if !main.exports.is_empty() || added_pointer.is_some() {
             let mut exports = ExportSection::new();
             for export in &main.exports {
                 let (kind, index) = match export.kind {
@@ -1402,6 +1410,9 @@ impl Plan {
                     ExternalKind::Tag => (ExportKind::Tag, export.index),
                 };
                 exports.export(&export.name, kind, index);
+            }
+            if let Some(pointer) = added_pointer {
+                exports.export(STACK_POINTER_EXPORT, ExportKind::Global, pointer.index);
             }
             module.section(&exports);
         }

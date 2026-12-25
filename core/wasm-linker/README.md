@@ -877,11 +877,16 @@ table the output does not have and validation rejects it as unknown.
 
 ### Merged globals
 
-The output global space is the main module's globals at indices `0..`, followed
-by the global section of each external whose merged closure reads or writes one,
-less its stack pointer when that is recognized: a mutable `i32` exported as
-`__stack_pointer` and starting inside the memory the external declares. Accesses to
-that go to the main module's own pointer. Main's indices never shift, so its bodies and its global exports need no
+The output global space is the main module's globals at indices `0..`, followed by
+the global section of each external whose merged closure reads or writes one, less
+its stack pointer when that is recognized: a mutable `i32` exported as
+`__stack_pointer` and starting inside the memory the external declares. Accesses
+to that go to the main module's own pointer. A main module without a memory has
+none, so the merge appends one after main's globals and exports it as
+`__stack_pointer`, which is what lets the output be linked as a library in turn.
+When main already exports something under that name the added pointer stays
+unexported, and a function of the output that uses the stack cannot be linked
+again. Main's indices never shift, so its bodies and its global exports need no
 rewriting. Externals are appended in slice order, so the layout depends only on
 the input.
 

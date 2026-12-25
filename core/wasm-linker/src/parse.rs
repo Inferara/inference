@@ -124,6 +124,9 @@ pub(crate) struct DataSegment {
 /// The bytes in one page of linear memory.
 const WASM_PAGE_BYTES: u64 = 65536;
 
+/// The export name that marks a module's global as its stack pointer.
+pub(crate) const STACK_POINTER_EXPORT: &str = "__stack_pointer";
+
 /// How a data segment initializes memory: at instantiation (active) or only
 /// when a `memory.init` names it (passive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,7 +373,7 @@ impl ParsedModule {
         let index = self
             .exports
             .iter()
-            .find(|e| e.name == "__stack_pointer" && e.kind == ExternalKind::Global)?
+            .find(|e| e.name == STACK_POINTER_EXPORT && e.kind == ExternalKind::Global)?
             .index;
         let global = self.globals.get(index as usize)?;
         let GlobalInit::I32(initial) = global.init else {

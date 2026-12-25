@@ -250,8 +250,41 @@ fn a_program_without_memory_gets_the_librarys_stack() {
         shared: false,
     };
     assert_eq!(globals(&linked.wasm), [pointer, pointer]);
-    assert_eq!(export_names(&linked.wasm), ["run"]);
+    assert_eq!(export_names(&linked.wasm), ["run", "__stack_pointer"]);
     assert_eq!(run(&linked.wasm, 5).expect("no trap"), 13);
+}
+
+/// The output of a link is a library like any other, also when the linker is the
+/// one that gave it a stack.
+#[test]
+fn a_linked_library_that_got_its_stack_from_another_links_again() {
+    let middle = wasm(
+        "(module (import \"inner\" \"f\" (func $g (param i32) (result i32)))
+           (func (export \"f\") (param i32) (result i32)
+             local.get 0 call $g i32.const 10 i32.add))",
+    );
+    let lib = link(&middle, &[("inner", &scribbling_library())]).expect("links").wasm;
+    let linked = link(&guarded_program(STACK), &[("lib", &lib)]).expect("links again");
+    assert_eq!(globals(&linked.wasm).len(), 1, "one stack, the program's");
+    assert_eq!(run(&linked.wasm, 5).expect("no trap"), 16);
+}
+
+/// An export name is unique, so the program's own use of this one stays and the
+/// pointer the linker adds goes without.
+#[test]
+fn an_added_pointer_does_not_take_a_name_the_program_exports() {
+    for taken in [
+        "(func (export \"__stack_pointer\"))",
+        "(global (export \"__stack_pointer\") i32 (i32.const 1))",
+    ] {
+        let main = wasm(&format!(
+            "(module (import \"lib\" \"f\" (func $f (param i32) (result i32))) {taken}
+               (func (export \"run\") (param i32) (result i32) local.get 0 call $f))"
+        ));
+        let linked = link(&main, &[("lib", &scribbling_library())]).expect("links");
+        assert_eq!(export_names(&linked.wasm), ["__stack_pointer", "run"]);
+        assert_eq!(run(&linked.wasm, 5).expect("no trap"), 6);
+    }
 }
 
 #[test]

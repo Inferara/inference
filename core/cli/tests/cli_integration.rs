@@ -7477,6 +7477,43 @@ fn a_library_frame_that_does_not_fit_names_the_stack_size_that_does() {
     assert!(built, "{stderr}");
 }
 
+/// A library that needs no memory itself gets its stack from the library it
+/// links. A program can link it in turn, and it builds as a contract too.
+#[test]
+fn a_library_that_got_its_stack_from_another_links_into_a_program() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let lib = temp.child("lib");
+    std::fs::create_dir_all(lib.path()).unwrap();
+    std::fs::write(
+        lib.child("mathlib.wasm").path(),
+        compile_source_with(&[], FRAMED_LIBRARY),
+    )
+    .unwrap();
+    let build = |name: &str, source: &str, args: &[&str]| {
+        let entry = write_source(temp.path(), &format!("{name}.inf"), source);
+        Command::new(assert_cmd::cargo::cargo_bin!("infc"))
+            .current_dir(temp.path())
+            .arg(entry)
+            .arg("-L")
+            .arg(lib.path())
+            .args(args)
+            .assert()
+            .success();
+        std::fs::read(temp.child("out").child(format!("{name}.wasm")).path()).unwrap()
+    };
+
+    let middle = "\
+external fn mix(a: u32, b: u32) -> u32;
+use { mix } from mathlib;
+pub fn twice(a: u32, b: u32) -> u32 { return mix(mix(a, b), b); }
+";
+    build("contract", middle, &["--target", "stellar"]);
+    let linked = build("middle", middle, &[]);
+    std::fs::write(lib.child("middle.wasm").path(), linked).unwrap();
+    let program = FRAMED_PROGRAM.replace("mix", "twice").replace("mathlib", "middle");
+    build("prog", &program, &[]);
+}
+
 /// A Stellar wrapper lends a method returning a 128-bit integer a 16-byte result
 /// slot, which only a contract has to make room for.
 #[test]
