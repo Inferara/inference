@@ -1294,12 +1294,14 @@ impl<'s> Lowering<'s> {
                 // here; the `UnitLiteral` size keeps lowering total, and is the
                 // sentinel later phases read as "already diagnosed", which is
                 // only true because of this error (#385). A type with no
-                // element either was reported above, and one message is enough.
+                // element either was reported above, and `[T;]` by the grammar,
+                // at the expression its `;` promises; one message is enough.
                 let has_element = self.first_type_child(node).is_some();
+                let has_separator = node.first_token_of_any(&[SyntaxKind::Semi]).is_some();
                 let size = match self.array_length(node) {
                     Some(length_node) => self.lower_expression(length_node),
                     None => {
-                        if has_element {
+                        if has_element && !has_separator {
                             self.push_error(
                                 node,
                                 "Array type is missing its length: an array type is written \
@@ -3949,6 +3951,15 @@ mod tests {
     #[test]
     fn the_missing_length_error_is_only_for_a_missing_length() {
         assert!(parse("fn f() { let values: [i32; 1] = [42]; }").errors.is_empty());
+        // `[T;]` has its `;` and no length after it. The grammar reports the
+        // missing expression there, and that one message covers the mistake.
+        let dangling = parse("fn f() { let a: [i32;] = [1]; }");
+        assert_eq!(dangling.errors.len(), 1, "{:?}", dangling.errors);
+        assert!(
+            !dangling.errors[0].message.contains("missing its length"),
+            "{:?}",
+            dangling.errors
+        );
         let no_element = parse("fn f() { let x: [ = 0; }");
         assert!(
             no_element.errors.iter().all(|e| !e.message.contains("missing its length")),
