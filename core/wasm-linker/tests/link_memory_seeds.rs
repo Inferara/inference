@@ -40,7 +40,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use inference_wasm_linker::{LinkError, LinkWarning, OverriddenMaximum};
-use link_memory::Body::{Grow, GrowViaHelper, Load, Pure, Size};
+use link_memory::Body::{Framed, FramedLoad, FramedSize, Grow, GrowViaHelper, Load, Pure, Size};
 use link_memory::{
     Body, Expected, INPUT_LEN, ImportSpec, Limits, LinkSpec, MAX_IMPORTS, MAX_PROVIDERS, Outcome,
     ProviderSpec, Refusal, check, decode, encode, expected, generate, match_refusal,
@@ -325,6 +325,53 @@ fn seeds() -> Vec<Seed> {
                 ],
             ),
             Pinned::Refused(Refusal::GrowerCapMoved),
+        ),
+        // A frame lies in memory, so its provider's memory is needed, but no
+        // access reaches the program's, so there is no Tier-B warning.
+        seed(
+            "frame_on_a_librarys_stack",
+            each_f0(None, vec![provider(mem(2, Some(10)), &[Framed])]),
+            linked(Some((2, Some(10)))),
+        ),
+        // One stack for both, starting where `m1`'s does; `m2` has a stack too,
+        // and the import of its `f0` does not use it.
+        seed(
+            "two_libraries_share_the_larger_stack",
+            LinkSpec {
+                main_memory: None,
+                providers: vec![
+                    provider(mem(1, Some(5)), &[Framed]),
+                    provider(mem(2, Some(5)), &[Pure, FramedLoad]),
+                    provider(mem(1, Some(5)), &[Pure, Framed]),
+                ],
+                imports: vec![imp(1, 1), imp(0, 0), imp(2, 0)],
+                shuffle: vec![1, 2, 0],
+            },
+            linked_tier_b((2, Some(5)), &["f1"]),
+        ),
+        // Both frames go on main's stack, although the providers start theirs
+        // higher.
+        seed(
+            "frames_on_the_programs_stack",
+            each_f0(
+                mem(2, Some(2)),
+                vec![
+                    provider(mem(1, Some(1)), &[Framed]),
+                    provider(mem(1, Some(1)), &[FramedLoad]),
+                ],
+            ),
+            linked_tier_b((2, Some(2)), &["f0"]),
+        ),
+        // A frame does not hide that the body reports the program's page count.
+        seed(
+            "a_framed_size_is_a_use",
+            each_f0(mem(2, Some(2)), vec![provider(mem(1, Some(1)), &[FramedSize])]),
+            linked_tier_b((2, Some(2)), &["f0"]),
+        ),
+        seed(
+            "a_frame_needs_its_librarys_memory",
+            each_f0(mem(1, Some(1)), vec![provider(mem(2, Some(2)), &[Framed])]),
+            Pinned::Refused(Refusal::MainTooSmall),
         ),
         seed(
             "memory_size_is_a_use",

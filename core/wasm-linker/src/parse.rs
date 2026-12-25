@@ -24,7 +24,7 @@ use crate::checked::CheckedGuards;
 use crate::func_list::FuncList;
 
 /// A WASM function signature, owned so it survives the parse borrow.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct FuncSig {
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,
@@ -86,6 +86,16 @@ pub(crate) struct GlobalDef {
     pub init: GlobalInit,
 }
 
+/// The global a module declares as its shadow-stack pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StackPointer {
+    /// Its global index.
+    pub index: u32,
+    /// The address it starts at. An address is unsigned, so the `i32.const`
+    /// that initializes it is read as a `u32`.
+    pub initial: u32,
+}
+
 /// The constant initializer of a global, restricted to the forms the codegen
 /// output produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +128,12 @@ pub(crate) struct DataSegment {
     /// The segment's bytes, verbatim.
     pub bytes: Vec<u8>,
 }
+
+/// The bytes in one page of linear memory.
+const WASM_PAGE_BYTES: u64 = 65536;
+
+/// The export name that marks a module's global as its stack pointer.
+pub(crate) const STACK_POINTER_EXPORT: &str = "__stack_pointer";
 
 /// How a data segment initializes memory: at instantiation (active) or only
 /// when a `memory.init` names it (passive).
@@ -323,6 +339,20 @@ impl ParsedModule {
         self.func_names.get(&func_idx).map(String::as_str)
     }
 
+    /// The name a diagnostic gives a function: its debug name, else a name it is
+    /// exported under, else its index.
+    pub(crate) fn display_name(&self, func_idx: u32) -> String {
+        let exported = || {
+            self.exports
+                .iter()
+                .find(|e| e.kind == ExternalKind::Func && e.index == func_idx)
+                .map(|e| e.name.as_str())
+        };
+        self.func_name(func_idx)
+            .or_else(exported)
+            .map_or_else(|| format!("function {func_idx}"), str::to_string)
+    }
+
     /// The function index an export of this name resolves to, if it is a
     /// function export.
     pub(crate) fn exported_func_index(&self, name: &str) -> Option<u32> {
@@ -330,6 +360,39 @@ impl ParsedModule {
             .iter()
             .find(|e| e.name == name && e.kind == ExternalKind::Func)
             .map(|e| e.index)
+    }
+
+    /// The module's shadow-stack pointer: the global exported as
+    /// `__stack_pointer`, provided it is a mutable `i32` starting at an
+    /// `i32.const` inside the module's memory. The export name is the only evidence
+    /// a module gives that a global holds a stack position, so a pointer left
+    /// unexported is not recognized.
+    ///
+    /// A global starting past the memory the module declares names no stack that
+    /// exists, and a program that took it over would trap on its first frame.
+    ///
+    /// `None` for a module with any non-function import. Such an import may be a
+    /// global, which would sit below the defined ones in the index space, and
+    /// [`Self::globals`] records only the defined ones.
+    pub(crate) fn stack_pointer(&self) -> Option<StackPointer> {
+        if self.non_func_imports > 0 {
+            return None;
+        }
+        let index = self
+            .exports
+            .iter()
+            .find(|e| e.name == STACK_POINTER_EXPORT && e.kind == ExternalKind::Global)?
+            .index;
+        let global = self.globals.get(index as usize)?;
+        let GlobalInit::I32(initial) = global.init else {
+            return None;
+        };
+        let is_pointer =
+            global.ty.mutable && !global.ty.shared && global.ty.content_type == ValType::I32;
+        let initial = initial.cast_unsigned();
+        let memory_bytes = self.memory?.initial.saturating_mul(WASM_PAGE_BYTES);
+        (is_pointer && u64::from(initial) <= memory_bytes)
+            .then_some(StackPointer { index, initial })
     }
 
     /// Parses `bytes` into the owned representation, recording `logical_module`
@@ -1042,6 +1105,98 @@ mod tests {
             "a memory export is not a function export"
         );
         assert_eq!(module.exported_func_index("run"), Some(0));
+    }
+
+    #[test]
+    fn the_stack_pointer_is_the_mutable_i32_exported_under_its_name() {
+        let pointer = |globals: &str| {
+            parse(&format!(
+                r#"(module {globals} (export "__stack_pointer" (global 0)))"#
+            ))
+            .stack_pointer()
+        };
+        assert_eq!(
+            pointer("(memory 1) (global (mut i32) (i32.const 16))"),
+            Some(StackPointer {
+                index: 0,
+                initial: 16
+            })
+        );
+        assert_eq!(pointer("(memory 1) (global i32 (i32.const 16))"), None);
+        assert_eq!(
+            pointer(r#"(import "env" "memory" (memory 1)) (global (mut i32) (i32.const 16))"#),
+            None
+        );
+    }
+
+    #[test]
+    fn the_stack_pointer_is_found_by_its_export_alone() {
+        let pointer = |fields: &str| {
+            parse(&format!(
+                r#"(module (import "env" "log" (func)) {fields}
+                     (memory 1) (func)
+                     (global $first (mut i32) (i32.const 16))
+                     (global $second (mut i32) (i32.const 32)))"#
+            ))
+            .stack_pointer()
+            .map(|pointer| (pointer.index, pointer.initial))
+        };
+        assert_eq!(
+            pointer(r#"(export "__stack_pointer" (global $second))"#),
+            Some((1, 32)),
+            "the second global, in a module that imports a function"
+        );
+        assert_eq!(pointer(""), None, "no export");
+        assert_eq!(
+            pointer(r#"(export "stack_pointer" (global $first))"#),
+            None,
+            "another export name"
+        );
+        for (kind, item) in [("function", "(func 0)"), ("memory", "(memory 0)")] {
+            assert_eq!(
+                pointer(&format!(r#"(export "__stack_pointer" {item})"#)),
+                None,
+                "the name exports a {kind}"
+            );
+        }
+        assert_eq!(
+            pointer(r#"(export "__stack_pointer" (global 9))"#),
+            None,
+            "a global the module does not declare"
+        );
+    }
+
+    #[test]
+    fn a_stack_pointer_is_an_unshared_i32_in_type_and_initializer() {
+        // `parse` does not validate, so the type and the initializer can disagree.
+        for global in [
+            "(mut i64) (i32.const 16)",
+            "(mut i32) (i64.const 16)",
+            "(shared mut i32) (i32.const 16)",
+        ] {
+            let module = parse(&format!(
+                r#"(module (memory 1) (global {global}) (export "__stack_pointer" (global 0)))"#
+            ));
+            assert_eq!(module.stack_pointer(), None, "{global}");
+        }
+    }
+
+    #[test]
+    fn a_stack_pointer_starts_inside_its_modules_memory() {
+        let pointer = |memory: &str, initial: i64| {
+            parse(&format!(
+                r#"(module {memory} (global (mut i32) (i32.const {initial}))
+                     (export "__stack_pointer" (global 0)))"#
+            ))
+            .stack_pointer()
+            .map(|pointer| pointer.initial)
+        };
+        assert_eq!(pointer("(memory 1)", 65536), Some(65536), "at its end");
+        assert_eq!(pointer("(memory 1 9)", 65537), None, "past its minimum");
+        assert_eq!(pointer("(memory 1)", -16), None);
+        assert_eq!(pointer("(memory 65536)", -16), Some(u32::MAX - 15));
+        assert_eq!(pointer("(memory 0)", 0), Some(0));
+        assert_eq!(pointer("", 16), None, "no memory");
     }
 
     #[test]

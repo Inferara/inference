@@ -809,13 +809,10 @@ mod proof_mode {
 /// What the linker makes of a library that calls a 128-bit-returning function
 /// internally.
 ///
-/// An Inference-built function with a shadow-stack frame addresses memory
-/// through `__stack_pointer`, a global, so provenance cannot derive those
-/// accesses from the exported function's parameters and the link is refused
-/// as needing a relocatable build. A call to a 128-bit-returning function
-/// gives its caller a frame, for the staging region, exactly as a call to a
-/// struct-returning one does; 128-bit locals alone do not, and such a library
-/// links as pure arithmetic and runs.
+/// Such a call gives its caller a stack frame, for the staging region, exactly
+/// as a call to a struct-returning function does. The linker puts the frame on
+/// the program's stack once it has shown that every access stays inside it.
+/// 128-bit locals alone need no frame.
 #[cfg(test)]
 mod linked_library {
     use std::path::Path;
@@ -905,11 +902,12 @@ mod linked_library {
         })
     }
 
-    #[test]
-    fn a_library_with_128_bit_locals_links_as_pure_arithmetic_and_runs() {
-        assert!(!mix_touches_memory(LOCALS_ONLY), "128-bit locals are WebAssembly locals");
-        let (merged, warnings) = link(LOCALS_ONLY).unwrap_or_else(|e| panic!("must link: {e}"));
-        assert_eq!(warnings, 0, "no warning");
+    /// Links `library` and checks the program's `run`, and the library's own
+    /// `mix`, against `value`.
+    #[track_caller]
+    fn assert_links_and_runs(library: &str, value: fn(u64, u64) -> u64) {
+        let (merged, warnings) = link(library).unwrap_or_else(|e| panic!("must link: {e}"));
+        assert_eq!(warnings, 0, "it touches none of the program's memory:\n{library}");
         let engine = wasmtime::Engine::default();
         let module = wasmtime::Module::new(&engine, &merged).expect("the merged module");
         let mut store = wasmtime::Store::new(&engine, ());
@@ -917,37 +915,32 @@ mod linked_library {
         let run = instance
             .get_typed_func::<(i64, i64), i64>(&mut store, "run")
             .expect("`run` is exported");
-        for (a, b) in [(0u64, 0u64), (u64::MAX, 1), (0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210)] {
-            let want = (a ^ !b) as i64;
-            assert_eq!(run.call(&mut store, (a as i64, b as i64)).expect("no trap"), want);
+        for (a, b) in [
+            (0u64, 0u64),
+            (u64::MAX, 1),
+            (u64::MAX, u64::MAX),
+            (0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210),
+            (0x0123_4567_89AB_CDEF, 5),
+        ] {
+            let want = value(a, b) as i64;
+            assert_eq!(library_value(library, a, b), want, "alone:\n{library}");
+            let linked = run.call(&mut store, (a as i64, b as i64)).expect("no trap");
+            assert_eq!(linked, want, "linked:\n{library}");
         }
     }
 
     #[test]
-    fn a_library_calling_a_128_bit_returning_function_needs_a_relocatable_build() {
+    fn a_library_with_128_bit_locals_links_as_pure_arithmetic_and_runs() {
+        assert!(!mix_touches_memory(LOCALS_ONLY), "128-bit locals are WebAssembly locals");
+        assert_links_and_runs(LOCALS_ONLY, |a, b| a ^ !b);
+    }
+
+    #[test]
+    fn a_library_calling_a_128_bit_returning_function_links_and_runs() {
         for library in [WIDE_CALL, STRUCT_CALL] {
             assert!(mix_touches_memory(library), "the inner call stages its result in a frame");
-            for (a, b) in [(0u64, 0u64), (u64::MAX, 1), (0x0123_4567_89AB_CDEF, 5)] {
-                assert_eq!(library_value(library, a, b), (a ^ !b) as i64, "{library}");
-            }
-            let refusal = match link(library) {
-                Ok(_) => panic!("a library whose function has a frame must be refused:\n{library}"),
-                Err(message) => message,
-            };
-            assert!(
-                refusal.contains("external function `mix` requires a relocatable build"),
-                "{library}: {refusal}"
-            );
-            assert!(
-                refusal.contains("not derived from the exported function's parameters"),
-                "{library}: {refusal}"
-            );
+            assert_links_and_runs(library, |a, b| a ^ !b);
         }
-        assert_eq!(
-            link(WIDE_CALL).unwrap_err(),
-            link(STRUCT_CALL).unwrap_err(),
-            "a 128-bit-returning inner call is refused exactly as a struct-returning one"
-        );
     }
 
     /// `mix` multiplies two words into a 128-bit product.
@@ -966,21 +959,13 @@ mod linked_library {
         (w % (u128::from(b) + 1)) as u64
     }
 
-    /// A product or a division gives `mix` a frame for its staging region, so
-    /// a library that multiplies or divides is refused exactly as one making
-    /// a 128-bit-returning call is — and runs on its own.
+    /// A product or a division gives `mix` a frame for its staging region, and
+    /// calls a routine code generation synthesizes.
     #[test]
-    fn a_library_that_multiplies_or_divides_needs_a_relocatable_build() {
+    fn a_library_that_multiplies_or_divides_links_and_runs() {
         for (library, value) in [(MUL, mul_value as fn(u64, u64) -> u64), (DIV, div_value)] {
             assert!(mix_touches_memory(library), "the staging region is a frame: {library}");
-            for (a, b) in [(0u64, 0u64), (u64::MAX, u64::MAX), (0x0123_4567_89AB_CDEF, 5)] {
-                assert_eq!(library_value(library, a, b), value(a, b) as i64, "{library}");
-            }
-            assert_eq!(
-                link(library).expect_err("a library whose function has a frame is refused"),
-                link(WIDE_CALL).unwrap_err(),
-                "{library} is refused as a 128-bit-returning call is"
-            );
+            assert_links_and_runs(library, value);
         }
     }
 
