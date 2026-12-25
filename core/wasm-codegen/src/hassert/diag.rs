@@ -340,6 +340,11 @@ pub(crate) struct HassertDiagnostic {
 }
 
 impl HassertDiagnostic {
+    /// The code this diagnostic was raised under.
+    pub(crate) fn code(&self) -> PCode {
+        self.code
+    }
+
     pub(crate) fn new(
         code: PCode,
         location: Location,

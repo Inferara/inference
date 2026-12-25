@@ -9065,6 +9065,25 @@ fn a_claimless_if_in_a_reachability_body_is_rejected() {
     assert_eq!(block.matches("error[P022]").count(), 1, "{block}");
 }
 
+/// A branch whose `assert` reads a value an earlier diagnostic already refused
+/// folds to `⊤` without raising anything inside the arm. That earlier
+/// diagnostic is the one to report: the branch does assert, so `P022` on top
+/// would tell the author to remove an `if` that is not the mistake. Sibling
+/// claimless `if`s are still each reported.
+#[test]
+fn an_asserting_branch_over_a_refused_draw_is_not_p022() {
+    let refused = err(
+        "spec R { fn f() exists { let x: i32 = @; let a: [i32; 2] = @; \
+                       let b: [i32; 2] = [1, 2]; if x > 0 { assert(a == b); } } }",
+    );
+    assert!(refused.contains("error[P008]"), "{refused}");
+    assert!(!refused.contains("error[P022]"), "{refused}");
+
+    let siblings = err("spec R { fn f() exists { let x: i32 = @; \
+                        if x > 0 { } else { } if x > 1 { } } }");
+    assert_eq!(siblings.matches("error[P022]").count(), 2, "{siblings}");
+}
+
 /// One asserting branch is enough: the disjunction then carries a claim the
 /// author wrote, and the other arm stays the bare guard it always was.
 #[test]
