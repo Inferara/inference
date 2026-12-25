@@ -2,7 +2,7 @@
 //! in process by the real `spacewasm` flight interpreter — the runtime the
 //! `spacewasm` target is named for.
 //!
-//! Five things live here. `conformance_oracle` puts a hand-written module on
+//! Six things live here. `conformance_oracle` puts a hand-written module on
 //! both sides of every boundary the `spacewasm` target's checker models, in
 //! front of that checker and in front of the real decoder, and requires the two
 //! verdicts to be equal everywhere but one class — the references the
@@ -34,7 +34,8 @@
 //! `tests/spacewasm_bench.rs` include it. The CLI matrix runs the same
 //! program only against `--host` stubs that answer zero, the oracle registers
 //! a host only so that a hand-written module can load, and the sweeps register
-//! none.
+//! none. `linked_library` runs a program linked with a library whose functions
+//! have stack frames.
 //!
 //! The interpreter is embedded through `inference-spacewasm-runner`, which
 //! defines the interpreter's allocator symbols once for every program that
@@ -50,4 +51,5 @@ mod differential;
 mod fprime_hosts;
 mod fprime_programs;
 mod host_imports;
+mod linked_library;
 mod support;

@@ -501,8 +501,8 @@ mod param_by_ref_tests {
     /// This is what the refined decision buys — a read-only external stops
     /// costing its callers a copy — and it is sound without any containment
     /// premise: the link admits a body for such a declaration only if the merged
-    /// bytes record no store at all, so there is nothing for the elided storage
-    /// to observe. Both lowering arms are covered again, because a gate that
+    /// bytes record no store outside its own stack frames, so there is nothing for
+    /// the elided storage to observe. Both lowering arms are covered again, because a gate that
     /// reached only the struct arm would keep copying every array.
     ///
     /// The fixture holds all four outcomes in one module, which is what makes it

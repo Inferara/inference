@@ -7503,3 +7503,176 @@ fn a_proof_build_that_cannot_write_its_proof_leaves_no_module() {
         "a proof build that failed must not leave out/main.wasm behind"
     );
 }
+
+// Linked libraries with stack frames ---
+
+/// Builds `library` with `library_args` as `mathlib`, then `program` against it
+/// with `args`, and returns the second build's status and stderr.
+fn build_against_library(
+    library: &str,
+    library_args: &[&str],
+    program: &str,
+    args: &[&str],
+) -> (bool, String) {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let lib = temp.child("lib");
+    std::fs::create_dir_all(lib.path()).unwrap();
+    let bytes = compile_source_with(library_args, library);
+    std::fs::write(lib.child("mathlib.wasm").path(), bytes).unwrap();
+    let entry = write_source(temp.path(), "prog.inf", program);
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("infc"))
+        .current_dir(temp.path())
+        .arg(entry)
+        .arg("-L")
+        .arg(lib.path())
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.success(),
+        temp.child("out").child("prog.wasm").path().exists(),
+        "a refused link must leave no artifact, and an accepted one must write it"
+    );
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// A library whose `mix` has a 32-byte frame, and a program whose `run` has one
+/// of 16 bytes.
+const FRAMED_LIBRARY: &str = "\
+pub fn mix(a: u32, b: u32) -> u32 {
+    let xs: [u32; 8] = [a, b, a, b, a, b, a, b];
+    return xs[0] ^ xs[7];
+}
+";
+const FRAMED_PROGRAM: &str = "\
+external fn mix(a: u32, b: u32) -> u32;
+use { mix } from mathlib;
+pub fn run(a: u32, b: u32) -> u32 {
+    let xs: [u32; 4] = [a, b, a, b];
+    return mix(xs[0], xs[1]);
+}
+";
+
+/// The whole chain is measured, and the help line is a setting that works: the
+/// same program links when it is followed, and not with one frame less.
+#[test]
+fn a_library_frame_that_does_not_fit_names_the_stack_size_that_does() {
+    let (built, stderr) =
+        build_against_library(FRAMED_LIBRARY, &[], FRAMED_PROGRAM, &["--stack-size", "32"]);
+    assert!(!built);
+    assert!(
+        stderr.contains(
+            "Link step failed: the linked program's deepest call chain, `run` (16 bytes) -> \
+             `mathlib::mix` (32 bytes), needs 48 bytes of stack, 16 more than the 32 it has; \
+             frames inside linked libraries count, which analysis rule A036 cannot see\n\
+             help: give the stack the 48 bytes it needs: `stack-size = 48` under `[memory]`, or \
+             `--stack-size 48`"
+        ),
+        "{stderr}"
+    );
+    let (built, stderr) =
+        build_against_library(FRAMED_LIBRARY, &[], FRAMED_PROGRAM, &["--stack-size", "48"]);
+    assert!(built, "{stderr}");
+}
+
+/// A library that needs no memory itself gets its stack from the library it
+/// links. A program can link it in turn, and it builds as a contract too.
+#[test]
+fn a_library_that_got_its_stack_from_another_links_into_a_program() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let lib = temp.child("lib");
+    std::fs::create_dir_all(lib.path()).unwrap();
+    std::fs::write(
+        lib.child("mathlib.wasm").path(),
+        compile_source_with(&[], FRAMED_LIBRARY),
+    )
+    .unwrap();
+    let build = |name: &str, source: &str, args: &[&str]| {
+        let entry = write_source(temp.path(), &format!("{name}.inf"), source);
+        Command::new(assert_cmd::cargo::cargo_bin!("infc"))
+            .current_dir(temp.path())
+            .arg(entry)
+            .arg("-L")
+            .arg(lib.path())
+            .args(args)
+            .assert()
+            .success();
+        std::fs::read(temp.child("out").child(format!("{name}.wasm")).path()).unwrap()
+    };
+
+    let middle = "\
+external fn mix(a: u32, b: u32) -> u32;
+use { mix } from mathlib;
+pub fn twice(a: u32, b: u32) -> u32 { return mix(mix(a, b), b); }
+";
+    build("contract", middle, &["--target", "stellar"]);
+    let linked = build("middle", middle, &[]);
+    std::fs::write(lib.child("middle.wasm").path(), linked).unwrap();
+    let program = FRAMED_PROGRAM.replace("mix", "twice").replace("mathlib", "middle");
+    build("prog", &program, &[]);
+}
+
+/// A Stellar wrapper lends a method returning a 128-bit integer a 16-byte result
+/// slot, which only a contract has to make room for.
+#[test]
+fn the_result_slot_of_a_stellar_wrapper_is_charged_to_the_linked_chain() {
+    let program = "\
+external fn mix(a: u32, b: u32) -> u32;
+use { mix } from mathlib;
+pub fn run(a: u32, b: u32) -> u128 {
+    let xs: [u32; 4] = [a, b, a, b];
+    return mix(xs[0], xs[1]) as u128;
+}
+";
+    let stack = |bytes| ["--stack-size", bytes];
+    let (built, stderr) = build_against_library(FRAMED_LIBRARY, &[], program, &stack("48"));
+    assert!(built, "{stderr}");
+
+    let at_stellar = |bytes| {
+        let args = [&stack(bytes)[..], &["--target", "stellar"]].concat();
+        build_against_library(FRAMED_LIBRARY, &[], program, &args)
+    };
+    let (built, stderr) = at_stellar("48");
+    assert!(!built);
+    assert!(
+        stderr.contains(
+            "deepest call chain, the caller of `run` (16 bytes) -> `run` (16 bytes) -> \
+             `mathlib::mix` (32 bytes), needs 64 bytes of stack"
+        ),
+        "{stderr}"
+    );
+    let (built, stderr) = at_stellar("64");
+    assert!(built, "{stderr}");
+}
+
+/// A frame above 128 bytes links from a bulk-memory build of the library. The
+/// help says so where that build can be used, which a contract's cannot.
+#[test]
+fn a_large_library_frame_suggests_bulk_memory_only_where_it_runs() {
+    let library = format!(
+        "pub fn mix(a: u32, b: u32) -> u32 {{\n    let xs: [u32; 36] = [{}];\n    return xs[0] ^ xs[35] ^ b;\n}}\n",
+        vec!["a"; 36].join(", ")
+    );
+    let help = "help: or rebuild the library with bulk memory, which zeroes a frame of any size \
+                in one instruction: `wasm-features = [\"bulk-memory\"]` under `[build]`, or \
+                `--wasm-features bulk-memory`";
+    for (args, suggested) in [(&[][..], true), (&["--target", "stellar"][..], false)] {
+        let (built, stderr) = build_against_library(&library, &[], FRAMED_PROGRAM, args);
+        assert!(!built);
+        assert!(
+            stderr.contains(
+                "Link step failed: linked function `mathlib::mix` cannot be merged: `mix` has a \
+                 144-byte stack frame."
+            ),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(stderr.contains(help), suggested, "{args:?}: {stderr}");
+    }
+    let bulk = ["--wasm-features", "bulk-memory"];
+    let (built, stderr) = build_against_library(&library, &bulk, FRAMED_PROGRAM, &[]);
+    assert!(built, "{stderr}");
+}

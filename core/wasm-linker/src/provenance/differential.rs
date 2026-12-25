@@ -6,7 +6,7 @@
 //! absolute address. That is not a wrong verdict the unit tests can see; it is a
 //! wrong verdict about *behaviour*, and only running the module reveals it.
 //!
-//! Each fixture below is executed under wasmtime twice, with two argument
+//! Each [`Fixture`] is executed under wasmtime twice, with two argument
 //! vectors that share no pointer value, and the set of bytes it modified is
 //! recorded each time. The two runs are then compared:
 //!
@@ -21,9 +21,17 @@
 //!
 //! The analysis is allowed to over-reject, so nothing here requires a rejected
 //! fixture to be dangerous unless it says it is.
+//!
+//! The containment proof makes a different claim, so its fixtures are compared
+//! with a different fact: when every access is proven to stay inside a stack
+//! frame, a run changes no byte outside the frames below the stack pointer, and
+//! it leaves the stack pointer where it found it. A [`FrameFixture`] runs with one
+//! argument, over memory filled first with `0x00` and then with `0xff`, so that a
+//! store of either value shows.
 
 use wasmtime::{Engine, Instance, Module, Store, Val};
 
+use super::containment::tests::module_containment;
 use super::tests::{NegateWith, correlated_recursive_root_wat, doubling_to_zero_wat};
 use super::verify_param_addressing;
 use crate::parse::ParsedModule;
@@ -253,4 +261,263 @@ fn fixtures() -> Vec<Fixture> {
             fabricates: true,
         },
     ]
+}
+
+/// One module with a shared stack, to run with its accesses' containment known.
+struct FrameFixture {
+    name: &'static str,
+    /// The module's functions. Function 0 takes one `i32` and is exported as `f`.
+    functions: String,
+    argument: i32,
+    /// The frames of the deepest call chain a run makes, in bytes.
+    frames: u32,
+}
+
+impl FrameFixture {
+    fn wasm(&self) -> Vec<u8> {
+        let wat = format!(
+            r#"(module
+                 (memory (export "mem") 1)
+                 (global $sp (export "__stack_pointer") (mut i32) (i32.const 65536))
+                 {}
+                 (export "f" (func 0)))"#,
+            self.functions
+        );
+        wat::parse_str(wat).expect("fixture is valid WAT")
+    }
+
+    fn verdicts(&self) -> Vec<bool> {
+        let module = ParsedModule::parse(&self.wasm()).expect("fixture parses");
+        module_containment(&module).concat()
+    }
+}
+
+/// What one run left behind.
+struct FrameRun {
+    /// Whether `f` returned, rather than trapping.
+    returned: bool,
+    stack_pointer: u32,
+    /// The addresses whose byte changed, ascending.
+    changed: Vec<u32>,
+}
+
+/// Runs `f` with the stack pointer at `stack_pointer`, once over memory full of
+/// `0x00` and once over memory full of `0xff`, so that every store changes
+/// something in one of the two runs.
+fn run_on_stack(fixture: &FrameFixture, stack_pointer: u32) -> FrameRun {
+    let engine = Engine::default();
+    let module = Module::new(&engine, fixture.wasm()).expect("fixture module compiles");
+    let mut run = FrameRun {
+        returned: true,
+        stack_pointer,
+        changed: Vec::new(),
+    };
+    for background in [0x00, 0xff] {
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[]).expect("fixture instantiates");
+        let pointer = instance
+            .get_global(&mut store, "__stack_pointer")
+            .expect("fixture exports its stack pointer");
+        pointer
+            .set(&mut store, Val::I32(stack_pointer.cast_signed()))
+            .expect("a mutable i32");
+        let memory = instance
+            .get_memory(&mut store, "mem")
+            .expect("fixture exports mem");
+        memory.data_mut(&mut store).fill(background);
+
+        let f = instance
+            .get_typed_func::<i32, ()>(&mut store, "f")
+            .expect("fixture exports f");
+        run.returned &= f.call(&mut store, fixture.argument).is_ok();
+        let left = pointer.get(&mut store).unwrap_i32().cast_unsigned();
+        if left != stack_pointer {
+            run.stack_pointer = left;
+        }
+        run.changed.extend(
+            (0u32..)
+                .zip(memory.data(&store))
+                .filter(|&(_, &byte)| byte != background)
+                .map(|(address, _)| address),
+        );
+    }
+    run.changed.sort_unstable();
+    run.changed.dedup();
+    run
+}
+
+/// A function in `infc`'s form with a frame of `size` bytes, whose parameter is
+/// local 0, its frame pointer local 1, and local 2 is spare.
+fn framed_function(size: u32, body: &str) -> String {
+    format!(
+        "(func (param i32) (local i32 i32)
+           global.get $sp i32.const {size} i32.sub local.tee 1 global.set $sp
+           {body}
+           local.get 1 i32.const {size} i32.add global.set $sp)"
+    )
+}
+
+/// Modules whose every access is contained. Each writes the first and the last
+/// byte of its frames, so a bound that is one byte too generous shows.
+fn contained_fixtures() -> Vec<FrameFixture> {
+    let edges = |size: u32| {
+        format!(
+            "local.get 1 i32.const 170 i32.store8
+             local.get 1 i32.const 170 i32.store8 offset={} ",
+            size - 1
+        )
+    };
+    vec![
+        FrameFixture {
+            name: "a_helper_with_its_own_frame_writes_into_its_callers",
+            functions: framed_function(
+                32,
+                "local.get 1 i64.const 170 i64.store offset=24
+                 local.get 1 i32.const 16 i32.add call 1",
+            ) + &framed_function(
+                16,
+                &(edges(16)
+                    + "local.get 0 i64.const 170 i64.store
+                       local.get 0 i32.const 4 i32.add i64.const 170 i64.store offset=4"),
+            ),
+            argument: 0,
+            frames: 48,
+        },
+        FrameFixture {
+            name: "a_pointer_forwarded_twice_and_shrunk_each_time",
+            functions: framed_function(
+                32,
+                &(edges(32) + "local.get 1 i32.const 8 i32.add call 1"),
+            ) + "(func (param i32)
+                   local.get 0 i32.const 170 i32.store
+                   local.get 0 i32.const 16 i32.add call 2)
+                 (func (param i32) local.get 0 i64.const 170 i64.store)",
+            argument: 0,
+            frames: 32,
+        },
+        FrameFixture {
+            name: "a_loop_with_an_early_return_and_bulk_operations",
+            functions: framed_function(
+                64,
+                "local.get 1 i32.const 170 i32.const 32 memory.fill
+                 loop
+                   local.get 1 i32.const 32 i32.add local.tee 2
+                   local.get 1 i32.const 32 memory.copy
+                   local.get 2 i32.const 7 i32.store offset=28
+                   local.get 0 i32.const 1 i32.sub local.tee 0 i32.eqz if
+                     local.get 1 i32.const 64 i32.add global.set $sp return
+                   end
+                   br 0
+                 end",
+            ),
+            argument: 3,
+            frames: 64,
+        },
+        FrameFixture {
+            name: "recursion_that_passes_one_pointer_on",
+            functions: framed_function(16, "local.get 1 local.get 0 call 1")
+                + "(func (param i32 i32)
+                     local.get 0 local.get 1 i64.extend_i32_u i64.store
+                     local.get 0 i32.const 170 i32.store8 offset=15
+                     local.get 1 if
+                       local.get 0 local.get 1 i32.const 1 i32.sub call 1
+                     end)",
+            argument: 5,
+            frames: 16,
+        },
+    ]
+}
+
+#[test]
+fn contained_accesses_change_only_the_frames_below_the_stack_pointer() {
+    for fixture in contained_fixtures() {
+        let verdicts = fixture.verdicts();
+        assert!(
+            !verdicts.is_empty() && !verdicts.contains(&false),
+            "{}: {verdicts:?}",
+            fixture.name
+        );
+        for stack_pointer in [65536, 4096, fixture.frames] {
+            let run = run_on_stack(&fixture, stack_pointer);
+            assert!(run.returned, "{}: trapped", fixture.name);
+            assert_eq!(
+                run.stack_pointer, stack_pointer,
+                "{}: the stack pointer was not restored",
+                fixture.name
+            );
+            let ends = (run.changed.first().copied(), run.changed.last().copied());
+            assert_eq!(
+                ends,
+                (
+                    Some(stack_pointer - fixture.frames),
+                    Some(stack_pointer - 1)
+                ),
+                "{}: the first and last byte changed",
+                fixture.name
+            );
+        }
+    }
+}
+
+#[test]
+fn accesses_judged_not_contained_can_leave_the_frame() {
+    let fixtures = [
+        FrameFixture {
+            name: "a_run_time_index",
+            functions: framed_function(
+                16,
+                "local.get 1 local.get 0 i32.add i32.const 170 i32.store8",
+            ),
+            argument: 40,
+            frames: 16,
+        },
+        FrameFixture {
+            name: "one_byte_past_the_end",
+            functions: framed_function(16, "local.get 1 i64.const 170 i64.store offset=9"),
+            argument: 0,
+            frames: 16,
+        },
+        FrameFixture {
+            name: "recursion_that_advances_its_pointer",
+            functions: framed_function(16, "local.get 1 local.get 0 call 1")
+                + "(func (param i32 i32)
+                     local.get 0 i32.const 170 i32.store8
+                     local.get 1 if
+                       local.get 0 i32.const 1 i32.add local.get 1 i32.const 1 i32.sub call 1
+                     end)",
+            argument: 20,
+            frames: 16,
+        },
+    ];
+    for fixture in fixtures {
+        assert_eq!(fixture.verdicts(), [false], "{}", fixture.name);
+        let run = run_on_stack(&fixture, 4096);
+        assert!(run.returned, "{}: trapped", fixture.name);
+        assert!(
+            run.changed.iter().any(|&address| address >= 4096),
+            "{}: changed only {:?}",
+            fixture.name,
+            run.changed
+        );
+    }
+}
+
+#[test]
+fn an_address_only_its_static_offset_brings_back_into_the_frame_is_refused() {
+    // The operand is 2^31 below the frame pointer, which wraps to far above it,
+    // and the static offset adds the 2^31 back without wrapping. The refusal is
+    // for the trap: no other memory changes.
+    let fixture = FrameFixture {
+        name: "out_by_half_the_address_space_and_back",
+        functions: framed_function(
+            16,
+            "local.get 1 i32.const -2147483648 i32.add i32.const 170 i32.store8 offset=2147483648",
+        ),
+        argument: 0,
+        frames: 16,
+    };
+    assert_eq!(fixture.verdicts(), [false]);
+    let run = run_on_stack(&fixture, 4096);
+    assert!(!run.returned);
+    assert!(run.changed.is_empty(), "changed {:?}", run.changed);
 }
