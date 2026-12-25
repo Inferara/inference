@@ -3569,4 +3569,23 @@ mod tests {
             );
         }
     }
+
+    /// A program without a memory runs on the stack its libraries declare. When
+    /// that is the one exceeded, a larger `--stack-size` changes nothing, so the
+    /// help must not suggest one.
+    #[test]
+    fn a_stack_size_is_suggested_only_when_this_builds_stack_was_exceeded() {
+        let layout = MemoryLayout::default();
+        let help = |available| {
+            let error = LinkError::StackBudgetExceeded {
+                chain: Vec::new(),
+                needed: 65_552,
+                available,
+            };
+            link_error_help(&error.into(), inference_wasm_codegen::Target::Wasm32, layout, 0)
+        };
+        let suggested = help(layout.stack_size()).expect("this build's stack was exceeded");
+        assert!(suggested.contains("`--stack-size 65552 --memory-pages 2`"), "{suggested}");
+        assert_eq!(help(16), None);
+    }
 }

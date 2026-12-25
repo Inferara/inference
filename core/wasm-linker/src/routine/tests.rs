@@ -67,6 +67,24 @@ fn a_body_that_names_something_of_its_module_does_not_qualify() {
     }
 }
 
+/// A body cut short names nothing the scan can see, which must not read as
+/// naming nothing at all.
+#[test]
+fn a_body_that_does_not_decode_does_not_qualify() {
+    // No locals, then `nop end`.
+    assert!(is_self_contained(&[0x00, 0x01, 0x0b]));
+    for body in [
+        // No locals count, a locals group that is missing, and one without a type.
+        &[][..],
+        &[0x01],
+        &[0x01, 0x01],
+        // No locals, then an `i32.const` without its value.
+        &[0x00, 0x41],
+    ] {
+        assert!(!is_self_contained(body), "{body:02x?}");
+    }
+}
+
 #[test]
 fn only_a_reserved_identifier_qualifies() {
     for (id, qualified) in [

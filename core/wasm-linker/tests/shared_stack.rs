@@ -838,6 +838,28 @@ fn an_unused_library_pointer_changes_nothing() {
     assert_eq!(globals(&linked.wasm), []);
 }
 
+#[test]
+fn a_library_global_beside_an_unused_pointer_keeps_its_own_cell() {
+    let lib = library(
+        "(global $count (mut i32) (i32.const 5)) (export \"f\" (func $f))
+         (func $f (param i32) (result i32)
+           global.get $count i32.const 1 i32.add global.set $count
+           local.get 0 global.get $count i32.add)",
+    );
+    // The program has its own pointer at the index the library's had.
+    let linked = link(&guarded_program(STACK), &[("lib", &lib)]).expect("links");
+    assert_eq!(globals(&linked.wasm).len(), 2);
+    assert_eq!(run(&linked.wasm, 77).expect("no trap"), 83);
+    // Without one, the library's counter moves down to index 0.
+    let main = wasm(
+        "(module (import \"lib\" \"f\" (func $f (param i32) (result i32)))
+           (func (export \"run\") (param i32) (result i32) local.get 0 call $f))",
+    );
+    let linked = link(&main, &[("lib", &lib)]).expect("links");
+    assert_eq!(globals(&linked.wasm).len(), 1);
+    assert_eq!(run(&linked.wasm, 77).expect("no trap"), 83);
+}
+
 // ---------------------------------------------------------------------------
 // Programs whose stack cannot take a library's frames.
 // ---------------------------------------------------------------------------

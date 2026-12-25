@@ -579,6 +579,23 @@ fn a_function_out_of_canonical_form_contains_nothing() {
     assert_eq!(containment(functions), [[false], [false]]);
 }
 
+/// The walk gives no address a frame base in a function without a canonical
+/// frame. Were one to arrive here all the same, there is no size to hold it to.
+#[test]
+fn a_frame_address_without_a_canonical_frame_is_refused() {
+    let base = Exact::Frame { offset: 0 };
+    let region = Region {
+        base,
+        offset: 0,
+        width: Some(1),
+    };
+    let windows = ParamWindows(BTreeMap::new());
+    for form in [FrameForm::Absent, FrameForm::NotCanonical] {
+        assert!(!windows.contains(0, form, region), "{form:?}");
+        assert_eq!(passed_window(base, form, &[]), Window::Absent, "{form:?}");
+    }
+}
+
 #[test]
 fn a_window_ends_where_the_frame_does() {
     let reader = "(func (param i32)
