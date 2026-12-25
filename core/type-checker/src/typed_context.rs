@@ -461,7 +461,8 @@ impl TypedContext {
         self.arena.source_files()
     }
 
-    /// Returns all function definition IDs across all source files.
+    /// Returns all function definition IDs across all source files: top-level
+    /// functions, struct methods and functions declared inside a spec.
     #[must_use = "returns function definition IDs without side effects"]
     pub fn function_def_ids(&self) -> Vec<DefId> {
         self.arena.function_def_ids()

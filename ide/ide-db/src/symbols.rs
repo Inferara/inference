@@ -8,10 +8,11 @@ use inference_ast::nodes::Def;
 /// then its nested definitions (a struct's methods, a spec's inner defs),
 /// recursively.
 ///
-/// `arena.function_def_ids()` alone misses struct methods and spec-nested defs,
-/// so document symbols and by-name lookup that must see the full hierarchy walk
-/// through here instead. A definition always precedes its children, so the flat
-/// list still carries the nesting order later phases rebuild a tree from.
+/// `arena.function_def_ids()` returns functions only, and across every file, so
+/// document symbols and by-name lookup that must see one file's full hierarchy
+/// (structs, enums, specs and constants too) walk through here instead. A
+/// definition always precedes its children, so the flat list still carries the
+/// nesting order later phases rebuild a tree from.
 ///
 /// The walk is scoped to `file`'s own def list. It never touches another file,
 /// which matters in the merged multi-file arena where a bare arena-wide scan
