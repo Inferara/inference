@@ -9084,6 +9084,22 @@ fn an_asserting_branch_over_a_refused_draw_is_not_p022() {
     assert_eq!(siblings.matches("error[P022]").count(), 2, "{siblings}");
 }
 
+/// A block a claimless `if` got refused in is dropped and reads `⊤`, so the
+/// branch holding it looks empty although it asserts. The inner `if` is the
+/// one to report; the outer one is not claimless.
+#[test]
+fn an_asserting_branch_holding_a_refused_if_is_not_p022() {
+    let body = "spec R { fn f() exists { let x: i32 = @; if x > 0 { unique { let y: i32 = @; \
+                if y > 0 { } assert(y == x); } } } }";
+    let nested = err(body);
+    assert_eq!(nested.matches("error[P022]").count(), 1, "{nested}");
+    let column = body.find("if y > 0").expect("the inner if") + 1;
+    assert!(
+        nested.contains(&format!("1:{column}: error[P022]")),
+        "{nested}"
+    );
+}
+
 /// One asserting branch is enough: the disjunction then carries a claim the
 /// author wrote, and the other arm stays the bare guard it always was.
 #[test]

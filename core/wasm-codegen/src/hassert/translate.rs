@@ -1787,15 +1787,18 @@ impl<'a> SpecFnTranslator<'a> {
             // enclosing mode so a reachability branch keeps reading its choice
             // parameters.
             Mode::Exist | Mode::Reach => {
+                let reported = s.diags.len();
                 let then_h = s.arm(then_block, mode);
                 let else_h = else_block.map(|else_id| s.arm(else_id, mode));
-                // An arm folds to `⊤` after a refusal too, and not only one
-                // raised inside it: a name bound by a refused draw reads as
-                // `⊤` wherever a later `assert` compares it. So any other
+                // An arm folds to `⊤` after a refusal too. One raised inside
+                // it, a nested `P022` included, drops the construct it was
+                // raised in; one raised earlier binds a name that reads as
+                // `⊤` wherever a later `assert` compares it. Either way that
                 // diagnostic is the one to report, not this.
                 if then_h == HAssert::True
                     && else_h.as_ref().is_none_or(|h| *h == HAssert::True)
                     && s.antecedent == 0
+                    && s.diags.len() == reported
                     && s.diags.iter().all(|d| d.code() == PCode::P022)
                 {
                     s.refuse_claimless_existential_if(location);
