@@ -3490,6 +3490,36 @@ fn a_provider_is_matched_on_parameters_and_results() {
     inf_wasmparser::validate(&linked).expect("the merged module validates");
 }
 
+/// A provider whose export is one of its own imports, at another signature
+/// than the main module declares, does not get past the check either: whatever
+/// the link says about such a provider, it is not a module that exports `f`
+/// at the provider's signature.
+#[test]
+fn a_provider_re_exporting_its_own_import_at_another_signature_is_rejected() {
+    let main = wasm(
+        r#"
+        (module
+          (type (func (result i32)))
+          (import "a" "f" (func (type 0)))
+          (export "f" (func 0)))
+        "#,
+    );
+    let provider = wasm(
+        r#"
+        (module
+          (type (func (result i64)))
+          (import "b" "g" (func (type 0)))
+          (export "f" (func 0)))
+        "#,
+    );
+
+    let err = link(&main, &[&provider]).expect_err("the re-exported import must not link");
+    assert!(
+        matches!(err, LinkError::ImportSignatureMismatch { .. }),
+        "expected ImportSignatureMismatch, got {err:?}"
+    );
+}
+
 #[test]
 fn ambiguous_import_across_two_externals_is_rejected() {
     // Defensive: two externals both export a signature-matching `sum`. The
