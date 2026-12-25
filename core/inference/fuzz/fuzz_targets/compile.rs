@@ -108,6 +108,18 @@ fn build_one(
     ) else {
         return;
     };
+    // Code generation's module is validated before the link step sees it. With
+    // no externals the link step hands the module back, and it refuses an
+    // invalid one (#382), so an invalid module reaching it would come back as
+    // an `Err` and be taken for a refusal below: the oracles after the link
+    // would never see it.
+    if mode == Proof {
+        if let Err(e) = inf_wasmparser::validate(output.wasm()) {
+            panic!("a proof-mode module fails inf-wasmparser validation: {e}");
+        }
+    } else {
+        validate_wasm1(output.wasm(), target);
+    }
     let Ok(linked) = inference::link_resolved(
         output.wasm(),
         &ResolvedExternals::default(),
