@@ -589,4 +589,32 @@ pub const DOUBLED: [i32; 2] = [SQUARES[1] * 2, SQUARES[3] * 2];
         assert_eq!(run::<(), i32>(&wasm, "qualified", ()), 104);
         assert_eq!(run::<(), i32>(&wasm, "absolute", ()), 18);
     }
+
+    /// A constant of an item-imported struct type is read field by field, and a
+    /// constant of an item-imported enum type selects the branch its value
+    /// names (#534).
+    #[test]
+    fn a_constant_of_an_item_imported_type_is_read() {
+        let entry = "\
+use lib::t::{P, Color};
+
+const O: P = P { x: 7, y: 35 };
+const C: Color = Color::Blue;
+
+pub fn fields() -> i32 { return O.x + O.y; }
+pub fn branch() -> i32 {
+    if C == Color::Blue {
+        return 1;
+    }
+    return 0;
+}
+";
+        let types = "\
+pub struct P { x: i32; y: i32; }
+pub enum Color { Red, Blue }
+";
+        let wasm = wasm_codegen_multi_file(&[(vec![], entry), (vec!["lib", "t"], types)]);
+        assert_eq!(run::<(), i32>(&wasm, "fields", ()), 42);
+        assert_eq!(run::<(), i32>(&wasm, "branch", ()), 1);
+    }
 }
