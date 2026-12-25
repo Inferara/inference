@@ -1822,4 +1822,305 @@ fn touch_array(a: [i32; 2]) -> i32 {
             );
         }
     }
+
+    // =======================================================================
+    // Issue #420: a merged external stays inside the memory its declaration
+    // grants.
+    //
+    // Each test below hands a foreign body an ordinary Inference array and
+    // states, from Inference source alone, what the body may touch: the bytes
+    // of the declared type and nothing else. The libraries are WAT so the
+    // escaping instruction is on the page.
+    // =======================================================================
+
+    /// Instantiates a merged module and calls a unary `i32 -> i32` export,
+    /// returning the trap instead of panicking on it.
+    fn try_call_unary(unified: &[u8], name: &str, arg: i32) -> Result<i32, String> {
+        inf_wasmparser::validate(unified).expect("unified module is valid wasm");
+        let engine = Engine::default();
+        let module =
+            Module::new(&engine, unified).unwrap_or_else(|e| panic!("merged module rejected: {e}"));
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[])
+            .unwrap_or_else(|e| panic!("merged module failed to instantiate: {e}"));
+        let probe: TypedFunc<i32, i32> = instance
+            .get_typed_func(&mut store, name)
+            .unwrap_or_else(|e| panic!("merged module must export `{name}`: {e}"));
+        probe.call(&mut store, arg).map_err(|e| format!("{e:?}"))
+    }
+
+    /// `poke(p)`: one four-byte store, eight bytes above the pointer it was handed.
+    const POKELIB_WAT: &str = r#"
+        (module
+          (memory 1)
+          (func (param i32)
+            local.get 0
+            i32.const 7
+            i32.store offset=8)
+          (export "poke" (func 0)))
+        "#;
+
+    /// **The acceptance criterion for issue #420.** A merged body that
+    /// addresses outside the region its caller declared is rejected, and the
+    /// only difference between the rejected program and the accepted one is the
+    /// size written in the declaration.
+    ///
+    /// `poke` stores four bytes at `p + 8`. Behind a `[i32; 2]` that is the
+    /// four bytes after the array; behind a `[i32; 3]` it is the array's last
+    /// element. The library, the closure and the derivation verdict are the
+    /// same in both programs, so what decides the link is the declared size.
+    #[test]
+    fn a_store_past_the_declared_array_is_rejected_at_link() {
+        let lib_wasm = wat::parse_str(POKELIB_WAT).expect("pokelib WAT assembles");
+        let lib_dir = TempLibDir::new("containment_past");
+        lib_dir.write_module(Path::new("pokelib.wasm"), &lib_wasm);
+
+        let program = |len: usize| {
+            let zeros = vec!["0"; len].join(", ");
+            format!(
+                "\
+external fn poke(mut p: [i32; {len}]);
+use {{ poke }} from pokelib;
+
+pub fn probe() -> i32 {{
+    let mut arr: [i32; {len}] = [{zeros}];
+    poke(arr);
+    return arr[0];
+}}
+"
+            )
+        };
+
+        let rejection = try_compile_and_link(&program(2), lib_dir.path(), "containment_past")
+            .expect_err("a store past the declared array must not link");
+        assert!(
+            rejection.contains("pokelib::poke")
+                && rejection.contains("4-byte store")
+                && rejection.contains("byte 12")
+                && rejection.contains("8 declared bytes"),
+            "the rejection must name the external, the access and both extents; got: {rejection}"
+        );
+
+        let accepted = try_compile_and_link(&program(3), lib_dir.path(), "containment_inside")
+            .expect("the same body behind a twelve-byte array is inside it and must link");
+        assert!(function_imports(&accepted).is_empty());
+    }
+
+    /// `set_at(p, i, v)`: `p[i] = v`, the scaled-index store of every array
+    /// library, with no bounds check of its own.
+    const SETLIB_WAT: &str = r#"
+        (module
+          (memory 1)
+          (func (param i32 i32 i32)
+            local.get 0
+            local.get 1
+            i32.const 2
+            i32.shl
+            i32.add
+            local.get 2
+            i32.store)
+          (export "set_at" (func 0)))
+        "#;
+
+    /// An index the foreign body does not check is checked at its entry.
+    ///
+    /// `set_at` is in range for exactly the indices `0..4` of a `[i32; 4]`.
+    /// The merge finds that range and makes the merged function trap outside
+    /// it, so the neighbouring arrays in the caller's frame are out of reach
+    /// whatever index the program passes. Before #420 the store landed in
+    /// them: `p + q` was admitted with no bound on `q`.
+    #[test]
+    fn an_unchecked_index_is_guarded_to_the_declared_array() {
+        let lib_wasm = wat::parse_str(SETLIB_WAT).expect("setlib WAT assembles");
+        let lib_dir = TempLibDir::new("containment_index");
+        lib_dir.write_module(Path::new("setlib.wasm"), &lib_wasm);
+
+        let main_source = "\
+external fn set_at(mut a: [i32; 4], i: i32, v: i32);
+use { set_at } from setlib;
+
+pub fn probe(i: i32) -> i32 {
+    let below: [i32; 4] = [1, 1, 1, 1];
+    let mut arr: [i32; 4] = [0, 0, 0, 0];
+    let above: [i32; 4] = [1, 1, 1, 1];
+    set_at(arr, i, 9);
+    let inside: i32 = arr[0] + arr[1] + arr[2] + arr[3];
+    let outside: i32 = below[0] + below[1] + below[2] + below[3]
+        + above[0] + above[1] + above[2] + above[3];
+    return outside * 100 + inside;
+}
+";
+        let unified = try_compile_and_link(main_source, lib_dir.path(), "containment_index")
+            .expect("an index store links, guarded");
+
+        for index in 0..4 {
+            assert_eq!(
+                try_call_unary(&unified, "probe", index),
+                Ok(809),
+                "index {index} is inside the array: the store lands in it and nowhere else"
+            );
+        }
+        for index in [4, 5, 8, -1, -4, 1 << 20, i32::MIN, i32::MAX] {
+            let outcome = try_call_unary(&unified, "probe", index);
+            assert!(
+                outcome.is_err(),
+                "index {index} is outside the declared array, so the merged function must trap \
+                 at its entry instead of storing; got {outcome:?}"
+            );
+        }
+    }
+
+    /// `clear_to_zero(p)`: zero words from `p` upward until one is already zero.
+    const WALKLIB_WAT: &str = r#"
+        (module
+          (memory 1)
+          (func (param i32)
+            (block
+              (loop
+                local.get 0
+                i32.load
+                i32.eqz
+                br_if 1
+                local.get 0
+                i32.const 0
+                i32.store
+                local.get 0
+                i32.const 4
+                i32.add
+                local.set 0
+                br 0)))
+          (export "clear_to_zero" (func 0)))
+        "#;
+
+    /// A walk with no bound of its own cannot be placed inside any array.
+    ///
+    /// Where the loop stops depends on what memory holds, so no declared size
+    /// and no bound on an argument contains it. This is the shape the
+    /// derivation proof admitted by design.
+    #[test]
+    fn a_walk_bounded_only_by_memory_contents_is_rejected_at_link() {
+        let lib_wasm = wat::parse_str(WALKLIB_WAT).expect("walklib WAT assembles");
+        let lib_dir = TempLibDir::new("containment_walk");
+        lib_dir.write_module(Path::new("walklib.wasm"), &lib_wasm);
+
+        let main_source = "\
+external fn clear_to_zero(mut p: [i32; 4]);
+use { clear_to_zero } from walklib;
+
+pub fn probe() -> i32 {
+    let mut arr: [i32; 4] = [3, 2, 1, 0];
+    clear_to_zero(arr);
+    return arr[0];
+}
+";
+        let rejection = try_compile_and_link(main_source, lib_dir.path(), "containment_walk")
+            .expect_err("an unbounded walk must not link");
+        assert!(
+            rejection.contains("walklib::clear_to_zero")
+                && rejection.contains("no upper bound")
+                && rejection.contains("16 declared bytes"),
+            "the rejection must say the walk has no bound inside the array; got: {rejection}"
+        );
+    }
+
+    /// `fill4(p, v)`: `p[0..4) = v`, as a compiler emits a counted loop: the
+    /// pointer is bumped and compared against a precomputed end.
+    const FILLLIB_WAT: &str = r#"
+        (module
+          (memory 1)
+          (func (param i32 i32)
+            (local i32)
+            local.get 0
+            i32.const 16
+            i32.add
+            local.set 2
+            (loop
+              local.get 0
+              local.get 1
+              i32.store
+              local.get 0
+              i32.const 4
+              i32.add
+              local.tee 0
+              local.get 2
+              i32.ne
+              br_if 0))
+          (export "fill4" (func 0)))
+        "#;
+
+    /// The iterating caller-buffer idiom still links, with no guard, when its
+    /// bound is the array's own.
+    ///
+    /// A pointer bumped by four until it equals `p + 16` touches exactly the
+    /// sixteen bytes of a `[i32; 4]`. The same loop behind a `[i32; 3]` runs
+    /// one element over and is refused.
+    #[test]
+    fn a_counted_pointer_walk_inside_the_declared_array_links_unguarded() {
+        let lib_wasm = wat::parse_str(FILLLIB_WAT).expect("filllib WAT assembles");
+        let lib_dir = TempLibDir::new("containment_fill");
+        lib_dir.write_module(Path::new("filllib.wasm"), &lib_wasm);
+
+        let program = |len: usize| {
+            let zeros = vec!["0"; len].join(", ");
+            let sum = (0..len).map(|i| format!("arr[{i}]")).collect::<Vec<_>>().join(" + ");
+            format!(
+                "\
+external fn fill4(mut p: [i32; {len}], v: i32);
+use {{ fill4 }} from filllib;
+
+pub fn probe(v: i32) -> i32 {{
+    let mut arr: [i32; {len}] = [{zeros}];
+    fill4(arr, v);
+    return {sum};
+}}
+"
+            )
+        };
+
+        let unified = try_compile_and_link(&program(4), lib_dir.path(), "containment_fill")
+            .expect("a walk over exactly the declared array links");
+        for value in [1, -3, i32::MAX] {
+            assert_eq!(
+                try_call_unary(&unified, "probe", value),
+                Ok(value.wrapping_mul(4)),
+                "no guard may be placed on the fill value, which is not a length"
+            );
+        }
+
+        let rejection = try_compile_and_link(&program(3), lib_dir.path(), "containment_fill_short")
+            .expect_err("the same walk overruns a twelve-byte array");
+        assert!(
+            rejection.contains("filllib::fill4") && rejection.contains("12 declared bytes"),
+            "got: {rejection}"
+        );
+    }
+
+    /// A scalar parameter is a number and grants no memory.
+    ///
+    /// `peek(p: i32)` loads through an integer the program made up. Derivation
+    /// admitted it, since the address does flow from a parameter; containment
+    /// has nothing to contain it in.
+    #[test]
+    fn an_address_passed_as_a_scalar_grants_nothing() {
+        let lib_wasm = wat::parse_str(
+            r#"(module (memory 1)
+                 (func (param i32) (result i32) local.get 0 i32.load)
+                 (export "peek" (func 0)))"#,
+        )
+        .expect("peeklib WAT assembles");
+        let lib_dir = TempLibDir::new("containment_scalar");
+        lib_dir.write_module(Path::new("peeklib.wasm"), &lib_wasm);
+
+        let main_source = "\
+external fn peek(p: i32) -> i32;
+use { peek } from peeklib;
+pub fn probe(p: i32) -> i32 { return peek(p); }
+";
+        let rejection = try_compile_and_link(main_source, lib_dir.path(), "containment_scalar")
+            .expect_err("a load through a scalar must not link");
+        assert!(
+            rejection.contains("peeklib::peek") && rejection.contains("scalar"),
+            "the rejection must say a scalar grants no memory; got: {rejection}"
+        );
+    }
 }
