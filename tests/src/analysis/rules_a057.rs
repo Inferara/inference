@@ -55,6 +55,81 @@ mod analysis_rules_tests {
         assert_eq!(a057_lines(source), vec![3]);
     }
 
+    #[test]
+    fn a057_assert_contradicting_a_known_128_bit_value_is_rejected() {
+        for ty in ["u128", "i128"] {
+            let source = |asserted: u32| {
+                format!("pub fn f() {{\n    let x: {ty} = 4;\n    assert(x == {asserted});\n}}")
+            };
+            assert_eq!(a057_lines(&source(5)), vec![3], "{ty}");
+            assert_eq!(a057_lines(&source(4)), Vec::<u32>::new(), "{ty}");
+        }
+    }
+
+    /// No `u128` is past the last one, and one value is equal to it.
+    #[test]
+    fn a057_assert_past_the_last_u128_is_rejected() {
+        let source = |relation: &str| {
+            format!(
+                "const N: u128 = {};\npub fn f(x: u128) {{\n    assert(x {relation} N);\n}}",
+                u128::MAX
+            )
+        };
+        assert_eq!(a057_lines(&source(">")), vec![3]);
+        assert_eq!(a057_lines(&source(">=")), Vec::<u32>::new());
+    }
+
+    /// A checked `x - c` that did not trap bounds `x` from below by its own value
+    /// plus `c`, which can lie past the last `u128`: no `x` is then left.
+    #[test]
+    fn a057_assert_that_puts_the_operand_past_the_last_u128_is_rejected() {
+        let source = |relation: &str| {
+            format!(
+                "const N: u128 = {};\npub fn f(x: u128) {{\n    assert(x - 5 {relation} N - 5);\n}}",
+                u128::MAX
+            )
+        };
+        assert_eq!(a057_lines(&source(">")), vec![3]);
+        assert_eq!(a057_lines(&source(">=")), Vec::<u32>::new());
+    }
+
+    /// A checked product traps rather than wraps, so it is at least the product
+    /// of its operands' lower bounds, whatever the upper ones multiply to.
+    #[test]
+    fn a057_assert_below_the_least_checked_product_is_rejected() {
+        for ty in ["u64", "u128"] {
+            let source = |asserted: &str| {
+                format!(
+                    "pub fn f(a: {ty}, b: {ty}) {{\n    if a >= 1024 && b >= 1024 {{\n        \
+                     assert({asserted});\n    }}\n}}"
+                )
+            };
+            for contradiction in ["a * b < 100", "a * b < 1048576"] {
+                assert_eq!(a057_lines(&source(contradiction)), vec![3], "{ty}");
+            }
+            for satisfiable in ["a * b <= 1048576", "a * b == 1049600"] {
+                assert_eq!(a057_lines(&source(satisfiable)), Vec::<u32>::new(), "{ty}");
+            }
+        }
+    }
+
+    /// A wrapping result can come out below both operands, so an assert that it
+    /// does can hold. The checked operator halts on those runs instead, and
+    /// leaves nothing for the assert to hold on.
+    #[test]
+    fn a057_assert_that_only_a_wrapped_128_bit_result_meets_is_accepted() {
+        for operation in ["a + b", "a * b"] {
+            let source = |mode: &str| {
+                format!(
+                    "pub fn f(a: u128, b: u128) {{\n    if a >= 10 && b >= 10 {{\n        \
+                     assert({mode}({operation}) < 20);\n    }}\n}}"
+                )
+            };
+            assert_eq!(a057_lines(&source("wrapping")), Vec::<u32>::new(), "{operation}");
+            assert_eq!(a057_lines(&source("")), vec![3], "{operation}");
+        }
+    }
+
     /// An assert that can hold on some run is a check, not a halt.
     #[test]
     fn a057_assert_that_can_hold_is_accepted() {

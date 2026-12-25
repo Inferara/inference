@@ -24,7 +24,7 @@ use std::fmt::{self, Display, Formatter};
 
 use inference_ast::nodes::{ArithMode, BlockKind, GuardedOp, Location};
 use inference_compiler_interface::{
-    FRAME_ALIGNMENT, MemoryLayout, MemoryRequest, PAGE_SIZE, StaticDataError,
+    FRAME_ALIGNMENT, MemoryLayout, MemoryRequest, PAGE_SIZE, StaticDataError, join_with_and,
 };
 use inference_type_checker::ConstInt;
 use inference_type_checker::errors::TypeMismatchContext;
@@ -549,7 +549,7 @@ fn stack_depth_exceeded_message(chain: &StackChain, layout: MemoryLayout) -> Str
     if let Some(request) = layout.request_to_fit(total, u64::from(layout.data_size())) {
         lines.push(format!(
             "help: or give the stack the {total} bytes it needs: {}",
-            render_memory_request(request)
+            request.as_settings()
         ));
     }
     lines.join("\n")
@@ -573,30 +573,6 @@ fn stack_provenance(layout: MemoryLayout) -> String {
     } else {
         format!("the stack is the default {stack} bytes")
     }
-}
-
-/// A suggested change to the build's memory request, in the manifest's
-/// spelling and the command line's.
-fn render_memory_request(request: MemoryRequest) -> String {
-    let mut keys = Vec::new();
-    let mut flags = Vec::new();
-    if let Some(stack) = request.stack_size {
-        keys.push(format!("`stack-size = {stack}`"));
-        flags.push(format!("--stack-size {stack}"));
-    }
-    if let Some(pages) = request.pages {
-        keys.push(format!("`pages = {pages}`"));
-        flags.push(format!("--memory-pages {pages}"));
-    }
-    if let Some(max_pages) = request.max_pages {
-        keys.push(format!("`max-pages = {max_pages}`"));
-        flags.push(format!("--max-memory-pages {max_pages}"));
-    }
-    format!(
-        "{} under `[memory]`, or `{}`",
-        join_with_and(&keys),
-        flags.join(" ")
-    )
 }
 
 /// The message of [`AnalysisDiagnostic::StaticDataExceedsMemory`].
@@ -626,10 +602,11 @@ fn static_data_exceeds_memory_message(
     {
         lines.push(format!(
             "help: raise the memory to {pages} pages: {}",
-            render_memory_request(MemoryRequest {
+            MemoryRequest {
                 stack_size: None,
                 ..request
-            })
+            }
+            .as_settings()
         ));
     }
     if layout.is_stack_requested() {
@@ -644,15 +621,6 @@ fn static_data_exceeds_memory_message(
         }
     }
     lines.join("\n")
-}
-
-/// `a`, `a and b`, `a, b and c`: a list read as one clause of a sentence.
-fn join_with_and(items: &[String]) -> String {
-    match items {
-        [] => String::new(),
-        [only] => only.clone(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
-    }
 }
 
 /// The message of [`AnalysisDiagnostic::ParamWordsExceeded`].

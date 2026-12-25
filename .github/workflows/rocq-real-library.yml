@@ -289,13 +289,13 @@ jobs:
   # pull_request_target.
   #
   # WASM_VERIFIER_DISCHARGER must resolve to verifier B
-  # b94b7916eebe35d688fad8173c3eac6a4e8195d8's
+  # ba405bf6b8444be6394fcce49a61bd52acb09754's
   # ci/discharge/run-docker-case.sh. The adapter itself requires that clean B
   # revision and implements the protocol-1 single-case executable contract.
   selected-artifact-discharge:
     name: Selected-artifact discharge
     # This job's configured adapter is verifier B
-    # b94b7916eebe35d688fad8173c3eac6a4e8195d8 ci/discharge/run-docker-case.sh.
+    # ba405bf6b8444be6394fcce49a61bd52acb09754 ci/discharge/run-docker-case.sh.
     needs: dischargeability-gate
     if: needs.dischargeability-gate.outputs.present == 'true'
     runs-on: ${{ vars.WASM_VERIFIER_RUNNER }}
