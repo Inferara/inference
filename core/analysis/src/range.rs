@@ -54,10 +54,23 @@
 //! field, an array element, a shift of a possibly negative value — is taken to
 //! be any value of its type. The analysis over-approximates by construction, so
 //! an interval it reports contains every value a run can produce there.
+//!
+//! ## Results no bound can hold
+//!
+//! An interval's bounds are [`ConstInt`]s, which hold every value of every
+//! integer type but not every result of an operator on two such values:
+//! `u128::MAX + 1` and most products of 128-bit values are too large for one.
+//! Bound arithmetic therefore yields a [`Span`], whose ends can be infinite, and
+//! a span becomes an interval again only by being met with one. An infinite end
+//! is never clamped to the last value a `ConstInt` holds: that is `u128`'s own
+//! maximum, so the clamped sum of a `wrapping(a + b)` that can wrap would look
+//! like one that stays inside the type, and the analysis would report an interval
+//! the wrapped value is not in.
 
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{BlockId, ExprId, NodeId, StmtId};
 use inference_ast::nodes::{ArithMode, Def, Expr, OperatorKind, Stmt, UnaryOperatorKind};
+use inference_type_checker::ConstInt;
 use inference_type_checker::module_consts::ConstValue;
 use inference_type_checker::type_info::{NumberType, TypeInfoKind};
 use inference_type_checker::typed_context::TypedContext;
@@ -78,59 +91,16 @@ const MAX_LOOP_ITERATIONS: u32 = 64;
 /// budget each remaining loop is analyzed in a single pass instead.
 const STATEMENT_BUDGET: u32 = 100_000;
 
-/// An integer type whose every value an [`Interval`] can hold, which is the
-/// only kind of type the analysis tracks.
-///
-/// [`Interval`]'s bounds are `i128`, so a type whose range does not fit is
-/// never tracked: a local of it is any value of its type, which is sound. The
-/// one way to obtain a `TrackedNumber` is [`TrackedNumber::new`], so a type the
-/// interval cannot represent cannot reach [`Interval::of_type`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct TrackedNumber {
-    number: NumberType,
-    full: Interval,
-}
-
-impl TrackedNumber {
-    /// `number`, when an [`Interval`] holds its whole range.
-    ///
-    /// The 128-bit types are refused by name: `i128`'s range fits an
-    /// `Interval` exactly, but no bound arithmetic on it does, so neither
-    /// 128-bit type is tracked.
-    pub(crate) fn new(number: NumberType) -> Option<Self> {
-        match number {
-            NumberType::I128 | NumberType::U128 => return None,
-            NumberType::I8
-            | NumberType::I16
-            | NumberType::I32
-            | NumberType::I64
-            | NumberType::U8
-            | NumberType::U16
-            | NumberType::U32
-            | NumberType::U64 => {}
-        }
-        let range = number.range();
-        let full = Interval {
-            lo: range.start().to_i128()?,
-            hi: range.end().to_i128()?,
-        };
-        Some(Self { number, full })
-    }
-
-    pub(crate) fn number(self) -> NumberType {
-        self.number
-    }
-}
-
-/// A closed interval of integers.
+/// A closed interval of integers. Both ends are always finite, as every integer
+/// type's are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Interval {
-    pub(crate) lo: i128,
-    pub(crate) hi: i128,
+    pub(crate) lo: ConstInt,
+    pub(crate) hi: ConstInt,
 }
 
 impl Interval {
-    fn exact(value: i128) -> Self {
+    fn exact(value: ConstInt) -> Self {
         Self {
             lo: value,
             hi: value,
@@ -138,8 +108,9 @@ impl Interval {
     }
 
     /// Every value `number` can hold.
-    pub(crate) fn of_type(number: TrackedNumber) -> Self {
-        number.full
+    pub(crate) fn of_type(number: NumberType) -> Self {
+        let (lo, hi) = number.range().into_inner();
+        Self { lo, hi }
     }
 
     fn hull(self, other: Self) -> Self {
@@ -156,27 +127,125 @@ impl Interval {
         (lo <= hi).then_some(Self { lo, hi })
     }
 
-    fn within(self, other: Self) -> bool {
-        other.lo <= self.lo && self.hi <= other.hi
-    }
-
-    fn singleton(self) -> Option<i128> {
+    fn singleton(self) -> Option<ConstInt> {
         (self.lo == self.hi).then_some(self.lo)
     }
 
-    /// `self` shifted by `offset` in both bounds.
-    fn offset(self, offset: i128) -> Self {
-        Self {
-            lo: self.lo + offset,
-            hi: self.hi + offset,
+    /// The span of `x + offset` for every `x` in `self`.
+    fn offset(self, offset: ConstInt) -> Span {
+        Span {
+            lo: Bound::sum(self.lo, offset),
+            hi: Bound::sum(self.hi, offset),
         }
     }
 
-    /// The interval of `value - x` for every `x` in `self`.
-    fn subtracted_from(self, value: i128) -> Self {
+    /// The span of `value - x` for every `x` in `self`.
+    fn subtracted_from(self, value: ConstInt) -> Span {
+        Span {
+            lo: Bound::difference(value, self.hi),
+            hi: Bound::difference(value, self.lo),
+        }
+    }
+}
+
+/// One end of an exact result, which can lie past every value [`ConstInt`]
+/// holds.
+///
+/// The variants are declared in numeric order, which is what the derived `Ord`
+/// compares by.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Bound {
+    /// Less than every value `ConstInt` holds.
+    Below,
+    At(ConstInt),
+    /// Greater than every value `ConstInt` holds.
+    Above,
+}
+
+impl Bound {
+    fn sum(a: ConstInt, b: ConstInt) -> Self {
+        // Only two operands of one sign can leave the range, on that sign's side.
+        Self::or_past(a.checked_add(b), a.is_negative())
+    }
+
+    fn difference(a: ConstInt, b: ConstInt) -> Self {
+        Self::sum(a, -b)
+    }
+
+    fn product(a: ConstInt, b: ConstInt) -> Self {
+        Self::or_past(a.checked_mul(b), a.is_negative() != b.is_negative())
+    }
+
+    /// `result`, or the infinity on the side the exact result lies on when it
+    /// is one `ConstInt` cannot hold.
+    fn or_past(result: Option<ConstInt>, negative: bool) -> Self {
+        match result {
+            Some(value) => Bound::At(value),
+            None if negative => Bound::Below,
+            None => Bound::Above,
+        }
+    }
+}
+
+/// The exact result of bound arithmetic, before any type is applied to it.
+///
+/// Deliberately not an [`Interval`], and never turned into one by clamping an
+/// infinite end: see "Results no bound can hold" in the module documentation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Span {
+    lo: Bound,
+    hi: Bound,
+}
+
+impl Span {
+    fn less_than(value: ConstInt) -> Self {
         Self {
-            lo: value - self.hi,
-            hi: value - self.lo,
+            lo: Bound::Below,
+            hi: Bound::difference(value, ConstInt::from(1_u8)),
+        }
+    }
+
+    fn at_most(value: ConstInt) -> Self {
+        Self {
+            lo: Bound::Below,
+            hi: Bound::At(value),
+        }
+    }
+
+    fn greater_than(value: ConstInt) -> Self {
+        Self {
+            lo: Bound::sum(value, ConstInt::from(1_u8)),
+            hi: Bound::Above,
+        }
+    }
+
+    fn at_least(value: ConstInt) -> Self {
+        Self {
+            lo: Bound::At(value),
+            hi: Bound::Above,
+        }
+    }
+
+    /// The values in both, or `None` when they share none.
+    fn meet(self, interval: Interval) -> Option<Interval> {
+        let other = Self::from(interval);
+        match (self.lo.max(other.lo), self.hi.min(other.hi)) {
+            (Bound::At(lo), Bound::At(hi)) if lo <= hi => Some(Interval { lo, hi }),
+            _ => None,
+        }
+    }
+
+    fn within(self, interval: Interval) -> bool {
+        let other = Self::from(interval);
+        other.lo <= self.lo && self.hi <= other.hi
+    }
+}
+
+impl From<Interval> for Span {
+    fn from(interval: Interval) -> Self {
+        Self {
+            lo: Bound::At(interval.lo),
+            hi: Bound::At(interval.hi),
         }
     }
 }
@@ -231,7 +300,7 @@ pub(crate) fn analyze_body(ctx: &TypedContext, body: BlockId) -> BodyRanges {
 /// An integer local's type and the interval its value lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Tracked {
-    number: TrackedNumber,
+    number: NumberType,
     range: Interval,
 }
 
@@ -337,50 +406,14 @@ impl Relation {
     /// holds between them, or `None` when no pair of values satisfies it.
     fn narrow(self, left: Interval, right: Interval) -> Option<(Interval, Interval)> {
         let (left_bound, right_bound) = match self {
-            Relation::Lt => (
-                Interval {
-                    lo: i128::MIN,
-                    hi: right.hi - 1,
-                },
-                Interval {
-                    lo: left.lo + 1,
-                    hi: i128::MAX,
-                },
-            ),
-            Relation::Le => (
-                Interval {
-                    lo: i128::MIN,
-                    hi: right.hi,
-                },
-                Interval {
-                    lo: left.lo,
-                    hi: i128::MAX,
-                },
-            ),
-            Relation::Gt => (
-                Interval {
-                    lo: right.lo + 1,
-                    hi: i128::MAX,
-                },
-                Interval {
-                    lo: i128::MIN,
-                    hi: left.hi - 1,
-                },
-            ),
-            Relation::Ge => (
-                Interval {
-                    lo: right.lo,
-                    hi: i128::MAX,
-                },
-                Interval {
-                    lo: i128::MIN,
-                    hi: left.hi,
-                },
-            ),
-            Relation::Eq => (right, left),
+            Relation::Lt => (Span::less_than(right.hi), Span::greater_than(left.lo)),
+            Relation::Le => (Span::at_most(right.hi), Span::at_least(left.lo)),
+            Relation::Gt => (Span::greater_than(right.lo), Span::less_than(left.hi)),
+            Relation::Ge => (Span::at_least(right.lo), Span::at_most(left.hi)),
+            Relation::Eq => (Span::from(right), Span::from(left)),
             Relation::Ne => return Some((excluding(left, right)?, excluding(right, left)?)),
         };
-        Some((left.meet(left_bound)?, right.meet(right_bound)?))
+        Some((left_bound.meet(left)?, right_bound.meet(right)?))
     }
 }
 
@@ -391,18 +424,10 @@ fn excluding(values: Interval, excluded: Interval) -> Option<Interval> {
     let Some(value) = excluded.singleton() else {
         return Some(values);
     };
-    if values.lo == value && values.hi == value {
-        None
-    } else if values.lo == value {
-        Some(Interval {
-            lo: value + 1,
-            hi: values.hi,
-        })
+    if values.lo == value {
+        Span::greater_than(value).meet(values)
     } else if values.hi == value {
-        Some(Interval {
-            lo: values.lo,
-            hi: value - 1,
-        })
+        Span::less_than(value).meet(values)
     } else {
         Some(values)
     }
@@ -417,40 +442,31 @@ fn excluding(values: Interval, excluded: Interval) -> Option<Interval> {
 /// A checked operator traps on a result outside the type, so every run that
 /// continues has a result inside it; `None` when every result traps. A
 /// wrapping one that can leave the type can wrap to any value of it.
-fn arithmetic_result(exact: Interval, full: Interval, mode: ArithMode) -> Option<Interval> {
+fn arithmetic_result(exact: Span, full: Interval, mode: ArithMode) -> Option<Interval> {
     match mode {
         ArithMode::Checked => exact.meet(full),
-        ArithMode::Wrapping => Some(if exact.within(full) { exact } else { full }),
+        ArithMode::Wrapping if exact.within(full) => exact.meet(full),
+        ArithMode::Wrapping => Some(full),
     }
 }
 
-/// The smallest interval holding every value of `f` at the four corners of
-/// `left` × `right`, or `None` when one of them does not fit `i128`.
+/// The smallest span holding every value of `f` at the four corners of
+/// `left` × `right`, or `None` when `f` has no value at one of them.
 fn corners(
     left: Interval,
     right: Interval,
-    f: impl Fn(i128, i128) -> Option<i128>,
-) -> Option<Interval> {
+    f: impl Fn(ConstInt, ConstInt) -> Option<Bound>,
+) -> Option<Span> {
     let values = [
         f(left.lo, right.lo)?,
         f(left.lo, right.hi)?,
         f(left.hi, right.lo)?,
         f(left.hi, right.hi)?,
     ];
-    Some(Interval {
+    Some(Span {
         lo: *values.iter().min()?,
         hi: *values.iter().max()?,
     })
-}
-
-fn bit_width(number: NumberType) -> i128 {
-    match number {
-        NumberType::I8 | NumberType::U8 => 8,
-        NumberType::I16 | NumberType::U16 => 16,
-        NumberType::I32 | NumberType::U32 => 32,
-        NumberType::I64 | NumberType::U64 => 64,
-        NumberType::I128 | NumberType::U128 => 128,
-    }
 }
 
 struct Interpreter<'a> {
@@ -704,7 +720,7 @@ impl Interpreter<'_> {
         let full = Interval::of_type(number);
         let arena = self.arena;
         let value = match &arena[expr].kind {
-            Expr::NumberLiteral { value } => value.parse::<i128>().ok().map(Interval::exact),
+            Expr::NumberLiteral { value } => ConstInt::parse(value).map(Interval::exact),
             // A module constant is one value on every run, which the type
             // checker has already computed; a local of the same name shadows
             // it, which name resolution has already decided by recording no
@@ -722,7 +738,7 @@ impl Interpreter<'_> {
                 expr,
             } => {
                 let operand = self.value_of(*expr, env, mode)?;
-                arithmetic_result(operand.subtracted_from(0), full, mode)
+                arithmetic_result(operand.subtracted_from(ConstInt::ZERO), full, mode)
             }
             Expr::Binary { left, right, op } => {
                 let left = self.value_of(*left, env, mode)?;
@@ -733,11 +749,9 @@ impl Interpreter<'_> {
             // the conversion keeps every value the target holds. A checked one
             // traps on the rest, so a run that continues has a value inside the
             // target; a wrapping one can reinterpret them as any value of it.
-            // An operand of an untracked type has no interval, and the
-            // conversion is then any value of the target.
             Expr::Cast { expr, .. } => self
                 .value_of(*expr, env, mode)
-                .and_then(|operand| arithmetic_result(operand, full, mode)),
+                .and_then(|operand| arithmetic_result(operand.into(), full, mode)),
             _ => None,
         };
         Some(value.and_then(|value| value.meet(full)).unwrap_or(full))
@@ -831,21 +845,20 @@ impl Interpreter<'_> {
                     self.value_of(operand, &env, mode)
                         .and_then(Interval::singleton)
                 };
-                match (op, constant(*left), constant(*right)) {
-                    (OperatorKind::Add, _, Some(c)) => {
-                        self.narrow(env, *left, target.offset(-c), mode)
-                    }
-                    (OperatorKind::Add, Some(c), None) => {
-                        self.narrow(env, *right, target.offset(-c), mode)
-                    }
-                    (OperatorKind::Sub, _, Some(c)) => {
-                        self.narrow(env, *left, target.offset(c), mode)
-                    }
-                    (OperatorKind::Sub, Some(c), None) => {
-                        self.narrow(env, *right, target.subtracted_from(c), mode)
-                    }
-                    _ => Some(env),
-                }
+                let (operand, exact) = match (op, constant(*left), constant(*right)) {
+                    (OperatorKind::Add, _, Some(c)) => (*left, target.offset(-c)),
+                    (OperatorKind::Add, Some(c), None) => (*right, target.offset(-c)),
+                    (OperatorKind::Sub, _, Some(c)) => (*left, target.offset(c)),
+                    (OperatorKind::Sub, Some(c), None) => (*right, target.subtracted_from(c)),
+                    _ => return Some(env),
+                };
+                let Some(number) = self.integer_type_of(NodeId::Expr(operand)) else {
+                    return Some(env);
+                };
+                // The operand is a value of its own type on every run, so an
+                // `exact` that shares none with it is a condition no run satisfies.
+                let target = exact.meet(Interval::of_type(number))?;
+                self.narrow(env, operand, target, mode)
             }
             _ => Some(env),
         }
@@ -856,67 +869,69 @@ impl Interpreter<'_> {
     fn module_const_interval(&self, expr: ExprId) -> Option<Interval> {
         let def_id = self.ctx.module_const_ref(expr)?;
         match self.ctx.module_const_value(def_id)? {
-            ConstValue::Int { value, .. } => value.to_i128().map(Interval::exact),
+            ConstValue::Int { value, .. } => Some(Interval::exact(*value)),
             _ => None,
         }
     }
 
-    /// The integer type the type checker recorded at `node`, when it is one
-    /// the analysis tracks. A type whose range no [`Interval`] holds is left
-    /// untracked, which reads as its whole range everywhere.
-    fn integer_type_of(&self, node: NodeId) -> Option<TrackedNumber> {
+    /// The integer type the type checker recorded at `node`, or `None` when it
+    /// recorded another type or none.
+    fn integer_type_of(&self, node: NodeId) -> Option<NumberType> {
         match self.ctx.get_node_typeinfo(node)?.kind {
-            TypeInfoKind::Number(number) => TrackedNumber::new(number),
+            TypeInfoKind::Number(number) => Some(number),
             _ => None,
         }
     }
 }
 
 /// The interval of `left op right` at `number` under `mode`, or `None` when
-/// the analysis does not model `op` for these operands (the result is then any
-/// value of the type).
+/// the analysis does not model `op` for these operands or when every run traps
+/// (the caller then takes the result to be any value of the type).
 fn binary_value(
     op: &OperatorKind,
     left: Interval,
     right: Interval,
-    number: TrackedNumber,
+    number: NumberType,
     mode: ArithMode,
 ) -> Option<Interval> {
     let full = Interval::of_type(number);
     match op {
         OperatorKind::Add => arithmetic_result(
-            Interval {
-                lo: left.lo + right.lo,
-                hi: left.hi + right.hi,
+            Span {
+                lo: Bound::sum(left.lo, right.lo),
+                hi: Bound::sum(left.hi, right.hi),
             },
             full,
             mode,
         ),
         OperatorKind::Sub => arithmetic_result(
-            Interval {
-                lo: left.lo - right.hi,
-                hi: left.hi - right.lo,
+            Span {
+                lo: Bound::difference(left.lo, right.hi),
+                hi: Bound::difference(left.hi, right.lo),
             },
             full,
             mode,
         ),
         OperatorKind::Mul => {
-            arithmetic_result(corners(left, right, i128::checked_mul)?, full, mode)
+            let product = corners(left, right, |a, b| Some(Bound::product(a, b)))?;
+            arithmetic_result(product, full, mode)
         }
         // Division and remainder truncate toward zero, as `div`/`rem` do, and
         // neither overflows by a positive divisor. Any other divisor may be zero
         // or, for a signed type, the `-1` that overflows the minimum.
-        OperatorKind::Div if right.lo > 0 => corners(left, right, i128::checked_div),
-        OperatorKind::Mod if right.lo > 0 => {
-            let largest = right.hi - 1;
+        OperatorKind::Div if right.lo > ConstInt::ZERO => {
+            corners(left, right, |a, b| a.div_trunc(b).map(Bound::At))?.meet(full)
+        }
+        OperatorKind::Mod if right.lo > ConstInt::ZERO => {
+            let largest = right.hi.checked_sub(ConstInt::from(1_u8))?;
             Some(Interval {
-                lo: if left.lo >= 0 {
-                    0
+                lo: if left.lo >= ConstInt::ZERO {
+                    ConstInt::ZERO
                 } else {
                     left.lo.max(-largest)
                 },
-                hi: if left.hi <= 0 {
-                    0
+                hi: if left.hi <= ConstInt::ZERO {
+                    ConstInt::ZERO
                 } else {
                     left.hi.min(largest)
                 },
@@ -924,26 +939,30 @@ fn binary_value(
         }
         // A non-negative operand clears every bit it does not have, so the
         // result lies between zero and that operand.
-        OperatorKind::BitAnd => match (left.lo >= 0, right.lo >= 0) {
+        OperatorKind::BitAnd => match (left.lo >= ConstInt::ZERO, right.lo >= ConstInt::ZERO) {
             (true, true) => Some(Interval {
-                lo: 0,
+                lo: ConstInt::ZERO,
                 hi: left.hi.min(right.hi),
             }),
-            (true, false) => Some(Interval { lo: 0, hi: left.hi }),
+            (true, false) => Some(Interval {
+                lo: ConstInt::ZERO,
+                hi: left.hi,
+            }),
             (false, true) => Some(Interval {
-                lo: 0,
+                lo: ConstInt::ZERO,
                 hi: right.hi,
             }),
             (false, false) => None,
         },
-        OperatorKind::Shr if left.lo >= 0 => {
+        OperatorKind::Shr if left.lo >= ConstInt::ZERO => {
             let count = right
                 .singleton()
-                .filter(|count| (0..bit_width(number.number())).contains(count))?;
-            let count = u32::try_from(count).ok()?;
+                .and_then(ConstInt::to_u128)
+                .and_then(|count| u32::try_from(count).ok())
+                .filter(|&count| count < number.bits())?;
             Some(Interval {
-                lo: left.lo >> count,
-                hi: left.hi >> count,
+                lo: left.lo.shr_at(count, number),
+                hi: left.hi.shr_at(count, number),
             })
         }
         _ => None,
@@ -955,80 +974,389 @@ mod tests {
     use super::*;
 
     fn iv(lo: i128, hi: i128) -> Interval {
-        Interval { lo, hi }
-    }
-
-    fn tracked_number(number: NumberType) -> TrackedNumber {
-        TrackedNumber::new(number).unwrap()
-    }
-
-    /// Every integer type up to 64 bits fits an [`Interval`], and the interval
-    /// a tracked type starts from is exactly the type's range. The two 128-bit
-    /// types are not tracked, `i128` included although its range would fit,
-    /// because no bound arithmetic on it does.
-    #[test]
-    fn every_number_type_is_tracked_at_its_whole_range() {
-        assert_eq!(NumberType::ALL.len(), 10);
-        let mut tracked_count = 0;
-        for &number in NumberType::ALL {
-            if number.bits() == 128 {
-                assert!(
-                    TrackedNumber::new(number).is_none(),
-                    "{} must not be tracked",
-                    number.as_str()
-                );
-                continue;
-            }
-            tracked_count += 1;
-            let tracked = TrackedNumber::new(number)
-                .unwrap_or_else(|| panic!("{} must be tracked", number.as_str()));
-            assert_eq!(tracked.number(), number);
-            let range = number.range();
-            let full = Interval::of_type(tracked);
-            assert_eq!(
-                (Some(full.lo), Some(full.hi)),
-                (range.start().to_i128(), range.end().to_i128()),
-                "{}",
-                number.as_str()
-            );
+        Interval {
+            lo: ConstInt::from(lo),
+            hi: ConstInt::from(hi),
         }
-        assert_eq!(tracked_count, 8);
-        assert_eq!(TrackedNumber::new(NumberType::I128), None);
-        assert_eq!(TrackedNumber::new(NumberType::U128), None);
+    }
+
+    /// `lo..=u128::MAX`, whose upper bound no `i128` holds.
+    fn from_to_max(lo: u128) -> Interval {
+        Interval {
+            lo: ConstInt::from(lo),
+            hi: ConstInt::from(u128::MAX),
+        }
+    }
+
+    fn one() -> ConstInt {
+        ConstInt::from(1_u8)
+    }
+
+    #[test]
+    fn a_bound_past_every_value_orders_outside_them() {
+        let ascending = [
+            Bound::Below,
+            Bound::At(ConstInt::MIN),
+            Bound::At(-one()),
+            Bound::At(ConstInt::ZERO),
+            Bound::At(ConstInt::MAX),
+            Bound::Above,
+        ];
+        assert!(ascending.is_sorted_by(|a, b| a < b));
+    }
+
+    #[test]
+    fn a_sum_or_difference_past_the_ends_is_an_infinity_of_its_sign() {
+        let (min, max, zero) = (ConstInt::MIN, ConstInt::MAX, ConstInt::ZERO);
+        assert_eq!(Bound::sum(max, zero), Bound::At(max));
+        assert_eq!(Bound::sum(max, one()), Bound::Above);
+        assert_eq!(Bound::sum(one(), max), Bound::Above);
+        assert_eq!(Bound::sum(max, max), Bound::Above);
+        assert_eq!(Bound::sum(max, min), Bound::At(zero));
+        let top_bit = ConstInt::from(1_u128 << 127);
+        assert_eq!(Bound::sum(top_bit, top_bit), Bound::Above);
+        assert_eq!(Bound::sum(top_bit, ConstInt::from((1_u128 << 127) - 1)), Bound::At(max));
+        assert_eq!(Bound::sum(min, zero), Bound::At(min));
+        assert_eq!(Bound::sum(min, -one()), Bound::Below);
+        assert_eq!(Bound::sum(min, min), Bound::Below);
+
+        assert_eq!(Bound::difference(min, one()), Bound::Below);
+        assert_eq!(Bound::difference(min, max), Bound::Below);
+        assert_eq!(Bound::difference(zero, max), Bound::At(min));
+        assert_eq!(Bound::difference(zero, min), Bound::At(max));
+        assert_eq!(Bound::difference(max, -one()), Bound::Above);
+        assert_eq!(Bound::difference(max, min), Bound::Above);
+        assert_eq!(Bound::difference(max, max), Bound::At(zero));
+    }
+
+    #[test]
+    fn a_product_past_the_ends_is_an_infinity_of_its_sign() {
+        let (min, max, zero) = (ConstInt::MIN, ConstInt::MAX, ConstInt::ZERO);
+        let two = ConstInt::from(2_u8);
+        assert_eq!(Bound::product(max, two), Bound::Above);
+        let top_bit = ConstInt::from(1_u128 << 127);
+        assert_eq!(Bound::product(top_bit, two), Bound::Above);
+        assert_eq!(Bound::product(top_bit, -two), Bound::Below);
+        assert_eq!(Bound::product(top_bit, one()), Bound::At(top_bit));
+        assert_eq!(Bound::product(min, -two), Bound::Above);
+        assert_eq!(Bound::product(min, min), Bound::Above);
+        assert_eq!(Bound::product(max, -two), Bound::Below);
+        assert_eq!(Bound::product(two, min), Bound::Below);
+        assert_eq!(Bound::product(max, -one()), Bound::At(min));
+        assert_eq!(Bound::product(min, zero), Bound::At(zero));
+    }
+
+    #[test]
+    fn shifting_an_interval_past_the_ends_keeps_the_end_that_still_fits() {
+        let last = ConstInt::from(u128::MAX);
         assert_eq!(
-            Interval::of_type(tracked_number(NumberType::U64)),
+            from_to_max(3).offset(ConstInt::from(5_u8)),
+            Span {
+                lo: Bound::At(ConstInt::from(8_u8)),
+                hi: Bound::Above,
+            }
+        );
+        assert_eq!(
+            from_to_max(3).offset(-last),
+            Span {
+                lo: Bound::At(-ConstInt::from(u128::MAX - 3)),
+                hi: Bound::At(ConstInt::ZERO),
+            }
+        );
+        assert_eq!(
+            iv(i128::MIN, 1).offset(-last),
+            Span {
+                lo: Bound::Below,
+                hi: Bound::At(-ConstInt::from(u128::MAX - 1)),
+            }
+        );
+        assert_eq!(
+            iv(i128::MIN, 1).subtracted_from(last),
+            Span {
+                lo: Bound::At(ConstInt::from(u128::MAX - 1)),
+                hi: Bound::Above,
+            }
+        );
+    }
+
+    #[test]
+    fn a_strict_comparison_with_the_last_value_leaves_the_range() {
+        let (min, max) = (ConstInt::MIN, ConstInt::MAX);
+        assert_eq!(Span::greater_than(max).lo, Bound::Above);
+        assert_eq!(Span::less_than(min).hi, Bound::Below);
+        assert_eq!(Span::at_least(max).lo, Bound::At(max));
+        assert_eq!(Span::at_most(min).hi, Bound::At(min));
+        assert_eq!(
+            Span::less_than(ConstInt::ZERO),
+            Span {
+                lo: Bound::Below,
+                hi: Bound::At(-one()),
+            }
+        );
+    }
+
+    #[test]
+    fn the_widest_types_are_tracked_at_their_whole_range() {
+        assert_eq!(
+            Interval::of_type(NumberType::U64),
             iv(0, i128::from(u64::MAX))
         );
         assert_eq!(
-            Interval::of_type(tracked_number(NumberType::I64)),
+            Interval::of_type(NumberType::I64),
             iv(i128::from(i64::MIN), i128::from(i64::MAX))
         );
+        assert_eq!(Interval::of_type(NumberType::U128), from_to_max(0));
+        assert_eq!(
+            Interval::of_type(NumberType::I128),
+            iv(i128::MIN, i128::MAX)
+        );
+    }
+
+    #[test]
+    fn a_span_meets_an_interval_at_its_finite_part() {
+        let span = |lo, hi| Span { lo, hi };
+        let at = |value: i128| Bound::At(ConstInt::from(value));
+        let everything = span(Bound::Below, Bound::Above);
+        assert_eq!(everything.meet(iv(-3, 5)), Some(iv(-3, 5)));
+        assert_eq!(everything.meet(from_to_max(0)), Some(from_to_max(0)));
+        assert_eq!(span(at(2), Bound::Above).meet(iv(-3, 5)), Some(iv(2, 5)));
+        assert_eq!(span(Bound::Below, at(2)).meet(iv(-3, 5)), Some(iv(-3, 2)));
+        assert_eq!(span(at(6), Bound::Above).meet(iv(-3, 5)), None);
+
+        let past_the_end = span(Bound::Above, Bound::Above);
+        let past_the_start = span(Bound::Below, Bound::Below);
+        let widest = Interval {
+            lo: ConstInt::MIN,
+            hi: ConstInt::MAX,
+        };
+        assert_eq!(past_the_end.meet(widest), None);
+        assert_eq!(past_the_start.meet(widest), None);
+    }
+
+    #[test]
+    fn a_span_with_an_infinite_end_is_within_no_interval() {
+        let widest = Interval {
+            lo: ConstInt::MIN,
+            hi: ConstInt::MAX,
+        };
+        assert!(Span::from(widest).within(widest));
+        assert!(!Span::at_least(ConstInt::MIN).within(widest));
+        assert!(!Span::at_most(ConstInt::MAX).within(widest));
     }
 
     #[test]
     fn checked_arithmetic_keeps_the_runs_that_do_not_trap() {
-        let full = Interval::of_type(tracked_number(NumberType::I8));
+        let full = Interval::of_type(NumberType::I8);
         assert_eq!(
-            arithmetic_result(iv(100, 200), full, ArithMode::Checked),
+            arithmetic_result(iv(100, 200).into(), full, ArithMode::Checked),
             Some(iv(100, 127))
         );
         assert_eq!(
-            arithmetic_result(iv(128, 200), full, ArithMode::Checked),
+            arithmetic_result(iv(128, 200).into(), full, ArithMode::Checked),
             None
         );
     }
 
     #[test]
     fn wrapping_arithmetic_that_can_leave_the_type_is_any_value() {
-        let full = Interval::of_type(tracked_number(NumberType::I8));
+        let full = Interval::of_type(NumberType::I8);
         assert_eq!(
-            arithmetic_result(iv(100, 128), full, ArithMode::Wrapping),
+            arithmetic_result(iv(100, 128).into(), full, ArithMode::Wrapping),
             Some(full)
         );
         assert_eq!(
-            arithmetic_result(iv(100, 127), full, ArithMode::Wrapping),
+            arithmetic_result(iv(100, 127).into(), full, ArithMode::Wrapping),
             Some(iv(100, 127))
         );
+    }
+
+    /// A `u128` sum past `ConstInt::MAX` is past the type as well. Were it
+    /// clamped to that value it would end at the type's own maximum, and the
+    /// wrapping sum would be reported as `11..` although it can be zero.
+    #[test]
+    fn a_wrapping_result_past_every_bound_is_any_value() {
+        let wrapping = |op: OperatorKind, left, right, number| {
+            binary_value(&op, left, right, number, ArithMode::Wrapping)
+        };
+        let u128_full = Interval::of_type(NumberType::U128);
+        assert_eq!(
+            wrapping(
+                OperatorKind::Add,
+                from_to_max(10),
+                iv(1, 1),
+                NumberType::U128,
+            ),
+            Some(u128_full)
+        );
+        assert_eq!(
+            wrapping(
+                OperatorKind::Mul,
+                from_to_max(10),
+                iv(2, 2),
+                NumberType::U128,
+            ),
+            Some(u128_full)
+        );
+        assert_eq!(
+            wrapping(OperatorKind::Sub, iv(0, 9), iv(1, 1), NumberType::U128),
+            Some(u128_full)
+        );
+        let i128_full = Interval::of_type(NumberType::I128);
+        assert_eq!(
+            wrapping(OperatorKind::Mul, i128_full, iv(4, 4), NumberType::I128),
+            Some(i128_full)
+        );
+        assert_eq!(
+            wrapping(OperatorKind::Add, iv(0, 9), iv(1, 1), NumberType::U128),
+            Some(iv(1, 10)),
+            "a sum that cannot leave the type keeps its interval"
+        );
+    }
+
+    #[test]
+    fn a_checked_result_past_every_bound_keeps_the_runs_that_do_not_trap() {
+        let checked = |op: OperatorKind, left, right, number| {
+            binary_value(&op, left, right, number, ArithMode::Checked)
+        };
+        assert_eq!(
+            checked(
+                OperatorKind::Add,
+                from_to_max(10),
+                iv(1, 1),
+                NumberType::U128,
+            ),
+            Some(from_to_max(11))
+        );
+        let last = from_to_max(u128::MAX);
+        assert_eq!(
+            checked(OperatorKind::Add, last, iv(1, 1), NumberType::U128),
+            None
+        );
+        assert_eq!(
+            checked(OperatorKind::Mul, last, last, NumberType::U128),
+            None
+        );
+        assert_eq!(
+            checked(
+                OperatorKind::Mul,
+                iv(i128::MIN, -4),
+                iv(4, 4),
+                NumberType::I128,
+            ),
+            Some(iv(i128::MIN, -16))
+        );
+    }
+
+    /// An overflowing corner is an infinity, so the corners that do not
+    /// overflow still bound the product.
+    #[test]
+    fn a_product_keeps_the_bound_that_does_not_overflow() {
+        let square = |values, number| {
+            binary_value(
+                &OperatorKind::Mul,
+                values,
+                values,
+                number,
+                ArithMode::Checked,
+            )
+        };
+        assert_eq!(
+            square(from_to_max(1024), NumberType::U128),
+            Some(from_to_max(1024 * 1024))
+        );
+        let u64_max = i128::from(u64::MAX);
+        assert_eq!(
+            square(iv(1024, u64_max), NumberType::U64),
+            Some(iv(1024 * 1024, u64_max))
+        );
+        let i128_full = Interval::of_type(NumberType::I128);
+        assert_eq!(square(i128_full, NumberType::I128), Some(i128_full));
+    }
+
+    /// Holds [`binary_value`] against Rust's own arithmetic: for every pair of
+    /// intervals between two of `$values`, and every pair of those values inside
+    /// them, the result the operator leaves lies in the interval computed for it.
+    macro_rules! assert_results_are_held {
+        ($ty:ty, $number:expr, $values:expr) => {
+            let full = Interval::of_type($number);
+            let values: &[$ty] = $values;
+            let intervals: Vec<(&[$ty], Interval)> = (0..values.len())
+                .flat_map(|first| (first..values.len()).map(move |last| &values[first..=last]))
+                .map(|held| {
+                    let lo = ConstInt::from(held[0]);
+                    let hi = ConstInt::from(held[held.len() - 1]);
+                    (held, Interval { lo, hi })
+                })
+                .collect();
+            let result = |op: &OperatorKind, mode, x: $ty, y: $ty| match (op, mode) {
+                (OperatorKind::Add, ArithMode::Checked) => x.checked_add(y),
+                (OperatorKind::Add, ArithMode::Wrapping) => Some(x.wrapping_add(y)),
+                (OperatorKind::Sub, ArithMode::Checked) => x.checked_sub(y),
+                (OperatorKind::Sub, ArithMode::Wrapping) => Some(x.wrapping_sub(y)),
+                (OperatorKind::Mul, ArithMode::Checked) => x.checked_mul(y),
+                (OperatorKind::Mul, ArithMode::Wrapping) => Some(x.wrapping_mul(y)),
+                (OperatorKind::Div, _) => x.checked_div(y),
+                (OperatorKind::Mod, _) => x.checked_rem(y),
+                (OperatorKind::BitAnd, _) => Some(x & y),
+                (OperatorKind::Shr, _) => u32::try_from(y).ok().and_then(|y| x.checked_shr(y)),
+                _ => unreachable!("{op:?} is not checked here"),
+            };
+            for op in [
+                OperatorKind::Add,
+                OperatorKind::Sub,
+                OperatorKind::Mul,
+                OperatorKind::Div,
+                OperatorKind::Mod,
+                OperatorKind::BitAnd,
+                OperatorKind::Shr,
+            ] {
+                for mode in [ArithMode::Checked, ArithMode::Wrapping] {
+                    for &(xs, left) in &intervals {
+                        for &(ys, right) in &intervals {
+                            let held =
+                                binary_value(&op, left, right, $number, mode).unwrap_or(full);
+                            for (&x, &y) in xs.iter().flat_map(|x| ys.iter().map(move |y| (x, y))) {
+                                if let Some(value) = result(&op, mode, x, y) {
+                                    assert!(
+                                        Span::from(Interval::exact(value.into())).within(held),
+                                        "{mode:?} {x} {op:?} {y} = {value}, outside {held:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    #[test]
+    fn a_128_bit_result_is_always_inside_its_interval() {
+        assert_results_are_held!(
+            u128,
+            NumberType::U128,
+            &[0, 1, 7, 127, 1 << 64, (1 << 127) - 1, 1 << 127, u128::MAX - 1, u128::MAX]
+        );
+        assert_results_are_held!(
+            i128,
+            NumberType::I128,
+            &[i128::MIN, i128::MIN + 1, -8, -1, 0, 1, 7, i128::MAX - 1, i128::MAX]
+        );
+    }
+
+    #[test]
+    fn negating_the_least_i128_leaves_the_type() {
+        let full = Interval::of_type(NumberType::I128);
+        let negated = |values: Interval, mode| {
+            arithmetic_result(values.subtracted_from(ConstInt::ZERO), full, mode)
+        };
+        let from_least = iv(i128::MIN, -5);
+        assert_eq!(
+            negated(from_least, ArithMode::Checked),
+            Some(iv(5, i128::MAX))
+        );
+        assert_eq!(negated(from_least, ArithMode::Wrapping), Some(full));
+        assert_eq!(negated(iv(i128::MIN, i128::MIN), ArithMode::Checked), None);
     }
 
     #[test]
@@ -1037,7 +1365,7 @@ mod tests {
             &OperatorKind::Div,
             iv(-7, 9),
             iv(2, 3),
-            tracked_number(NumberType::I32),
+            NumberType::I32,
             ArithMode::Checked,
         );
         assert_eq!(v, Some(iv(-3, 4)));
@@ -1045,7 +1373,7 @@ mod tests {
             &OperatorKind::Div,
             iv(1, 9),
             iv(0, 3),
-            tracked_number(NumberType::I32),
+            NumberType::I32,
             ArithMode::Checked,
         );
         assert_eq!(unknown, None);
@@ -1058,7 +1386,7 @@ mod tests {
                 &OperatorKind::Mod,
                 left,
                 iv(8, 8),
-                tracked_number(NumberType::I32),
+                NumberType::I32,
                 ArithMode::Checked,
             )
         };
@@ -1068,12 +1396,45 @@ mod tests {
     }
 
     #[test]
+    fn division_and_remainder_reach_the_ends_of_the_128_bit_types() {
+        let value = |op: OperatorKind, left, right, number| {
+            binary_value(&op, left, right, number, ArithMode::Checked)
+        };
+        let u128_full = Interval::of_type(NumberType::U128);
+        let i128_full = Interval::of_type(NumberType::I128);
+        let positive = from_to_max(1);
+        assert_eq!(
+            value(OperatorKind::Div, u128_full, positive, NumberType::U128),
+            Some(u128_full)
+        );
+        assert_eq!(
+            value(OperatorKind::Div, i128_full, iv(2, 2), NumberType::I128),
+            Some(iv(i128::MIN / 2, i128::MAX / 2))
+        );
+        assert_eq!(
+            value(OperatorKind::Mod, u128_full, iv(8, 8), NumberType::U128),
+            Some(iv(0, 7))
+        );
+        assert_eq!(
+            value(OperatorKind::Mod, u128_full, positive, NumberType::U128),
+            Some(Interval {
+                lo: ConstInt::ZERO,
+                hi: ConstInt::from(u128::MAX - 1),
+            })
+        );
+        assert_eq!(
+            value(OperatorKind::Mod, i128_full, iv(8, 8), NumberType::I128),
+            Some(iv(-7, 7))
+        );
+    }
+
+    #[test]
     fn masking_with_a_non_negative_operand_is_bounded_by_it() {
         let v = binary_value(
             &OperatorKind::BitAnd,
             iv(-50, 50),
             iv(7, 7),
-            tracked_number(NumberType::I32),
+            NumberType::I32,
             ArithMode::Checked,
         );
         assert_eq!(v, Some(iv(0, 7)));
@@ -1081,7 +1442,7 @@ mod tests {
             &OperatorKind::BitAnd,
             iv(-50, 50),
             iv(-8, 7),
-            tracked_number(NumberType::I32),
+            NumberType::I32,
             ArithMode::Checked,
         );
         assert_eq!(unknown, None);
@@ -1093,7 +1454,7 @@ mod tests {
             &OperatorKind::Shr,
             iv(0, 255),
             iv(4, 4),
-            tracked_number(NumberType::U8),
+            NumberType::U8,
             ArithMode::Checked,
         );
         assert_eq!(v, Some(iv(0, 15)));
@@ -1101,10 +1462,38 @@ mod tests {
             &OperatorKind::Shr,
             iv(0, 255),
             iv(8, 8),
-            tracked_number(NumberType::U8),
+            NumberType::U8,
             ArithMode::Checked,
         );
         assert_eq!(out_of_width, None);
+    }
+
+    #[test]
+    fn right_shift_of_a_128_bit_value_counts_to_its_own_width() {
+        let shifted = |values, count, number| {
+            binary_value(
+                &OperatorKind::Shr,
+                values,
+                iv(count, count),
+                number,
+                ArithMode::Checked,
+            )
+        };
+        let full = Interval::of_type(NumberType::U128);
+        assert_eq!(shifted(full, 0, NumberType::U128), Some(full));
+        assert_eq!(
+            shifted(full, 64, NumberType::U128),
+            Some(iv(0, i128::from(u64::MAX)))
+        );
+        assert_eq!(shifted(full, 125, NumberType::U128), Some(iv(0, 7)));
+        assert_eq!(shifted(full, 127, NumberType::U128), Some(iv(0, 1)));
+        assert_eq!(shifted(full, 128, NumberType::U128), None);
+        assert_eq!(shifted(iv(0, 9), -1, NumberType::I128), None);
+        assert_eq!(
+            shifted(iv(0, i128::MAX), 125, NumberType::I128),
+            Some(iv(0, 3))
+        );
+        assert_eq!(shifted(iv(-1, 9), 1, NumberType::I128), None);
     }
 
     #[test]
@@ -1126,6 +1515,30 @@ mod tests {
     }
 
     #[test]
+    fn relations_narrow_at_the_ends_of_u128() {
+        let full = Interval::of_type(NumberType::U128);
+        let zero = iv(0, 0);
+        let last = from_to_max(u128::MAX);
+        let all_but_last = Interval {
+            lo: ConstInt::ZERO,
+            hi: ConstInt::from(u128::MAX - 1),
+        };
+        assert_eq!(Relation::Gt.narrow(full, last), None);
+        assert_eq!(Relation::Lt.narrow(last, full), None);
+        assert_eq!(Relation::Lt.narrow(full, zero), None);
+        assert_eq!(Relation::Ge.narrow(full, last), Some((last, last)));
+        assert_eq!(Relation::Le.narrow(full, last), Some((full, last)));
+        assert_eq!(Relation::Eq.narrow(full, last), Some((last, last)));
+        assert_eq!(Relation::Lt.narrow(full, last), Some((all_but_last, last)));
+        assert_eq!(Relation::Ne.narrow(full, last), Some((all_but_last, last)));
+        assert_eq!(
+            Relation::Ne.narrow(full, zero),
+            Some((from_to_max(1), zero))
+        );
+        assert_eq!(Relation::Ne.narrow(last, last), None);
+    }
+
+    #[test]
     fn negation_flips_every_relation() {
         for relation in [
             Relation::Lt,
@@ -1143,7 +1556,7 @@ mod tests {
     #[test]
     fn widening_sends_a_moving_bound_to_its_type_limit() {
         let tracked = |lo, hi| Tracked {
-            number: tracked_number(NumberType::I32),
+            number: NumberType::I32,
             range: iv(lo, hi),
         };
         let old: Env = [("i".to_string(), tracked(0, 0))].into_iter().collect();
@@ -1153,9 +1566,20 @@ mod tests {
     }
 
     #[test]
+    fn widening_a_u128_reaches_the_last_u128() {
+        let tracked = |lo, hi| Tracked {
+            number: NumberType::U128,
+            range: iv(lo, hi),
+        };
+        let old: Env = [("i".to_string(), tracked(5, 5))].into_iter().collect();
+        let new: Env = [("i".to_string(), tracked(5, 6))].into_iter().collect();
+        assert_eq!(widen(&old, &new)["i"].range, from_to_max(5));
+    }
+
+    #[test]
     fn a_name_one_side_does_not_know_is_dropped_by_join() {
         let tracked = Tracked {
-            number: tracked_number(NumberType::I32),
+            number: NumberType::I32,
             range: iv(0, 3),
         };
         let a: Env = [("i".to_string(), tracked), ("j".to_string(), tracked)]
