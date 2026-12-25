@@ -1524,17 +1524,15 @@ struct Artifact<'a> {
 fn publish_artifacts(output_dir: &std::path::Path, artifacts: &[Artifact<'_>]) -> Result<(), String> {
     fs::create_dir_all(output_dir)
         .map_err(|e| format!("Failed to create output directory: {e}"))?;
+    // A staging name is short and does not contain the artifact's: an artifact
+    // whose own name is at the file system's length limit still has one.
     let staged: Vec<PathBuf> = artifacts
         .iter()
-        .map(|artifact| {
-            let name = artifact
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+        .enumerate()
+        .map(|(index, artifact)| {
             artifact
                 .path
-                .with_file_name(format!(".{name}.{}.tmp", process::id()))
+                .with_file_name(format!(".infc-{}-{index}.tmp", process::id()))
         })
         .collect();
     let discard = |published: usize| {
@@ -3651,6 +3649,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(error.starts_with("Failed to write V file"), "{error}");
         assert_eq!(left, ["main.v"], "only the pre-existing directory remains");
+    }
+
+    /// An artifact whose name is as long as a file name may be is published:
+    /// staging it must not need a longer name than the artifact has.
+    #[cfg(unix)]
+    #[test]
+    fn publish_artifacts_stages_under_a_name_no_longer_than_the_artifact() {
+        let dir = std::env::temp_dir().join(format!("infc-publish-long-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let name = format!("{}.wasm", "m".repeat(250));
+        assert_eq!(name.len(), 255);
+        let artifacts = [Artifact {
+            path: dir.join(&name),
+            bytes: b"\0asm",
+            label: "WASM",
+        }];
+
+        let outcome = publish_artifacts(&dir, &artifacts);
+
+        let written = fs::read(dir.join(&name));
+        let _ = fs::remove_dir_all(&dir);
+        outcome.unwrap();
+        assert_eq!(written.unwrap(), b"\0asm");
     }
 
     /// Every artifact of a successful publication is in place with its bytes.
