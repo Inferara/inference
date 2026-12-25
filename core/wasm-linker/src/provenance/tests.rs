@@ -842,12 +842,12 @@ fn every_admitted_operator_reaching_provenance_is_modeled() {
         }
 
         let mut state = State {
-            locals: vec![Prov::NotParam; 3],
-            stack: vec![Prov::NotParam; DEPTH],
+            locals: vec![Value::OPAQUE; 3],
+            stack: vec![Value::OPAQUE; DEPTH],
         };
         let mut summary = FunctionSummary::default();
         let mut branch_acc = Vec::new();
-        Interp::step_straight_line(&m, &mut summary, &op, &mut state, &mut branch_acc)
+        Interp::step_straight_line(&m, &[], &mut summary, &op, &mut state, &mut branch_acc)
             .expect("an admitted operator steps");
         assert!(
             !state.stack.is_empty(),
@@ -968,7 +968,7 @@ fn single_function_memory_closure_is_still_analyzed() {
 /// `func_index` as the closure root and every function as in the closure.
 fn verify(module_wat: &str, func_indices: &[u32], root: u32) -> Result<RootWriteSet, LinkError> {
     let m = module(module_wat);
-    verify_param_addressing(&m, func_indices, root, "export")
+    verify_param_addressing(&m, func_indices, root, "export").map(|a| a.write_set)
 }
 
 #[test]
@@ -2426,7 +2426,7 @@ fn w17_a_body_the_analysis_cannot_walk_records_a_store() {
     // here rather than left to the rejection to hide.
     let wat = deeply_nested_load_module(super::MAX_ANALYSIS_DEPTH + 50);
     let m = ParsedModule::default();
-    let summary = summarize_function(&m, &first_body(&wat), 1).expect("analysis runs");
+    let summary = summarize_function(&m, None, &first_body(&wat), 1).expect("analysis runs");
     assert_eq!(
         summary.accesses.len(),
         1,
@@ -2554,11 +2554,16 @@ fn w21_memory_init_attributes_its_destination() {
 // ---------------------------------------------------------------------------
 
 /// A summary with one memory access and no calls.
-fn summary_with_access(param_count: usize, kind: AccessKind, dep: Linear) -> FunctionSummary {
+fn summary_with_access(param_count: usize, kind: AccessKind, prov: Prov) -> FunctionSummary {
     FunctionSummary {
         param_count,
-        accesses: vec![Access { kind, dep }],
-        calls: Vec::new(),
+        accesses: vec![Access {
+            kind,
+            prov,
+            region: Region::UNKNOWN,
+            copies_with: None,
+        }],
+        ..FunctionSummary::default()
     }
 }
 
@@ -2569,7 +2574,7 @@ fn w12_a_store_depending_on_no_param_widens_to_every_root_param() {
     // the set widens rather than reading as "writes nothing".
     let summaries = std::collections::BTreeMap::from([(
         0u32,
-        summary_with_access(2, AccessKind::Store, Linear::default()),
+        summary_with_access(2, AccessKind::Store, Prov::NotParam),
     )]);
 
     let w = super::attribution::root_write_set(&summaries, 0, 2);
@@ -2592,7 +2597,7 @@ fn w13_a_store_in_a_root_unreachable_function_widens_to_every_root_param() {
         ),
         (
             7u32,
-            summary_with_access(1, AccessKind::Store, Linear::of_param(0)),
+            summary_with_access(1, AccessKind::Store, Prov::Param(Linear::of_param(0))),
         ),
     ]);
 
@@ -2607,7 +2612,7 @@ fn w14_a_reachable_store_is_not_widened() {
     // attributes normally, so those two are not passing on a broken harness.
     let summaries = std::collections::BTreeMap::from([(
         0u32,
-        summary_with_access(2, AccessKind::Store, Linear::of_param(1)),
+        summary_with_access(2, AccessKind::Store, Prov::Param(Linear::of_param(1))),
     )]);
 
     let w = super::attribution::root_write_set(&summaries, 0, 2);
@@ -2621,7 +2626,7 @@ fn w15_a_load_that_cannot_be_attributed_is_not_a_write() {
     // empty and `never_stores` true — the widening is not a blanket panic button.
     let summaries = std::collections::BTreeMap::from([(
         0u32,
-        summary_with_access(2, AccessKind::Load, Linear::default()),
+        summary_with_access(2, AccessKind::Load, Prov::NotParam),
     )]);
 
     let w = super::attribution::root_write_set(&summaries, 0, 2);
@@ -2639,7 +2644,7 @@ fn w16_the_widening_reaches_root_params_past_the_mask_range() {
     // name those parameters.
     let summaries = std::collections::BTreeMap::from([(
         0u32,
-        summary_with_access(70, AccessKind::Store, Linear::default()),
+        summary_with_access(70, AccessKind::Store, Prov::NotParam),
     )]);
 
     let w = super::attribution::root_write_set(&summaries, 0, 70);
@@ -2662,14 +2667,18 @@ fn w22_one_unattributed_store_widens_even_beside_an_attributed_one() {
             accesses: vec![
                 Access {
                     kind: AccessKind::Store,
-                    dep: Linear::of_param(0),
+                    prov: Prov::Param(Linear::of_param(0)),
+                    region: Region::UNKNOWN,
+                    copies_with: None,
                 },
                 Access {
                     kind: AccessKind::Store,
-                    dep: Linear::default(),
+                    prov: Prov::NotParam,
+                    region: Region::UNKNOWN,
+                    copies_with: None,
                 },
             ],
-            calls: Vec::new(),
+            ..FunctionSummary::default()
         },
     )]);
 
@@ -2691,19 +2700,118 @@ fn w23_a_call_site_arity_mismatch_contributes_nothing() {
             0u32,
             FunctionSummary {
                 param_count: 2,
-                accesses: Vec::new(),
                 calls: vec![CallSite {
                     callee: 1,
-                    arg_deps: vec![Linear::of_param(0)],
+                    args: vec![Value::of(Prov::Param(Linear::of_param(0)))],
                 }],
+                ..FunctionSummary::default()
             },
         ),
         (
             1u32,
-            summary_with_access(2, AccessKind::Store, Linear::of_param(1)),
+            summary_with_access(2, AccessKind::Store, Prov::Param(Linear::of_param(1))),
         ),
     ]);
 
     let w = super::attribution::root_write_set(&summaries, 0, 2);
     assert!(w.is_unattributed());
+}
+
+// ---------------------------------------------------------------------------
+// Exact bases beside provenance.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exact_bases_that_would_outlast_the_round_cap_reject_nothing() {
+    // Every local starts at p0 and stays derived from it, so provenance settles
+    // at once. A fixpoint over the exact bases would not: the body moves the last
+    // local, and the change travels down one local per round, past the clamped
+    // cap.
+    const LOCALS: usize = MAX_FIXPOINT_ROUNDS + 50;
+    let mut wat = String::from("(module (memory 1) (func (export \"f\") (param i32) (local");
+    wat.push_str(&" i32".repeat(LOCALS));
+    wat.push_str(") ");
+    for local in 1..=LOCALS {
+        wat.push_str(&format!("local.get 0 local.set {local} "));
+    }
+    wat.push_str("loop local.get 1 i32.const 0 i32.store ");
+    for local in 1..LOCALS {
+        wat.push_str(&format!("local.get {} local.set {local} ", local + 1));
+    }
+    wat.push_str(&format!(
+        "local.get 0 i32.const 4 i32.add local.set {LOCALS} local.get 0 br_if 0 end))"
+    ));
+    assert!(accepts(&wat, 1));
+}
+
+#[test]
+fn accesses_that_stay_in_a_frame_are_admitted_and_attributed_to_nothing() {
+    // One access is in a helper that reaches the frame through its parameter.
+    let framed = |extra: &str| {
+        module(&format!(
+            r#"(module (memory 1)
+                 (global $sp (export "__stack_pointer") (mut i32) (i32.const 65536))
+                 (func (export "f") (param i32) (local i32)
+                   global.get $sp i32.const 16 i32.sub local.tee 1 global.set $sp
+                   local.get 1 i32.const 0 i32.store
+                   local.get 1 call 1 {extra}
+                   local.get 1 i32.const 16 i32.add global.set $sp)
+                 (func (param i32) local.get 0 i32.const 0 i32.store offset=8))"#
+        ))
+    };
+    let own = verify_param_addressing(&framed(""), &[0, 1], 0, "f").expect("admitted");
+    assert!(own.stays_in_frames);
+    assert!(own.write_set.never_stores());
+
+    for sizing in ["memory.size drop", "i32.const 1 memory.grow drop"] {
+        let observes = verify_param_addressing(&framed(sizing), &[0, 1], 0, "f").expect("admitted");
+        assert!(!observes.stays_in_frames, "{sizing}");
+        assert!(observes.write_set.never_stores(), "{sizing}");
+    }
+
+    let reading = framed("local.get 0 i32.load drop");
+    let reads = verify_param_addressing(&reading, &[0, 1], 0, "f").expect("admitted");
+    assert!(!reads.stays_in_frames);
+    assert!(reads.write_set.never_stores());
+
+    let writing = framed("local.get 0 i32.const 0 i32.store");
+    let writes = verify_param_addressing(&writing, &[0, 1], 0, "f").expect("admitted");
+    assert!(!writes.stays_in_frames);
+    assert!(!writes.write_set.never_stores());
+    assert_eq!(writes.write_set.may_store_through(), [0]);
+}
+
+#[test]
+fn an_access_outside_every_frame_is_refused_beside_contained_ones() {
+    // The first store is contained; the second must still sink the closure.
+    let m = module(
+        r#"(module (memory 1)
+             (global $sp (export "__stack_pointer") (mut i32) (i32.const 65536))
+             (func (export "f") (local i32)
+               global.get $sp i32.const 16 i32.sub local.tee 0 global.set $sp
+               local.get 0 i32.const 0 i32.store
+               i32.const 1024 i32.const 0 i32.store
+               local.get 0 i32.const 16 i32.add global.set $sp))"#,
+    );
+    let refusal = verify_param_addressing(&m, &[0], 0, "f").expect_err("refused");
+    assert!(
+        matches!(refusal, LinkError::RequiresRelocatableBuild { .. }),
+        "{refusal:?}"
+    );
+}
+
+#[test]
+fn a_parameter_copied_before_a_loop_is_still_derived_after_it() {
+    // The loop is left by a branch, and its own end is never reached.
+    let after_loop = |body: &str| {
+        format!(
+            "(module (memory 1) (func (export \"f\") (param i32 i32) (local i32)
+               local.get 0 local.set 2
+               block loop local.get 1 br_if 1 {body} br 0 end end
+               local.get 2 i32.load drop))"
+        )
+    };
+    assert!(accepts(&after_loop(""), 2));
+    assert!(accepts(&after_loop("local.get 2 i32.const 4 i32.add local.set 2"), 2));
+    assert!(!accepts(&after_loop("i32.const 1024 local.set 2"), 2));
 }

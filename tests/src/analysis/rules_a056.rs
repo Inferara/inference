@@ -537,7 +537,7 @@ mod analysis_rules_tests {
     /// directly, without the conversion, is not.
     #[test]
     fn a056_checked_conversion_from_signed_drops_the_negative_values() {
-        for width in ["i64", "i32", "i16", "i8"] {
+        for width in ["i128", "i64", "i32", "i16", "i8"] {
             assert_proven(&format!(
                 "pub fn f(i: {width}) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
                  if i < 4 {{ r = a[i as u32]; }} return r; }}"
@@ -557,17 +557,22 @@ mod analysis_rules_tests {
     /// operand fits keeps it.
     #[test]
     fn a056_wrapping_conversion_that_may_not_fit_is_unproven() {
-        assert_eq!(
-            a056_findings(
-                "pub fn f(i: i64) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
-                 if i < 4 { r = a[wrapping(i as u32)]; } return r; }"
-            ),
-            vec![unproven(None, 0, U32_MAX)]
-        );
-        assert_proven(
-            "pub fn f(i: u64) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
-             if i < 4 { r = a[wrapping(i as u32)]; } return r; }",
-        );
+        for width in ["i128", "i64"] {
+            assert_eq!(
+                a056_findings(&format!(
+                    "pub fn f(i: {width}) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; \
+                     let mut r: i32 = -1; if i < 4 {{ r = a[wrapping(i as u32)]; }} return r; }}"
+                )),
+                vec![unproven(None, 0, U32_MAX)],
+                "{width}"
+            );
+        }
+        for width in ["u128", "u64"] {
+            assert_proven(&format!(
+                "pub fn f(i: {width}) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; \
+                 let mut r: i32 = -1; if i < 4 {{ r = a[wrapping(i as u32)]; }} return r; }}"
+            ));
+        }
     }
 
     /// A lossless conversion keeps its operand's interval: an unguarded `u8`
@@ -599,11 +604,12 @@ mod analysis_rules_tests {
         );
     }
 
-    /// A 128-bit value has no interval, so a conversion from one is any value
-    /// of its target: the access it indexes is reported over the whole target
-    /// rather than skipped, under either mode (#559).
+    /// An unguarded 128-bit parameter can be any value of its type, so a
+    /// conversion from one can be any value of its target, whether it traps on
+    /// what does not fit or wraps it: the access it indexes is reported over the
+    /// whole target (#559).
     #[test]
-    fn a056_a_conversion_from_a_128_bit_value_is_the_whole_target() {
+    fn a056_a_conversion_from_an_unguarded_128_bit_value_is_the_whole_target() {
         for mode in ["", "wrapping"] {
             assert_eq!(
                 a056_findings(&format!(
@@ -632,24 +638,27 @@ mod analysis_rules_tests {
         }
     }
 
-    /// A guard on the 128-bit value itself proves nothing, since the value is
-    /// not tracked; a guard on the converted local does, since that one is.
+    /// A guard on the 128-bit value bounds its conversion, just as a guard on
+    /// the converted local bounds that local (#571).
     #[test]
-    fn a056_a_guard_proves_the_converted_local_not_the_128_bit_source() {
-        assert_eq!(
-            a056_findings(
-                "pub fn f(i: u128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
-                 if i < 4 { r = a[i as u32]; } return r; }"
-            ),
-            vec![unproven(None, 0, U32_MAX)]
+    fn a056_a_guard_proves_the_128_bit_source_and_the_converted_local() {
+        for guard in ["i < 4", "i <= 3", "!(i >= 4)"] {
+            assert_proven(&format!(
+                "pub fn f(i: u128) -> i32 {{ let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+                 if {guard} {{ r = a[i as u32]; }} return r; }}"
+            ));
+        }
+        assert_proven(
+            "pub fn f(i: i128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+             if i >= 0 && i < 4 { r = a[i as u32]; } return r; }",
         );
         assert_eq!(
             a056_findings(
-                "pub fn f(i: i128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
-                 if i >= 0 && i < 4 { r = a[i as u32]; } return r; }"
+                "pub fn f(i: u128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
+                 if i < 5 { r = a[i as u32]; } return r; }"
             ),
-            vec![unproven(None, 0, U32_MAX)],
-            "an `i128` holds its range in an interval exactly, and is still not tracked"
+            vec![unproven(None, 0, 4)],
+            "a guard one past the last element bounds the index without proving it"
         );
         assert_proven(
             "pub fn f(i: u128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
@@ -659,6 +668,276 @@ mod analysis_rules_tests {
             "pub fn f(i: i128) -> i32 { let a: [i32; 4] = [1, 2, 3, 4]; let mut r: i32 = -1; \
              let j: i32 = wrapping(i as i32); if j >= 0 && j < 4 { r = a[j]; } return r; }",
         );
+    }
+
+    /// `body` in a function whose only parameter is `param`, with an array `a` of
+    /// `length` elements to index and an `r` to read them into.
+    fn indexing(param: &str, length: usize, body: &str) -> String {
+        let elements = vec!["1"; length].join(", ");
+        format!(
+            "pub fn f({param}) -> i32 {{ let a: [i32; {length}] = [{elements}]; \
+             let mut r: i32 = -1; {body} return r; }}"
+        )
+    }
+
+    /// An `i128` guarded only from above may be negative, which a conversion to
+    /// a signed index keeps; guarded at both ends it is proven.
+    #[test]
+    fn a056_an_i128_converted_to_a_signed_index_needs_both_bounds() {
+        assert_eq!(
+            a056_findings(&indexing("x: i128", 4, "if x < 4 { r = a[x as i32]; }")),
+            vec![unproven(None, I32_MIN, 3)]
+        );
+        assert_proven(&indexing(
+            "x: i128",
+            4,
+            "if x >= 0 && x < 4 { r = a[x as i32]; }",
+        ));
+    }
+
+    /// The operand of a 128-bit remainder, mask or shift needs no guard: the
+    /// constant alone bounds the result, which is reported exactly when the array
+    /// is too short for it.
+    #[test]
+    fn a056_128_bit_remainder_mask_and_shift_indices_are_proven() {
+        for index in ["n % 8", "n & 7", "n >> 125"] {
+            assert_proven(&indexing(
+                "n: u128",
+                8,
+                &format!("r = a[({index}) as u32];"),
+            ));
+        }
+        for (index, hi) in [("n % 9", 8), ("n & 8", 8), ("n >> 124", 15)] {
+            assert_eq!(
+                a056_findings(&indexing(
+                    "n: u128",
+                    8,
+                    &format!("r = a[({index}) as u32];")
+                )),
+                vec![unproven(None, 0, hi)],
+                "{index}"
+            );
+        }
+    }
+
+    /// A shift by 64 leaves the high word and one by 127 the top bit alone.
+    #[test]
+    fn a056_a_128_bit_shift_by_a_word_or_to_the_top_bit_keeps_its_exact_bounds() {
+        let top_bit = "r = a[(n >> 127) as u32];";
+        assert_proven(&indexing("n: u128", 2, top_bit));
+        assert_eq!(
+            a056_findings(&indexing("n: u128", 1, top_bit)),
+            vec![unproven(None, 0, 1)]
+        );
+        assert_eq!(
+            a056_findings(&indexing("n: u128", 4, "r = a[(n >> 64) as u32];")),
+            vec![unproven(None, 0, U32_MAX)],
+            "the high word holds any `u64`"
+        );
+        for ty in ["u128", "i128"] {
+            let guarded = |length| {
+                indexing(
+                    &format!("n: {ty}"),
+                    length,
+                    &format!("if n >= 0 && n < {} {{ r = a[(n >> 64) as u32]; }}", 1_u128 << 66),
+                )
+            };
+            assert_proven(&guarded(4));
+            assert_eq!(
+                a056_findings(&guarded(3)),
+                vec![unproven(None, 0, 3)],
+                "{ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn a056_a_128_bit_counting_loop_is_proven() {
+        for ty in ["u128", "i128"] {
+            assert_proven(&indexing(
+                "",
+                4,
+                &format!("let mut i: {ty} = 0; loop i < 4 {{ r = a[i as u32]; i = i + 1; }}"),
+            ));
+            assert_eq!(
+                a056_findings(&indexing(
+                    "",
+                    4,
+                    &format!("let mut i: {ty} = 0; loop i < 4 {{ i = i + 1; r = a[i as u32]; }}"),
+                )),
+                vec![unproven(None, 1, 4)],
+                "{ty}"
+            );
+        }
+    }
+
+    /// A bound that moves in a loop is widened to its type's limit, so an index
+    /// that enters the loop below the bound the loop settles at is unproven,
+    /// while one that enters at it is proven. A 128-bit source behaves as a `u64`
+    /// one does; a guard at the use proves either.
+    #[test]
+    fn a056_an_index_a_loop_moves_past_its_entry_bound_is_unproven() {
+        for ty in ["u64", "u128"] {
+            let source = |entry: u32, read: &str| {
+                indexing(
+                    &format!("n: {ty}"),
+                    8,
+                    &format!(
+                        "let mut slot: u32 = ((n % {entry}) as u32) % 8; let mut left: i32 = 9; \
+                         loop left > 0 {{ {read} slot = (slot + 3) % 8; left = left - 1; }}"
+                    ),
+                )
+            };
+            assert_eq!(
+                a056_findings(&source(4, "r = a[slot];")),
+                vec![unproven(Some("slot"), 0, U32_MAX)],
+                "{ty}"
+            );
+            assert_proven(&source(8, "r = a[slot];"));
+            assert_proven(&source(4, "if slot < 8 { r = a[slot]; }"));
+        }
+    }
+
+    /// No condition narrows a field, at 128 bits either; a local bound to it is
+    /// narrowed.
+    #[test]
+    fn a056_a_guarded_128_bit_field_is_rejected_until_bound_to_a_local() {
+        for ty in ["u128", "i128"] {
+            let with_field = |body: &str| {
+                format!("struct S {{ f: {ty}; }} {}", indexing("s: S", 4, body))
+            };
+            assert_eq!(
+                a056_findings(&with_field(
+                    "if s.f >= 0 && s.f < 4 { r = a[s.f as u32]; }"
+                )),
+                vec![unproven(None, 0, U32_MAX)],
+                "{ty}"
+            );
+            assert_proven(&with_field(&format!(
+                "let k: {ty} = s.f; if k >= 0 && k < 4 {{ r = a[k as u32]; }}"
+            )));
+        }
+    }
+
+    /// `x >= 10` puts no lower bound on `wrapping(x + 1)` or `wrapping(x * 2)`:
+    /// both are zero for some large `x`. A guard that only a wrapped result
+    /// passes is therefore passed on some run, and the access under it is not
+    /// dead code.
+    #[test]
+    fn a056_a_128_bit_result_that_may_wrap_keeps_no_lower_bound() {
+        for (sum, limit) in [("x + 1", 11), ("x * 2", 20)] {
+            let source = |length| {
+                indexing(
+                    "x: u128",
+                    length,
+                    &format!(
+                        "if x >= 10 {{ let j: u128 = wrapping({sum}); \
+                         if j < {limit} {{ r = a[j as u32]; }} }}"
+                    ),
+                )
+            };
+            assert_eq!(
+                a056_findings(&source(4)),
+                vec![unproven(None, 0, limit - 1)],
+                "wrapping({sum})"
+            );
+            assert_proven(&source(20));
+        }
+    }
+
+    /// Offsetting a possibly wrapped result back down must not prove the index
+    /// from the bound the operand had before it wrapped.
+    #[test]
+    fn a056_an_offset_from_a_wrapped_128_bit_result_is_unproven() {
+        assert_eq!(
+            a056_findings(&indexing(
+                "x: u128",
+                4,
+                "if x >= 10 { let j: u128 = wrapping(x + 1); \
+                 if j < 15 { r = a[wrapping(wrapping(j - 11) as u32)]; } }",
+            )),
+            vec![unproven(None, 0, U32_MAX)]
+        );
+    }
+
+    /// A condition on a checked `x + c` or `c - x` bounds `x`, up to the last
+    /// value a `u128` holds. The same condition on a wrapping sum does not.
+    #[test]
+    fn a056_a_condition_on_a_checked_128_bit_offset_bounds_the_operand() {
+        let max = u128::MAX;
+        for (guard, hi) in [
+            ("x + 5 < 9".to_string(), 3),
+            ("x + 5 < 10".to_string(), 4),
+            (format!("x + {} > 0", max - 3), 3),
+            (format!("x + {} > 0", max - 4), 4),
+            (format!("{max} - x > {}", max - 4), 3),
+            (format!("{max} - x >= {}", max - 4), 4),
+        ] {
+            let findings = a056_findings(&indexing(
+                "x: u128",
+                4,
+                &format!("if {guard} {{ r = a[x as u32]; }}"),
+            ));
+            let expected = if hi < 4 {
+                Vec::new()
+            } else {
+                vec![unproven(None, 0, hi)]
+            };
+            assert_eq!(findings, expected, "{guard}");
+        }
+        assert_eq!(
+            a056_findings(&indexing(
+                "x: u128",
+                4,
+                "if wrapping(x + 5) < 9 { r = a[x as u32]; }"
+            )),
+            vec![unproven(None, 0, U32_MAX)]
+        );
+    }
+
+    /// A module constant no `i128` holds bounds a value from below, and the
+    /// distance to it from above.
+    #[test]
+    fn a056_a_module_constant_past_i128_max_proves_an_index() {
+        let from_the_end = |guard: &str| {
+            format!(
+                "const N: u128 = {}; {}",
+                u128::MAX,
+                indexing(
+                    "x: u128",
+                    4,
+                    &format!("if {guard} {{ r = a[(N - x) as u32]; }}")
+                )
+            )
+        };
+        assert_proven(&from_the_end("x > N - 4"));
+        assert_proven(&from_the_end("N - x < 4"));
+        assert_eq!(
+            a056_findings(&from_the_end("x >= N - 4")),
+            vec![unproven(None, 0, 4)]
+        );
+    }
+
+    /// Under `x >= 10` the branch `x < 10` is dead, although the converted
+    /// local's own guard would bound the access in it, so that access keeps its
+    /// runtime guard like any other no run reaches. The branch `x > 10` is live,
+    /// and the same access in it is handed over as proven.
+    #[test]
+    fn a056_does_not_hand_an_access_a_128_bit_guard_makes_unreachable_to_codegen() {
+        let source = |ty: &str, inner: &str| {
+            indexing(
+                &format!("x: {ty}"),
+                4,
+                &format!(
+                    "if x >= 10 {{ if {inner} {{ let j: u32 = wrapping(x as u32); \
+                     if j < 4 {{ r = a[j]; }} }} }}"
+                ),
+            )
+        };
+        for ty in ["u128", "i128"] {
+            assert_eq!(proven_in_bounds(&source(ty, "x > 10")), vec!["a[j]"], "{ty}");
+            assert!(proven_in_bounds(&source(ty, "x < 10")).is_empty(), "{ty}");
+        }
     }
 
     /// A 128-bit index is A019's, and A056 neither reports it nor stops on it.
