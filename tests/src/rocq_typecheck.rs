@@ -1865,6 +1865,101 @@ pub(crate) mod gate {
         let _ = std::fs::remove_dir_all(&work);
     }
 
+    // ------------------------------------------------- large data segments (#557)
+
+    /// A module whose one active data segment holds `len` bytes of a pattern
+    /// that visits every byte value.
+    fn data_segment_wat(len: usize) -> String {
+        let mut data = String::with_capacity(len * 3);
+        for i in 0..len {
+            data.push_str(&format!("\\{:02x}", (i * 37) % 256));
+        }
+        format!(
+            "(module\n  (memory 2)\n  (data (i32.const 0) \"{data}\")\n  \
+             (func (export \"f\") (result i32) i32.const 1))"
+        )
+    }
+
+    /// The stack `coqc` gets by default on Linux and macOS, in KiB. A proof
+    /// artifact has to load under it: a downstream prover does not raise it.
+    const DEFAULT_STACK_KIB: u32 = 8192;
+
+    /// The most bytes one `::` chain of a `moddata_init` may hold, restated
+    /// from the translator's crate-private `DATA_CHUNK_BYTES`.
+    const DATA_CHUNK_BYTES: usize = 4096;
+
+    /// A 64 KiB data segment is split into short chains, and the split form
+    /// type-checks under the default stack.
+    ///
+    /// `moddata_init` used to be one right-nested chain, a `(encode k%Zst) ::`
+    /// per byte on a single line. A `coqc` built on OCaml 4 recurses once per
+    /// element of such a chain on the system stack, so a segment of 32 KiB or
+    /// more ended in `Error: Stack overflow.` under the default 8 MB stack,
+    /// and the `.v` could be loaded by nobody who had not raised the limit.
+    ///
+    /// The chain-length assertion is the part that fails without the fix on
+    /// every machine. A `coqc` built on OCaml 5 keeps its own stack and
+    /// accepts the long chain, so on such a machine the compile below checks
+    /// that the `List.app` form elaborates to a `list byte`, not the overflow.
+    #[cfg(unix)]
+    #[test]
+    fn a_large_data_segment_type_checks_under_the_default_stack() {
+        let module_name = "large_data_segment";
+        let v = translate_wat(module_name, &data_segment_wat(65_536));
+        // For measuring the artifact under another `coqc`: keeps the `.v`.
+        if let Ok(dir) = std::env::var("INFERENCE_KEEP_LARGE_DATA_V") {
+            std::fs::write(Path::new(&dir).join(format!("{module_name}.v")), &v)
+                .expect("write the kept .v");
+        }
+        let longest = v
+            .lines()
+            .map(|line| line.matches("(encode ").count())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            longest <= DATA_CHUNK_BYTES,
+            "the longest `::` chain holds {longest} bytes; more than {DATA_CHUNK_BYTES} is \
+             not known to fit a default `coqc` stack"
+        );
+        assert_eq!(
+            v.matches("(encode ").count(),
+            65_536,
+            "every byte of the segment is emitted once"
+        );
+
+        let Some(coqc) = find_coqc() else {
+            eprintln!(
+                "skipped: coqc not found (set COQC or put coqc on PATH). \
+                 A 64 KiB data segment was translated; type-checking it under \
+                 the default stack was not run."
+            );
+            return;
+        };
+        let work = compile_stub(&coqc, module_name);
+        let v_path = work.join(format!("{module_name}.v"));
+        std::fs::write(&v_path, &v).expect("write the .v");
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "ulimit -s {DEFAULT_STACK_KIB} && exec \"$0\" -Q \"$1/wasm\" Wasm \
+                 -Q \"$1/wasm_verifier\" WasmVerifier \"$2\""
+            ))
+            .arg(&coqc)
+            .arg(&work)
+            .arg(&v_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn sh for {coqc}: {e}"));
+        assert!(
+            output.status.success(),
+            "coqc rejected a 64 KiB data segment under a {DEFAULT_STACK_KIB} KiB stack:\n{}{}\n\
+             work dir kept for inspection: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            work.display()
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
     // -------------------------------------------------- the real-library lane
 
     /// Names an executable invoked as `<exe> <file.v>`, exiting zero when that

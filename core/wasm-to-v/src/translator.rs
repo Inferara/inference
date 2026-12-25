@@ -3492,19 +3492,70 @@ fn byte_literal(byte: u8) -> String {
     format!("(encode {byte}%Zst)")
 }
 
+/// The most bytes one `::` chain of a `moddata_init` holds.
+///
+/// `coqc` recurses once per element of a right-nested `::` chain, on the
+/// system stack when it is built on OCaml 4. Under the default 8 MB stack a
+/// chain of 16,384 bytes type-checks and one of 32,768 ends in
+/// `Error: Stack overflow.` (#557), so a longer segment is split into chains of
+/// this length, a quarter of the largest one measured to work.
+pub(crate) const DATA_CHUNK_BYTES: usize = 4096;
+
+/// Spells the bytes of one data segment as a `list byte`.
+///
+/// A segment of at most [`DATA_CHUNK_BYTES`] bytes is one chain,
+/// `b0 :: b1 :: … :: nil`, with each element spelled by [`byte_literal`]. A
+/// longer one is that many bytes per chain, joined by `List.app`, one chain per
+/// line:
+///
+/// ```text
+/// List.app (b0 :: … :: nil)
+///       (List.app (b4096 :: … :: nil)
+///       (b8192 :: … :: nil))
+/// ```
+///
+/// The two spellings denote the same list, and the second reduces to the first
+/// by computation. `List.app` is written by name, not as `++`: that notation
+/// means `cat` once mathcomp's `seq` is in scope, and which one a file gets
+/// would depend on its imports. The nesting depth is the number of chains, so
+/// a 16 MiB segment nests as deep as one chain is long.
+pub(crate) fn data_bytes_literal(bytes: &[u8]) -> String {
+    let chain = |chunk: &[u8]| {
+        let mut out = String::with_capacity(chunk.len() * 20 + 3);
+        for &byte in chunk {
+            out.push_str(byte_literal(byte).as_str());
+            out.push_str(" :: ");
+        }
+        out.push_str("nil");
+        out
+    };
+    if bytes.len() <= DATA_CHUNK_BYTES {
+        return chain(bytes);
+    }
+    let chunks: Vec<&[u8]> = bytes.chunks(DATA_CHUNK_BYTES).collect();
+    let (last, init) = chunks.split_last().expect("a long segment has chunks");
+    let mut out = String::new();
+    for (i, chunk) in init.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\n      (");
+        }
+        out.push_str("List.app (");
+        out.push_str(&chain(chunk));
+        out.push(')');
+    }
+    out.push_str("\n      (");
+    out.push_str(&chain(last));
+    out.push_str(&")".repeat(init.len()));
+    out
+}
+
 /// Renders one data segment as a `module_data` record.
 ///
-/// `moddata_init` is a `list byte`, whose elements are spelled by
-/// [`byte_literal`].
+/// `moddata_init` is a `list byte`, spelled by [`data_bytes_literal`].
 fn translate_data(data: &Data, remap: &FuncRemap) -> anyhow::Result<String> {
     let mut res = String::new();
     let moddata_mode = translate_module_datamode(data, remap)?;
-    let mut moddata_init = String::new();
-    for &byte in data.data {
-        moddata_init.push_str(byte_literal(byte).as_str());
-        moddata_init.push_str(" :: ");
-    }
-    moddata_init.push_str("nil");
+    let moddata_init = data_bytes_literal(data.data);
     res.push_str("{|\n");
     res.push_str(format!("    moddata_init := {moddata_init};\n").as_str());
     res.push_str(format!("    moddata_mode := {moddata_mode};\n").as_str());
