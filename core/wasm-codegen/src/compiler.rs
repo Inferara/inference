@@ -7940,6 +7940,14 @@ impl Compiler {
         }
     }
 
+    /// Whether a value of `kind` lives in linear memory and is handled by its
+    /// address: a struct or an array, but not an enum, whose value is its tag.
+    fn is_struct_or_array(&self, kind: &TypeInfoKind, ctx: &TypedContext) -> bool {
+        matches!(kind, TypeInfoKind::Array(_, _))
+            || memory::resolve_struct_with_defining_path(kind, ctx, &self.current_module_path)
+                .is_some()
+    }
+
     /// Lowers a binary expression to WASM stack instructions.
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::needless_pass_by_value)]
@@ -7978,6 +7986,34 @@ impl Compiler {
             });
             return;
         };
+        // `==` and `!=` over a struct or an array compare the values. Both
+        // operands lower to an address, so the scalar path below would compare
+        // where the two values are stored and call two equal values different.
+        if matches!(op, OperatorKind::Eq | OperatorKind::Ne)
+            && self.is_struct_or_array(&left_type_info.kind, ctx)
+        {
+            cov_mark::hit!(wasm_codegen_compound_equality);
+            let (left_local, right_local) = (self.region_emit.fresh(), self.region_emit.fresh());
+            self.lower_expression(arena, left, ctx, None);
+            self.func().instruction(&Instruction::LocalSet(left_local));
+            self.lower_expression(arena, right, ctx, None);
+            self.func().instruction(&Instruction::LocalSet(right_local));
+            let module_path = self.current_module_path.clone();
+            let (func, region) = self.func_and_region();
+            if let Err(error) = memory::emit_compound_equality(
+                func,
+                region,
+                &left_type_info.kind,
+                ctx,
+                &module_path,
+                left_local,
+                right_local,
+                matches!(op, OperatorKind::Ne),
+            ) {
+                self.poison(error);
+            }
+            return;
+        }
         let right_kind = right_type_info.kind;
         // The left operand's width picks the instruction; a 128-bit operand on
         // either side takes the two-word path, so no word of one is ever read
