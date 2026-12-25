@@ -24,6 +24,8 @@ the default build. `cargo build` / `cargo test` at the repo root never touch it.
   or the same error text, and the same warnings, and the outcome must agree
   with an oracle written from the documented memory rule (the linker README's
   "Linear-Memory Reconciliation", and the book's "The Shared Linear Memory").
+  Some providers' functions have stack frames, and an output with a frame must
+  have exactly one stack pointer, starting where the documented rule says.
   #388, where swapping two `external fn` declarations changed what
   `memory.grow` returned, is the bug it targets. The generator, the oracle and
   the checks live in `core/wasm-linker/fuzz/src/link_memory.rs`, which
@@ -65,7 +67,9 @@ round-2 control-flow-join (C-1), param-nulling-arithmetic (C-2), call-laundering
 (C-3), memory64 (C-4), deep-nesting (H-3), over-declared-locals (M-1), and
 main-passive-data-segment (M-2b) cases, plus two positive controls that must
 merge: a pure external, and a main carrying an active data segment (M-2), which
-the merge once dropped and now re-emits. Each seed imports from the empty module
+the merge once dropped and now re-emits. The `framed_library_*` seeds link a
+library with a stack frame: one merges, and each of the others changes one thing
+about it that the linker refuses. Each seed imports from the empty module
 `""` so the target's first-external binding satisfies it and the seed reaches the
 real closure / provenance / merge logic.
 
