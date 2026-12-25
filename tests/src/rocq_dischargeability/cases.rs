@@ -1,6 +1,7 @@
 use crate::rocq_test_support::{ExternalBytes, LinkedExternal};
 use inference::{ExternalSpecPolicy, LinkOptions};
 use inference_wasm_codegen::CompilationMode;
+use std::collections::BTreeMap;
 
 /// How a case's producer reaches the bytes it publishes.
 ///
@@ -311,6 +312,7 @@ pub(super) const CASES: &[CaseSpec] = &[
             }],
             options: LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         },
         "tests/test_data/rocq/spec_linked_extern.v",

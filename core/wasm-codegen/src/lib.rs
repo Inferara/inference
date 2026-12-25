@@ -53,7 +53,7 @@ use std::hash::BuildHasher;
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{BlockId, DefId, ExprId};
 use inference_ast::nodes::{Def, Expr};
-use inference_fn_key::FnKey;
+use inference_fn_key::{FnKey, RESERVED_ROUTINE_PREFIX};
 use inference_type_checker::typed_context::TypedContext;
 use inference_type_checker::{ExternKind, ExternOrigin};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1455,7 +1455,7 @@ fn check_reserved_function_names(arena: &AstArena, defs: &[DefId]) -> Result<(),
         match &arena[def_id].kind {
             Def::Function { name, .. } => {
                 let ident = &arena[*name];
-                if ident.name.starts_with(wide_runtime::RESERVED_PREFIX) {
+                if ident.name.starts_with(RESERVED_ROUTINE_PREFIX) {
                     cov_mark::hit!(wasm_codegen_reserved_function_name_rejected);
                     return Err(CodegenError::ReservedFunctionName {
                         name: ident.name.clone(),

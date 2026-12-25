@@ -1201,10 +1201,10 @@ impl WasmParseData<'_> {
     ///
     /// **After the link.** The merge removes every import, so the branch above
     /// cannot fire on a linked module and the symbol has no import to be
-    /// recognized against. It is still recognizable by its shape: a merged
-    /// body's name carries [`MERGED_SEPARATOR`], which a compiled Inference
-    /// function's name cannot. The linker clears every applied symbol against
-    /// the module it emits, so a linked module reaching here was not the
+    /// recognized against. It is still recognizable by its shape: the name of
+    /// a body merged for an import carries [`MERGED_SEPARATOR`], which a compiled
+    /// Inference function's name cannot. The linker clears every applied symbol
+    /// against the module it emits, so a linked module reaching here was not the
     /// linker's own output — something rewrote or dropped its `name` section
     /// afterwards, which is what a post-link optimizer does.
     fn unresolved_symbol_message(&self, sym: &str) -> String {

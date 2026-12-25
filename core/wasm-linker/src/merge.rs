@@ -11,7 +11,8 @@
 //! 1. The main module's local functions occupy the lowest indices, starting at
 //!    0 (every satisfied import is removed, so there is no import block above
 //!    them).
-//! 2. Each merged external function is appended after the main locals.
+//! 2. Each merged external function is appended after the main locals, bar a
+//!    copy of a routine the output already has; see "Shared routines".
 //!
 //! Every `call`, `ref.func`, and `call_indirect` type index inside a copied
 //! body is rewritten through [`crate::rewrite`] to land in this space. The main
@@ -21,9 +22,29 @@
 //!
 //! The output **global** space is built the same way and rewritten through the
 //! same pass: the main module's globals keep indices `0..`, and each external
-//! whose merged closure reads or writes a global has its whole global section
-//! appended after them. Main's indices being fixed is what leaves its bodies and
-//! its global exports untouched.
+//! whose merged closure reads or writes a global has its global section appended
+//! after them. Main's indices being fixed is what leaves its bodies and its
+//! global exports untouched. An external's recognized stack pointer is left out:
+//! its accesses go to the main module's own, or to one the linker appends and
+//! exports when main has no memory.
+//!
+//! ## Shared routines
+//!
+//! Code generation gives every module that needs one its own copy of a routine
+//! for 128-bit arithmetic. The output keeps one copy of each: an external's
+//! function that is the same routine as one of the main module's, or as one
+//! appended before it, is not appended, and its callers are pointed at that one.
+//! [`crate::routine`] says when two functions are the same routine. What is
+//! special to the merge:
+//!
+//! - A closure root always gets a body of its own, and none is shared with it.
+//!   A root is named after an import field, and an obligation applies it by that
+//!   name.
+//! - The kept copy may be one of the main module's functions, and then an
+//!   external's function has an output index below the appended ones. Several
+//!   external functions may also have one output index.
+//! - What an input's function lists say about its functions holds for the shared
+//!   body too, because the bodies are equal; see [`Plan::merged_func_list`].
 //!
 //! ## Adopted external specifications
 //!
@@ -68,13 +89,15 @@ use crate::closure;
 use crate::func_list::FuncList;
 use crate::parse::{
     DataOffset, DataSegment, DataSegmentKind, FuncSig, GlobalDef, GlobalInit, ParsedModule,
-    TypeEntry,
+    STACK_POINTER_EXPORT, StackPointer, TypeEntry,
 };
 use crate::rewrite::{BodyOrigin, IndexMap, call_edges, reencode_body};
+use crate::routine::{Routine, RoutineCopies};
+use crate::stack_budget::{self, StackRefusal};
 use crate::tier::{self, Tier, WriteContract};
 use crate::{
     ExternalSpecPolicy, ImportWriteSet, LinkError, LinkOptions, LinkOutput, LinkWarning,
-    OverriddenMaximum,
+    OverriddenMaximum, ProgramStackProblem,
 };
 
 /// Resolves and merges every satisfiable import of `main` from the supplied
@@ -87,7 +110,8 @@ use crate::{
 /// `contracts` carries the two write-set modes documented on [`crate::link`]:
 /// `None` runs merge mechanics only, `Some(list)` holds every satisfied import
 /// to a declared write set — and one `list` does not mention to the claim that
-/// it writes nothing, which is what declaring nothing about it says.
+/// it writes nothing outside its own stack frames, which is what declaring
+/// nothing about it says.
 ///
 /// `options` carries what the merge does with the verification sections a linked
 /// external ships, which is also what decides whether they are decoded at all.
@@ -164,10 +188,91 @@ pub(crate) fn link(
     // scanner gap into a clean diagnostic instead of a silent miscompile.
     inf_wasmparser::validate(&merged).map_err(|e| LinkError::InvalidMergedModule(e.to_string()))?;
 
+    // Measured on the finished module, because only there does one call graph hold
+    // the program's functions and the libraries'.
+    if let Some(stack_pointer) = plan.stack_pointer {
+        check_stack_budget(&merged, stack_pointer, &options.entry_stack_reserves)?;
+    }
+
     Ok(LinkOutput {
         wasm: merged,
         warnings: plan.warnings,
     })
+}
+
+/// Refuses a merged module whose deepest call chain does not fit the stack that
+/// `stack_pointer`, one of its globals, starts.
+///
+/// The linker's proof that a library stays inside its frames assumes that no
+/// frame wraps past address 0, and this is what makes that true; see the
+/// documentation of `provenance::containment`.
+fn check_stack_budget(
+    merged: &[u8],
+    stack_pointer: StackPointer,
+    reserves: &BTreeMap<String, u32>,
+) -> Result<(), LinkError> {
+    let module = ParsedModule::parse(merged)?;
+    match stack_budget::check(&module, stack_pointer, reserves)? {
+        None => Ok(()),
+        Some(StackRefusal::Exceeded {
+            chain,
+            needed,
+            available,
+        }) => Err(LinkError::StackBudgetExceeded {
+            chain,
+            needed,
+            available,
+        }),
+        Some(StackRefusal::Unbounded { cycle }) => Err(LinkError::StackUnbounded { cycle }),
+        // Every merged closure passed the same check before the merge, so the
+        // function is one of the program's own.
+        Some(StackRefusal::NotCanonical { function }) => Err(LinkError::ProgramStackUnsupported(
+            ProgramStackProblem::NotCanonical { function },
+        )),
+    }
+}
+
+/// The stack pointer the program shares with the libraries in `stack_users`,
+/// which holds the address each one's own pointer starts at, or `None` when no
+/// library has a frame.
+///
+/// A program without a memory has no stack, and none of its addresses are in use.
+/// It gets a pointer of its own, at the first index past its globals and starting
+/// where the largest library stack does.
+fn shared_stack_pointer(
+    main: &ParsedModule,
+    stack_users: &BTreeMap<(&str, &str), u32>,
+) -> Result<Option<StackPointer>, LinkError> {
+    let Some(((module, field), _)) = stack_users.first_key_value() else {
+        return Ok(None);
+    };
+    if let Some(pointer) = main.stack_pointer() {
+        return Ok(Some(pointer));
+    }
+    if main.memory.is_some() {
+        return Err(LinkError::ProgramStackUnsupported(
+            ProgramStackProblem::NoStackPointer {
+                module: (*module).to_string(),
+                field: (*field).to_string(),
+            },
+        ));
+    }
+    Ok(stack_users.values().max().map(|&initial| StackPointer {
+        index: main.globals.len() as u32,
+        initial,
+    }))
+}
+
+/// The declaration of a stack pointer the linker adds.
+fn stack_pointer_global(pointer: StackPointer) -> GlobalDef {
+    GlobalDef {
+        ty: inf_wasmparser::GlobalType {
+            content_type: inf_wasmparser::ValType::I32,
+            mutable: true,
+            shared: false,
+        },
+        init: GlobalInit::I32(pointer.initial.cast_signed()),
+    }
 }
 
 /// Resolves the write-set contract governing one satisfied import.
@@ -175,10 +280,10 @@ pub(crate) fn link(
 /// The unchecked mode passes straight through. In the checked mode an import the
 /// list does not mention resolves to [`WriteContract::Unmentioned`], which is
 /// checked as strictly as an empty declared write set — "nothing declared" is
-/// exactly the claim that the closure writes nothing — and is never an
-/// exemption. It is kept distinct from an empty [`WriteContract::Declared`] so
-/// the rejection can say which of the two happened rather than describe a
-/// declaration nobody wrote.
+/// exactly the claim that the closure writes nothing outside its own stack
+/// frames — and is never an exemption. It is kept distinct from an empty
+/// [`WriteContract::Declared`] so the rejection can say which of the two happened
+/// rather than describe a declaration nobody wrote.
 ///
 /// The `find` is unambiguous because [`validate_contracts`] has already refused
 /// a list holding two entries for one `(module, field)`.
@@ -306,7 +411,9 @@ fn main_data_offset(index: usize, segment: &DataSegment) -> Result<i32, LinkErro
     )))
 }
 
-/// One merged external function, ready to be appended to the output.
+/// One merged external function, ready to be appended to the output. One that
+/// is a routine may stand for an equal function of a later external as well, so
+/// its source is the first that brought the body.
 struct MergedFunc {
     /// Index of the source external module within the `externals` slice.
     external_idx: usize,
@@ -318,7 +425,7 @@ struct MergedFunc {
     /// the Rocq translator emits a `Definition <name>` rather than an opaque
     /// `func_<uuid>`. A closure root takes a satisfied import field; an inner
     /// callee keeps its own debug name, marked, when the source module carried
-    /// one.
+    /// one; a routine keeps its name unmarked when that is free.
     ///
     /// One name, because a WASM name map holds one per function index — a body
     /// satisfying several imports records the least of its root names, and
@@ -376,6 +483,16 @@ impl MergedGuards {
     fn is_opaque(&self) -> bool {
         self.all.values().any(|origin| origin.opaque)
     }
+
+    /// Records that the output function at `out_idx` is listed, on the word of
+    /// `external` or of the program when that is `None`, unless an origin is
+    /// recorded for it already.
+    fn record(&mut self, out_idx: u32, external: Option<&ParsedModule>, opaque: bool) {
+        self.all.entry(out_idx).or_insert_with(|| GuardOrigin {
+            external: external.map(|module| module.logical_module.clone()),
+            opaque,
+        });
+    }
 }
 
 /// Where the merge learned that one output function traps on arithmetic
@@ -386,8 +503,9 @@ struct GuardOrigin {
     /// one of the program's own.
     external: Option<String>,
     /// Whether the input said only that some function of it traps, rather than
-    /// which. Every function that module contributed is then an entry here, the
-    /// fail-closed reading of a producer that can no longer name its own.
+    /// which. Every function that module contributed is then an entry here, bar
+    /// one an exact input answers for, the fail-closed reading of a producer that
+    /// can no longer name its own.
     opaque: bool,
 }
 
@@ -450,10 +568,15 @@ struct Plan {
     import_target: BTreeMap<u32, u32>,
     /// Output function index of the first main local function.
     main_local_base: u32,
-    /// The merged external functions, in output order (appended after main
-    /// locals).
+    /// The external functions the output appends after main locals, in output
+    /// order.
     merged: Vec<MergedFunc>,
-    /// `(external_idx, source_func_idx) -> output function index`.
+    /// `(external_idx, source_func_idx) -> output function index`, for every
+    /// function of every merged closure.
+    ///
+    /// The index is one of [`Self::merged`]'s unless the function is a routine
+    /// the output already had. Such a function shares the index of the kept copy,
+    /// which may be one of the main module's own functions.
     merged_index: BTreeMap<(usize, u32), u32>,
     /// Every merged root name the satisfied imports asked for, against the
     /// output function index of the body that answers it.
@@ -515,7 +638,14 @@ struct Plan {
     /// when it does not. The empty case is load-bearing rather than incidental:
     /// it is what turns a body that names a global against the closure scanner's
     /// verdict into a clean [`LinkError`] instead of a rebind onto main's state.
+    ///
+    /// A recognized stack pointer is the exception: it maps to
+    /// [`Self::stack_pointer`], and is missing here when that is `None`.
     external_global_remap: Vec<BTreeMap<u32, u32>>,
+    /// The one stack pointer of the output, by its output global index, when a
+    /// merged closure has a frame. `None` when none has, and then the program's
+    /// own pointer, if any, is a global like the others.
+    stack_pointer: Option<StackPointer>,
     /// What the completed merge owes the user beyond the bytes themselves.
     warnings: Vec<LinkWarning>,
     /// The single shared linear memory the output declares, reconciled across
@@ -653,6 +783,9 @@ impl Plan {
         //    import, so two libraries exporting the same field under different
         //    logical modules are never conflated.
         let main_import_count = main.imported_funcs.len() as u32;
+        // With every import removed, main locals occupy indices `0..`, and
+        // merged functions follow them.
+        let main_local_base = 0u32;
         let mut import_target = BTreeMap::new();
         // Every merged root name the imports ask for, against the body that
         // satisfies it. Keyed by the joined name rather than the pair it is
@@ -662,6 +795,10 @@ impl Plan {
         let mut root_symbols: BTreeMap<String, u32> = BTreeMap::new();
         let mut merged: Vec<MergedFunc> = Vec::new();
         let mut merged_index: BTreeMap<(usize, u32), u32> = BTreeMap::new();
+        let applied_by_main = main.hspecs.clone().map_or_else(BTreeSet::new, |mut map| {
+            canonicalize_applied_symbols(&mut map, &BTreeMap::new())
+        });
+        let mut routines = RoutineCopies::of_program(main, main_local_base, &applied_by_main);
         let mut external_type_remap: Vec<BTreeMap<u32, u32>> =
             externals.iter().map(|_| BTreeMap::new()).collect();
 
@@ -679,10 +816,10 @@ impl Plan {
             };
             satisfied.push((ext_idx, root));
         }
+        // The root of every import, so whether a function is one does not depend
+        // on which import's closure reaches it first.
+        let roots: BTreeSet<(usize, u32)> = satisfied.iter().copied().collect();
 
-        // With every import removed, main locals occupy indices `0..`, and
-        // merged functions follow them.
-        let main_local_base = 0u32;
         let mut next_output_idx = main.local_funcs.len() as u32;
 
         // The output declares one shared linear memory, reconciled across the
@@ -703,6 +840,11 @@ impl Plan {
         // accumulates across its closures: the whole module's globals are
         // contributed once, as a unit, if any of them are touched.
         let mut external_contributes_globals = vec![false; externals.len()];
+
+        // The `(module, field)` of every import whose closure has a frame on the
+        // stack, against the address its module's stack pointer starts at.
+        // Ordered, so nothing decided from it depends on the import order.
+        let mut stack_users: BTreeMap<(&str, &str), u32> = BTreeMap::new();
 
         // 3. For every satisfied import, compute its closure, classify the tier,
         //    and allocate output indices + output types for the whole closure.
@@ -747,9 +889,14 @@ impl Plan {
             // closures, so an absolute-address access is rejected as Tier C, and
             // holds a Tier-B closure to the import's declared write set.
             let contract = resolve_contract(contracts, logical_module, field);
-            let verdict = tier::classify(external, &cl, root, logical_module, field, &contract)?;
-            if verdict == Tier::B && !tier_b_fields.contains(field) {
+            let admission = tier::classify(external, &cl, root, logical_module, field, &contract)?;
+            if admission.tier == Tier::B && !tier_b_fields.contains(field) {
                 tier_b_fields.push(field.clone());
+            }
+            if admission.uses_stack
+                && let Some(pointer) = external.stack_pointer()
+            {
+                stack_users.insert((logical_module, field), pointer.initial);
             }
             external_contributes_globals[ext_idx] |= cl.effects.uses_globals;
 
@@ -759,12 +906,13 @@ impl Plan {
             // and checked once, after this loop, so the result cannot depend on
             // the order the imports are listed in. Incompatible fundamental
             // shapes (`memory64`/`shared`/page size) are rejected here, per
-            // memory. Only a closure that actually addresses memory contributes
-            // limits — the tier verdict above is the same distinction, Tier B
-            // versus A.
+            // memory. Only a closure that needs a memory contributes limits: one
+            // that touches it, or one that moves the stack pointer, since a
+            // program without a memory takes that pointer over and with it the
+            // stack below.
             memory.fold(
                 external.memory.as_ref(),
-                cl.effects.uses_memory,
+                cl.effects.uses_memory || admission.uses_stack,
                 cl.effects.uses_memory_grow,
                 logical_module,
                 field,
@@ -773,6 +921,15 @@ impl Plan {
             for &src_func in &cl.local_func_indices {
                 let key = (ext_idx, src_func);
                 if merged_index.contains_key(&key) {
+                    continue;
+                }
+                let routine = if roots.contains(&key) {
+                    None
+                } else {
+                    Routine::of(external, src_func)
+                };
+                if let Some(existing) = routine.as_ref().and_then(|r| routines.get(r)) {
+                    merged_index.insert(key, existing);
                     continue;
                 }
                 // Allocate the output type for this function (deduped).
@@ -821,8 +978,9 @@ impl Plan {
                 let out_func_idx = next_output_idx;
                 next_output_idx += 1;
                 merged_index.insert(key, out_func_idx);
-                // Name the merged inner callee under its logical module and
-                // the internal mark (`mathlib::#helper`). Two externals bound
+                // A routine keeps its own name when that is free. Any other
+                // merged inner callee is named under its logical module and the
+                // internal mark (`mathlib::#helper`). Two externals bound
                 // under different logical modules may export — and internally
                 // call — functions of the same name; without the prefix those
                 // names would collide in the output name section and force
@@ -838,13 +996,21 @@ impl Plan {
                 // non-identifier byte to `_` and collapses the runs, so two
                 // distinct sources can still sanitize to one Rocq identifier,
                 // and its index suffix remains the final disambiguator there.
+                let name = match routine {
+                    Some(routine) => Some(routines.append(
+                        routine,
+                        out_func_idx,
+                        &external.logical_module,
+                    )),
+                    None => external.func_name(src_func).map(|name| {
+                        inference_fn_key::merged_name::callee(&external.logical_module, name)
+                    }),
+                };
                 merged.push(MergedFunc {
                     external_idx: ext_idx,
                     source_func_idx: src_func,
                     out_type_idx,
-                    name: external.func_name(src_func).map(|name| {
-                        inference_fn_key::merged_name::callee(&external.logical_module, name)
-                    }),
+                    name,
                 });
             }
 
@@ -870,7 +1036,8 @@ impl Plan {
         // through the same producer, so the name comes from there rather than a
         // second `format!` that could drift from it. An explicit debug name on
         // the source module is overwritten, because the field the import names
-        // is what an obligation can refer to.
+        // is what an obligation can refer to. No root shares its body with
+        // another module's function, so the name describes nothing else.
         //
         // One foreign body can satisfy several imports — an external exporting
         // one function under two fields, bound by two `external fn`
@@ -953,10 +1120,9 @@ impl Plan {
         // `link` takes arbitrary main bytes, so a contested alias is reachable
         // even though code generation cannot give one of the program's own
         // functions a `::`-joined name.
-        let carried: BTreeSet<&str> = name_section_entries(main, main_local_base, &merged)
-            .into_iter()
-            .map(|(_, name)| name)
-            .collect();
+        let output_names: BTreeMap<u32, &str> =
+            name_section_entries(main, main_local_base, &merged).into_iter().collect();
+        let carried: BTreeSet<&str> = output_names.values().copied().collect();
         let mut hspecs = main.hspecs.clone();
         let mut contested_root_aliases: BTreeMap<String, u32> = BTreeMap::new();
         let mut obligation_symbols: BTreeSet<String> = BTreeSet::new();
@@ -999,9 +1165,8 @@ impl Plan {
                 let adopted = adopt_external_specs(
                     main,
                     externals,
-                    &merged,
+                    &output_names,
                     &merged_index,
-                    merged_base,
                     &carried,
                 )?;
                 if !adopted.specs.is_empty() {
@@ -1033,14 +1198,21 @@ impl Plan {
         }
 
         // Build the output global space: main's globals keep indices `0..`, and
-        // each contributing external's are appended after them.
+        // each contributing external's are appended after them, all but a
+        // recognized stack pointer. That one is the same variable in every
+        // module, the lowest address in use of the one stack they share, so a
+        // library's accesses to it go to the program's. Two pointers into one
+        // memory would start at the same address and put the library's frames on
+        // top of the program's.
         //
         // Identical globals across two externals are **not** deduplicated, and
-        // this is the one place where the merge's treatment of globals and its
-        // treatment of signatures must diverge. `intern_sig` collapses two
+        // this is where the merge's treatment of globals must diverge from its
+        // treatment of signatures and of routines. `intern_sig` collapses two
         // structurally identical function types because a type is a *description*
-        // — two modules naming the same shape mean the same thing by it. A global
-        // is not a description but a variable: two externals that each declare
+        // — two modules naming the same shape mean the same thing by it. Two
+        // copies of a routine become one because a self-contained body has no
+        // state: whose copy runs cannot be told. A global is not a description but
+        // a variable: two externals that each declare
         // `(global (mut i32) (i32.const 0))` have a counter apiece, and collapsing
         // them would splice two modules' independent state into one cell, where
         // each module's writes silently become the other's reads. Nothing
@@ -1051,14 +1223,32 @@ impl Plan {
         // imports were satisfied, so the output global space depends only on the
         // input, not on the order the main module happens to list its imports in.
         let mut out_globals = main.globals.clone();
+        let stack_pointer = match shared_stack_pointer(main, &stack_users)? {
+            Some(pointer) => {
+                if pointer.index as usize == out_globals.len() {
+                    out_globals.push(stack_pointer_global(pointer));
+                }
+                Some(pointer)
+            }
+            None => None,
+        };
         let mut external_global_remap: Vec<BTreeMap<u32, u32>> =
             externals.iter().map(|_| BTreeMap::new()).collect();
         for (ext_idx, external) in externals.iter().enumerate() {
             if !external_contributes_globals[ext_idx] {
                 continue;
             }
-            for (source_idx, global) in external.globals.iter().enumerate() {
-                external_global_remap[ext_idx].insert(source_idx as u32, out_globals.len() as u32);
+            let own_pointer = external.stack_pointer().map(|pointer| pointer.index);
+            for (source_idx, global) in (0u32..).zip(&external.globals) {
+                if own_pointer == Some(source_idx) {
+                    // Without a shared pointer no merged body names this one, and
+                    // leaving it out of the map keeps a body that did an error.
+                    if let Some(shared) = stack_pointer {
+                        external_global_remap[ext_idx].insert(source_idx, shared.index);
+                    }
+                    continue;
+                }
+                external_global_remap[ext_idx].insert(source_idx, out_globals.len() as u32);
                 out_globals.push(global.clone());
             }
         }
@@ -1083,6 +1273,7 @@ impl Plan {
             external_type_remap,
             out_globals,
             external_global_remap,
+            stack_pointer,
             // Fixed order: Tier-B, then the maximum override, then the
             // verification policy's warnings.
             warnings: unbounded_reach_warning(&tier_b_fields, reconciled_memory.as_ref())
@@ -1197,8 +1388,16 @@ impl Plan {
             module.section(&globals);
         }
 
-        // Export section: rewrite function-export indices into the output space.
-        if !main.exports.is_empty() {
+        // Export section: main's, with function indices rewritten into the output
+        // space, then a stack pointer the merge added. The name is what a later
+        // link knows a stack pointer by, so without it the output, linked as a
+        // library, would have frames nobody can recognize. Main may have given
+        // the name to something of its own, and two exports cannot share one.
+        let added_pointer = self.stack_pointer.filter(|pointer| {
+            pointer.index as usize >= main.globals.len()
+                && main.exports.iter().all(|export| export.name != STACK_POINTER_EXPORT)
+        });
+        if !main.exports.is_empty() || added_pointer.is_some() {
             let mut exports = ExportSection::new();
             for export in &main.exports {
                 let (kind, index) = match export.kind {
@@ -1211,6 +1410,9 @@ impl Plan {
                     ExternalKind::Tag => (ExportKind::Tag, export.index),
                 };
                 exports.export(&export.name, kind, index);
+            }
+            if let Some(pointer) = added_pointer {
+                exports.export(STACK_POINTER_EXPORT, ExportKind::Global, pointer.index);
             }
             module.section(&exports);
         }
@@ -1477,16 +1679,21 @@ impl Plan {
     ///
     /// Gathered from every input's `inference.checked` section through the same
     /// index mappings the bodies themselves are re-encoded under, so a listed
-    /// index names the same function after the merge that it named before it.
+    /// index names the same function after the merge that it named before it, or
+    /// the kept copy of a routine whose body equals it.
     /// An external's guarded function that no closure pulled in simply is not in
     /// the output, and contributes nothing.
     ///
-    /// An input carrying the opaque form has no list to map. It contributes
-    /// every function it contributed *at all* — main's own locals, or the bodies
-    /// this merge folded in from that external — because "some function of this
-    /// module traps and I can no longer say which" leaves each of them a
-    /// candidate. An opaque external that no closure drew from contributes
-    /// nothing, exactly as an exact one whose guarded bodies stayed behind does.
+    /// An input carrying the opaque form has no list to map. Every function it
+    /// brought into the output — main's own locals, or the functions of that
+    /// external the closures reach — is then a candidate, because "some function
+    /// of this module traps and I can no longer say which" excludes none of them.
+    /// The exception is a routine it shares with an input that does say, whether
+    /// by a list or by having no section: the bodies are equal, so that input's
+    /// answer holds for both. Without it, a library that lost its list would make
+    /// the program's own division count as one that traps. An opaque external
+    /// that no closure drew from contributes nothing, exactly as an exact one
+    /// whose guarded bodies stayed behind does.
     fn merged_guards(
         &self,
         main: &ParsedModule,
@@ -1502,7 +1709,8 @@ impl Plan {
     /// [`Self::merged_guards`] gathers `inference.checked`, and for the same
     /// reasons: a listed index is rewritten through the mapping its body was, a
     /// library function no closure pulled in contributes nothing, and an opaque
-    /// input contributes every function it contributed at all.
+    /// input contributes every function it brought that no exact input answers
+    /// for.
     fn merged_elided_bounds(
         &self,
         main: &ParsedModule,
@@ -1513,6 +1721,10 @@ impl Plan {
 
     /// One function-list section of every input, `list`, rewritten into the
     /// output index space; see [`Self::merged_guards`].
+    ///
+    /// Several inputs may speak of one shared routine. The first origin recorded
+    /// for it stays, the program's before a library's and an exact one before an
+    /// opaque one.
     fn merged_func_list(
         &self,
         main: &ParsedModule,
@@ -1520,66 +1732,59 @@ impl Plan {
         list: impl Fn(&ParsedModule) -> Option<&FuncList>,
     ) -> Result<MergedGuards, LinkError> {
         let mut guards = MergedGuards::default();
-        match list(main) {
-            Some(FuncList::Exact(listed)) => {
-                for &idx in listed {
-                    guards.all.insert(
-                        self.map_main_func(main, idx)?,
-                        GuardOrigin {
-                            external: None,
-                            opaque: false,
-                        },
-                    );
-                }
+        // Every output function an input that names its own listed functions
+        // brought, listed or not.
+        let mut answered_for: BTreeSet<u32> = BTreeSet::new();
+        let main_funcs = self.main_local_base..self.merged_base(main);
+
+        let main_list = list(main);
+        if let Some(FuncList::Exact(listed)) = main_list {
+            for &idx in listed {
+                guards.record(self.map_main_func(main, idx)?, None, false);
             }
-            Some(FuncList::Opaque) => {
-                for local_idx in 0..main.local_funcs.len() as u32 {
-                    guards.all.insert(
-                        self.main_local_base + local_idx,
-                        GuardOrigin {
-                            external: None,
-                            opaque: true,
-                        },
-                    );
-                }
-            }
-            None => {}
         }
-        let merged_base = self.merged_base(main);
+        if !matches!(main_list, Some(FuncList::Opaque)) {
+            answered_for.extend(main_funcs.clone());
+        }
         for (ext_idx, external) in externals.iter().enumerate() {
-            match list(external) {
-                Some(FuncList::Exact(listed)) => {
-                    for &idx in listed {
-                        let Some(&out) = self.merged_index.get(&(ext_idx, idx)) else {
-                            continue;
-                        };
-                        guards.all.insert(
-                            out,
-                            GuardOrigin {
-                                external: Some(external.logical_module.clone()),
-                                opaque: false,
-                            },
-                        );
+            let external_list = list(external);
+            if matches!(external_list, Some(FuncList::Opaque)) {
+                continue;
+            }
+            answered_for.extend(self.outputs_of_external(ext_idx));
+            if let Some(FuncList::Exact(listed)) = external_list {
+                for &idx in listed {
+                    if let Some(&out) = self.merged_index.get(&(ext_idx, idx)) {
+                        guards.record(out, Some(external), false);
                     }
                 }
-                Some(FuncList::Opaque) => {
-                    for (position, merged) in self.merged.iter().enumerate() {
-                        if merged.external_idx != ext_idx {
-                            continue;
-                        }
-                        guards.all.insert(
-                            merged_base + position as u32,
-                            GuardOrigin {
-                                external: Some(external.logical_module.clone()),
-                                opaque: true,
-                            },
-                        );
-                    }
+            }
+        }
+
+        if matches!(main_list, Some(FuncList::Opaque)) {
+            for out in main_funcs.filter(|out| !answered_for.contains(out)) {
+                guards.record(out, None, true);
+            }
+        }
+        for (ext_idx, external) in externals.iter().enumerate() {
+            if !matches!(list(external), Some(FuncList::Opaque)) {
+                continue;
+            }
+            for out in self.outputs_of_external(ext_idx) {
+                if !answered_for.contains(&out) {
+                    guards.record(out, Some(external), true);
                 }
-                None => {}
             }
         }
         Ok(guards)
+    }
+
+    /// The output index of every function the external at `ext_idx` brought,
+    /// whether appended or replaced by a copy the output already had.
+    fn outputs_of_external(&self, ext_idx: usize) -> impl Iterator<Item = u32> + '_ {
+        self.merged_index
+            .range((ext_idx, 0)..=(ext_idx, u32::MAX))
+            .map(|(_, &out)| out)
     }
 
     /// The merged module's direct call graph, in output index space.
@@ -1767,18 +1972,20 @@ impl Plan {
     /// the arithmetic, a better place to hear it than a link diagnostic naming
     /// two output functions — and does not hold on [`crate::link`], whose main
     /// bytes are whatever a caller handed over. The two phases do not
-    /// double-report even so: a library's closure can never call back into main,
+    /// double-report even so: a library's closure never leads back into main,
     /// because a closure that reaches the external's own imports is refused as
-    /// needing a relocatable build (`LinkError::TransitiveHostImport`), so the
+    /// needing a relocatable build (`LinkError::TransitiveHostImport`). The one
+    /// function of main a library's body may call is a routine they share, which
+    /// makes no call and which code generation never lists as trapping. So the
     /// path from a specification to a guarded main body lies wholly inside the
     /// program and `P018` has already walked it. The message says as much where
     /// it fires on one.
     ///
     /// An input that can no longer name its own guarded functions makes every
-    /// function it contributed a hit. That is the fail-closed reading of the
-    /// opaque section form, and it is what makes optimizing a library with
-    /// `[build.wasm-opt]` a refusal to *verify* against it rather than a silent
-    /// loss of the guard facts the verification turns on.
+    /// function it contributed a hit, bar one an exact input answers for. That is
+    /// the fail-closed reading of the opaque section form, and it is what makes
+    /// optimizing a library with `[build.wasm-opt]` a refusal to *verify* against
+    /// it rather than a silent loss of the guard facts the verification turns on.
     ///
     /// The walk is deliberately not narrowed to any module — it follows every
     /// edge, whichever module the body came from — because a path from the
@@ -1975,7 +2182,8 @@ impl Plan {
 
     /// Where the output function at `idx` came from, in the terms the user
     /// wrote: their own program, an import they declared, or a private function
-    /// of a module they linked against.
+    /// of a module they linked against. A routine several of them share is the
+    /// program's when it has a copy, and otherwise the first module's.
     ///
     /// A merged body is reported under the import field `symbol` names whenever
     /// that is one of its roots. A body satisfying several imports has several,
@@ -2115,7 +2323,7 @@ impl Plan {
 /// Tier B proves *derivation* — every address the external computes flows from a
 /// parameter of the call — and not *containment*: it carries no sizes, so it
 /// cannot show the address stays inside the buffer that parameter points into
-/// (`p + q` and `2p` reach arbitrarily far with no constant at all, and both are
+/// (`p + q` reaches arbitrarily far with no constant at all, and is
 /// admitted). What has kept such a reach harmless is that memory beyond the
 /// caller's buffer was usually beyond the memory itself, and trapped. That is an
 /// accidental backstop, and every page above the first erodes it.
@@ -2403,37 +2611,27 @@ fn canonicalize_symbol(
     applied.insert(symbol.0.clone());
 }
 
-/// The `name`-section symbol the output will carry for the merged body of
-/// `(external_idx, source_func_idx)`, or `None` when the merge folded no body in
-/// for that key.
+/// The `name`-section symbol the output will carry for the body of
+/// `(external_idx, source_func_idx)`, or `None` when no merged closure holds that
+/// function. For a routine the output already had, that is the kept copy's name,
+/// which is the program's own when the copy is the program's.
 ///
-/// The reader-side counterpart of [`MergedFunc::name`], which is the single
-/// producer of every merged symbol: [`name_section_entries`] enumerates that
-/// field for the encoder and for [`Plan::check_obligation_symbols`], and this
-/// looks the same field up by source key for the adoption rewrite. Neither
-/// formats a name of its own, so a symbol an adopted obligation is pointed at
-/// cannot drift from the symbol the section records.
+/// `output_names` is [`name_section_entries`] by output index, the listing the
+/// encoder and [`Plan::check_obligation_symbols`] read. No name is formatted
+/// here, so a symbol an adopted obligation is pointed at cannot drift from the
+/// symbol the section records.
 ///
-/// Every `MergedFunc::name` is `Some` by the time this is reachable — the
-/// anonymous fallback fills the last of them — so a `None` here means the key
-/// names no merged body, never a merged body with no name. The call site maps it
-/// to exactly that fault.
-///
-/// Taken as loose parts rather than a `&Plan` for the same reason
-/// [`name_section_entries`] is: the adoption rewrite runs while the plan is
-/// still being assembled.
+/// Every body in `merged_index` has a name by the time this is reachable — the
+/// anonymous fallback fills the last of the appended ones, and a copy of the
+/// program's is found by its name — so a `None` here means the key names no
+/// merged body, never a merged body with no name. The call site maps it to
+/// exactly that fault.
 fn merged_output_symbol<'a>(
-    merged: &'a [MergedFunc],
+    output_names: &BTreeMap<u32, &'a str>,
     merged_index: &BTreeMap<(usize, u32), u32>,
-    merged_base: u32,
     key: (usize, u32),
 ) -> Option<&'a str> {
-    let out_idx = *merged_index.get(&key)?;
-    // Every value in `merged_index` is at or above `merged_base` by
-    // construction, and `link` is reachable from arbitrary caller-supplied
-    // bytes, so the invariant is enforced here rather than trusted.
-    let slot = usize::try_from(out_idx.checked_sub(merged_base)?).ok()?;
-    merged.get(slot).and_then(|m| m.name.as_deref())
+    output_names.get(merged_index.get(&key)?).copied()
 }
 
 /// The `inference.spec_funcs` / `inference.hspecs` key an external's
@@ -2578,7 +2776,8 @@ fn external_spec_warning(
 }
 
 /// Whether the merge folded at least one body in from the external at
-/// `ext_idx`.
+/// `ext_idx`. Any key of an external shows it: a function is there only through
+/// some root's closure, and a root's body is always appended.
 fn contributes_a_body(ext_idx: usize, merged_index: &BTreeMap<(usize, u32), u32>) -> bool {
     merged_index.keys().any(|(idx, _)| *idx == ext_idx)
 }
@@ -2634,7 +2833,7 @@ fn applicable_carriers(named: &[u32], spec_funcs: &BTreeSet<u32>) -> Vec<u32> {
 /// Two ordering facts this relies on, both established by its caller:
 ///
 /// * it runs **after** the anonymous-name fallback, because
-///   [`merged_output_symbol`] reads final `MergedFunc::name` values;
+///   [`merged_output_symbol`] reads the output's final names;
 /// * it runs **before** the post-merge obligation check, because the symbols it
 ///   returns must be in that check's input.
 ///
@@ -2644,13 +2843,13 @@ fn applicable_carriers(named: &[u32], spec_funcs: &BTreeSet<u32>) -> Vec<u32> {
 /// function the name section records under it); the ambiguity is a property of a
 /// human-written obligation naming an export field. An adopted symbol has no
 /// such gap: it is not written by anyone, it is produced by
-/// [`merged_output_symbol`] from the exact `MergedFunc::name` the section will
-/// carry, so its intended referent *is* its resolvable referent by construction.
-/// Recording a contested alias for it would add a second carrier to a symbol
-/// that names exactly one body, rejecting a link the translator resolves
-/// correctly. What genuinely is dangerous — two merged bodies carrying one
-/// name-section string — is caught anyway, because the post-merge check counts
-/// every name-section entry matching the symbol.
+/// [`merged_output_symbol`] from the exact name the section will carry, so its
+/// intended referent *is* its resolvable referent by construction. Recording a
+/// contested alias for it would add a second carrier to a symbol that names
+/// exactly one body, rejecting a link the translator resolves correctly. What
+/// genuinely is dangerous — two merged bodies carrying one name-section string
+/// — is caught anyway, because the post-merge check counts every name-section
+/// entry matching the symbol.
 ///
 /// Entries are partitioned by kind **first**, and the key is computed only if a
 /// universal entry survives. Doing it the other way round would let a
@@ -2668,9 +2867,8 @@ fn applicable_carriers(named: &[u32], spec_funcs: &BTreeSet<u32>) -> Vec<u32> {
 fn adopt_external_specs(
     main: &ParsedModule,
     externals: &[ParsedModule],
-    merged: &[MergedFunc],
+    output_names: &BTreeMap<u32, &str>,
     merged_index: &BTreeMap<(usize, u32), u32>,
-    merged_base: u32,
     carried: &BTreeSet<&str>,
 ) -> Result<AdoptedSpecs, LinkError> {
     let mut claimed: BTreeSet<&str> = BTreeSet::new();
@@ -2830,7 +3028,7 @@ fn adopt_external_specs(
                     });
                 };
                 let Some(output) =
-                    merged_output_symbol(merged, merged_index, merged_base, (ext_idx, src_idx))
+                    merged_output_symbol(output_names, merged_index, (ext_idx, src_idx))
                 else {
                     return Err(LinkError::AdoptedObligationUnmergedSymbol {
                         module: module.to_string(),
@@ -2995,17 +3193,18 @@ fn map_val_type(ty: &inf_wasmparser::ValType) -> Result<EncValType, LinkError> {
 /// - A closure that **grows** memory needs a maximum above the minimum, checked
 ///   against the final memory: a later module raising the minimum to the
 ///   maximum pins it just as surely as an earlier one.
-/// - An external whose closure **never touches memory** contributes nothing,
-///   whatever its module declares. Its memory section describes the machine it
-///   was compiled for, not one the merged output has to provide; see
-///   [`MemoryReconciler::fold`] for why dropping it is unobservable.
+/// - An external whose closure **neither touches memory nor moves the stack
+///   pointer** contributes nothing, whatever its module declares. Its memory
+///   section describes the machine it was compiled for, not one the merged
+///   output has to provide; see [`MemoryReconciler::fold`] for why dropping it
+///   is unobservable.
 /// - A closure that addresses memory when neither its module nor main declares
 ///   one has nothing to address, and is rejected (the guard, part C).
 struct MemoryReconciler {
     /// The main module's memory. When present, its maximum governs the output.
     main: Option<EncMemoryType>,
-    /// The declared memory of every external whose closure addresses memory, one
-    /// record per satisfied import.
+    /// The declared memory of every external whose closure needs one, one record
+    /// per satisfied import.
     contributions: Vec<Contribution>,
     /// The `(field, module, grows)` of every import whose closure addresses
     /// memory although its module declares none. Ordered, so the one the guard
@@ -3076,10 +3275,10 @@ impl MemoryReconciler {
 
     /// Records one satisfied import's memory and memory effects.
     ///
-    /// `uses_memory`/`uses_memory_grow` are the import closure's effects.
-    /// `uses_memory` decides whether this external's own declaration contributes
-    /// to the reconciled result at all; `uses_memory_grow` decides whether the
-    /// result must admit growth. The two are not independent: every operator
+    /// `needs_memory` says whether the import's closure touches memory or moves the
+    /// stack pointer, and decides whether this external's own declaration
+    /// contributes to the reconciled result at all; `uses_memory_grow` decides
+    /// whether the result must admit growth. The two are not independent: every operator
     /// that grows memory also uses it, so no growing closure goes unrecorded.
     ///
     /// Nothing is checked against the other imports here; that waits for
@@ -3087,7 +3286,7 @@ impl MemoryReconciler {
     fn fold(
         &mut self,
         ext_mem: Option<&inf_wasmparser::MemoryType>,
-        uses_memory: bool,
+        needs_memory: bool,
         uses_memory_grow: bool,
         module: &str,
         field: &str,
@@ -3103,8 +3302,8 @@ impl MemoryReconciler {
             reject_unsupported_memory_shape(ext_mem, field)?;
         }
 
-        // Record the external's declared limits only when its closure actually
-        // addresses memory. A module's memory section describes the machine
+        // Record the external's declared limits only when its closure needs a
+        // memory. A module's memory section describes the machine
         // *that module* was built for; it becomes a fact about the merged
         // output only if some merged body reads it. Folding it in
         // unconditionally let a pure function impose its module's page count
@@ -3115,10 +3314,10 @@ impl MemoryReconciler {
         //
         // Dropping it is unobservable, on three facts that must hold together:
         //
-        // - `uses_memory` is *closure-scoped*. `closure::compute` accumulates
-        //   it in `scan_body` over exactly the functions it returns in
-        //   `local_func_indices` — the same set the merge copies below — so
-        //   `false` means no body that reaches the output contains a memory
+        // - `needs_memory` is *closure-scoped*. `closure::compute` accumulates
+        //   the memory effect in `scan_body` over exactly the functions it
+        //   returns in `local_func_indices` — the same set the merge copies
+        //   below — so `false` means no body that reaches the output contains a memory
         //   operator. This is the argument `tier` already relies on to drop an
         //   external's globals and tables.
         // - Every operator family that reaches linear memory sets it:
@@ -3129,14 +3328,14 @@ impl MemoryReconciler {
         //   when they are in fact the operators that observe them most
         //   directly: `memory.size` returns the reconciled minimum, and
         //   `memory.grow` is answered by the reconciled maximum. Both count as
-        //   use, and both are excluded here when `uses_memory` is false.
+        //   use, and both are excluded here when `needs_memory` is false.
         //   Anything outside the allow-list is rejected before it could reach
         //   a body, so no unlisted operator can address memory silently.
         // - No dropped memory is written behind the closure's back at
         //   instantiation: `tier::classify` runs before this fold and rejects
         //   any external declaring a data segment, so an external reaching
         //   here has none to initialize the memory being dropped.
-        if !uses_memory {
+        if !needs_memory {
             return Ok(());
         }
         match ext_mem {
@@ -4678,9 +4877,9 @@ mod tests {
         assert_eq!(spec_name_problem("mathlib_DoubleSpec"), None);
     }
 
-    /// The `name` section is one field, `MergedFunc::name`, written by the plan
-    /// and read by the encoder. The adoption rewrite must read that same field,
-    /// so a symbol an adopted obligation is pointed at cannot drift from the
+    /// The `name` section is one listing, `name_section_entries`, which the
+    /// encoder writes out. The adoption rewrite must read that same listing, so
+    /// a symbol an adopted obligation is pointed at cannot drift from the
     /// symbol the section records. All three producers are covered: a canonical
     /// root, a marked inner callee, and the index-derived fallback.
     #[test]
@@ -4706,12 +4905,12 @@ mod tests {
                 name: Some(inference_fn_key::merged_name::anonymous("crypto", 2)),
             },
         ];
-        let merged_base = 0;
         let merged_index: BTreeMap<(usize, u32), u32> = [((0, 4), 0), ((0, 5), 1), ((1, 2), 2)]
             .into_iter()
             .collect();
 
-        let section = name_section_entries(&main, merged_base, &merged);
+        let section = name_section_entries(&main, 0, &merged);
+        let output_names: BTreeMap<u32, &str> = section.iter().copied().collect();
         for (key, out_idx) in &merged_index {
             let recorded = section
                 .iter()
@@ -4719,7 +4918,7 @@ mod tests {
                 .map(|(_, name)| *name)
                 .expect("every merged body is named by the time this runs");
             assert_eq!(
-                merged_output_symbol(&merged, &merged_index, merged_base, *key),
+                merged_output_symbol(&output_names, &merged_index, *key),
                 Some(recorded),
                 "the lookup must agree with the section for {key:?}"
             );
@@ -4727,33 +4926,26 @@ mod tests {
     }
 
     /// `None` means the key names no merged body, never a merged body with no
-    /// name — which is the single fault the adoption call site reports. The
-    /// below-base key additionally exercises the guard that keeps an index the
-    /// caller supplied from underflowing into a wrong slot.
+    /// name — which is the single fault the adoption call site reports. The key
+    /// at an index the listing leaves out must not pick up another entry.
     #[test]
     fn merged_output_symbol_is_none_for_a_key_outside_the_merge() {
-        let merged = vec![MergedFunc {
-            external_idx: 0,
-            source_func_idx: 4,
-            out_type_idx: 0,
-            name: Some(inference_fn_key::merged_name::root("mathlib", "double")),
-        }];
-        let merged_base = 7;
+        let output_names: BTreeMap<u32, &str> = [(7, "mathlib::double")].into_iter().collect();
         let merged_index: BTreeMap<(usize, u32), u32> =
             [((0, 4), 7), ((0, 9), 3)].into_iter().collect();
 
         assert_eq!(
-            merged_output_symbol(&merged, &merged_index, merged_base, (0, 3)),
+            merged_output_symbol(&output_names, &merged_index, (0, 3)),
             None,
             "a key the merge folded nothing in for names no body"
         );
         assert_eq!(
-            merged_output_symbol(&merged, &merged_index, merged_base, (0, 9)),
+            merged_output_symbol(&output_names, &merged_index, (0, 9)),
             None,
-            "an output index below the merged base cannot address a merged slot"
+            "an output index the listing does not hold has no name"
         );
         assert_eq!(
-            merged_output_symbol(&merged, &merged_index, merged_base, (0, 4)),
+            merged_output_symbol(&output_names, &merged_index, (0, 4)),
             Some("mathlib::double")
         );
     }
@@ -4840,5 +5032,68 @@ mod tests {
         );
         assert_eq!(adopted_spec_key("a::b", "S"), "a_b_S");
         assert_eq!(adopted_spec_key("a::b::c", "S"), "a_b_c_S");
+    }
+
+    /// Every pairing of what a program and a library say about their functions,
+    /// with a routine they share. An input that lost its list marks what it
+    /// brought, the shared routine only when the other one lost its list too.
+    #[test]
+    fn a_shared_routine_is_marked_on_the_word_of_an_exact_input_or_of_none() {
+        use FuncList::{Exact, Opaque};
+        let module = |wat: &str| wat::parse_str(wat).expect("valid WAT");
+        let routine = "(func $__inf_x (param i32) (result i32) local.get 0)";
+        // `run` is function 1 of the program and 0 of the output, its routine 2
+        // and 1, and the library's `f` is appended at 2.
+        let mut main = ParsedModule::parse(&module(&format!(
+            "(module (import \"a\" \"f\" (func $f (param i32) (result i32)))
+               (func $run (param i32) (result i32) local.get 0 call $f call $__inf_x)
+               {routine})"
+        )))
+        .expect("parses");
+        let library = module(&format!(
+            "(module (func $f (export \"f\") (param i32) (result i32) local.get 0 call $__inf_x)
+               {routine})"
+        ));
+        let mut library = ParsedModule::parse_external(&library, "a", false).expect("parses");
+        // Whether each entry is on the library's word, and whether that is opaque.
+        let program = |opaque| (false, opaque);
+        let external = |opaque| (true, opaque);
+        for (of_main, of_library, expected) in [
+            (None, None, vec![]),
+            (None, Some(Opaque), vec![(2, external(true))]),
+            (None, Some(Exact(vec![1])), vec![(1, external(false))]),
+            (Some(Exact(vec![1])), Some(Opaque), vec![(0, program(false)), (2, external(true))]),
+            (
+                Some(Exact(vec![2])),
+                Some(Exact(vec![0, 1])),
+                vec![(1, program(false)), (2, external(false))],
+            ),
+            (Some(Opaque), None, vec![(0, program(true))]),
+            (Some(Opaque), Some(Exact(vec![0])), vec![(0, program(true)), (2, external(false))]),
+            (Some(Opaque), Some(Exact(vec![1])), vec![(0, program(true)), (1, external(false))]),
+            (
+                Some(Opaque),
+                Some(Opaque),
+                vec![(0, program(true)), (1, program(true)), (2, external(true))],
+            ),
+        ] {
+            let what = format!("{of_main:?} and {of_library:?}");
+            (main.checked, main.bounds_elided) = (of_main.clone(), of_main);
+            (library.checked, library.bounds_elided) = (of_library.clone(), of_library);
+            let externals = std::slice::from_ref(&library);
+            let plan = Plan::build(&main, externals, None, &LinkOptions::default()).expect("links");
+            for list in [
+                plan.merged_guards(&main, externals),
+                plan.merged_elided_bounds(&main, externals),
+            ] {
+                let entries: Vec<(u32, (bool, bool))> = list
+                    .expect("every index maps")
+                    .all
+                    .into_iter()
+                    .map(|(out, origin)| (out, (origin.external.is_some(), origin.opaque)))
+                    .collect();
+                assert_eq!(entries, expected, "{what}");
+            }
+        }
     }
 }

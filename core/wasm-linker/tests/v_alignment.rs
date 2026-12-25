@@ -85,6 +85,7 @@
 use inference_wasm_linker::link as raw_link;
 use inference_wasm_to_v_translator::wasm_parser::translate_bytes;
 use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Assembles a `.wasm` binary from WAT source, panicking with the WAT on error.
@@ -976,6 +977,7 @@ fn link_adopting(
         None,
         &inference_wasm_linker::LinkOptions {
             external_specs: inference_wasm_linker::ExternalSpecPolicy::Adopt,
+            entry_stack_reserves: BTreeMap::new(),
         },
     )
     .map(|out| out.wasm)

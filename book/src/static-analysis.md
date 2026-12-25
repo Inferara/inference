@@ -719,10 +719,12 @@ suggestion can over-ask but never under-ask. A058 is anchored at the first
 constant that no longer fits, in the file that declares it, and names the
 largest constants by the path the entry file would use for them.
 
-What lies outside these rules is not a static allocation: the bytes a host
-writes into memory for an exported function's compound parameters, and the
-stores an admitted Tier-B external makes through a pointer it is handed (see
-[The WASM Linker](the-wasm-linker.md)). Neither is allocated by the program.
+What lies outside these rules is not allocated by the program's own source: the
+bytes a host writes into memory for an exported function's compound parameters,
+the stores an admitted Tier-B external makes through a pointer it is handed, and
+the stack frames of a linked library's functions. A036 cannot see those frames.
+The linker measures them instead, and refuses a program whose deepest call chain
+no longer fits its stack (see [The WASM Linker](the-wasm-linker.md)).
 
 ### Advisory rules
 

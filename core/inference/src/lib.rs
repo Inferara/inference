@@ -345,10 +345,11 @@ pub use inference_wasm_to_v_translator::errors::{
     InvalidIdentifierReason, ReservedNameOwner, WasmToVError,
 };
 
-/// Re-export of the static-merge linker's error type so downstream consumers
-/// can match on link failures (e.g. an unsatisfied import or a Tier-C module)
-/// without taking a direct dependency on `inference-wasm-linker`.
-pub use inference_wasm_linker::LinkError;
+/// Re-export of the static-merge linker's error type, with the types its
+/// variants carry, so downstream consumers can match on link failures (e.g. an
+/// unsatisfied import or a Tier-C module) without taking a direct dependency on
+/// `inference-wasm-linker`.
+pub use inference_wasm_linker::{FrameRefusal, LinkError, ProgramStackProblem, StackCharge};
 
 /// Re-export of the static-merge linker's success types, so a consumer of
 /// [`link_with_warnings`] can name and match on what it returns without taking a
@@ -834,7 +835,8 @@ pub fn codegen(
 /// * `Some(list)` — **checked.** Every satisfied import is held to the write set
 ///   `list` declares for it, and a merged closure that may store through a
 ///   parameter no entry declares `mut` fails the link. An import `list` does not
-///   mention is held to writing nothing, never exempted.
+///   mention is held to writing nothing outside its own stack frames, never
+///   exempted.
 ///
 /// The compiler driver supplies `Some(..)` for every program it compiles from
 /// Inference source, with one entry per bound import, so the check is on
@@ -845,8 +847,13 @@ pub fn codegen(
 /// Returns an error if any module fails to parse, an import is left unsatisfied
 /// by the supplied externals, or a merged function falls into the unsupported
 /// Tier C — its module declares a data or element segment, or its closure names
-/// the table space. In the checked mode it additionally fails when a merged
-/// closure may store through a parameter the declaration did not declare `mut`
+/// the table space or addresses memory in a way neither the caller nor a stack
+/// frame accounts for. A library with stack frames additionally fails when the
+/// linker cannot show that they stay clear of the program's
+/// ([`LinkError::LibraryFrameRefused`], [`LinkError::ProgramStackUnsupported`]) or
+/// that the stack is deep enough ([`LinkError::StackBudgetExceeded`],
+/// [`LinkError::StackUnbounded`]). In the checked mode it additionally fails
+/// when a merged closure may store through a parameter the declaration did not declare `mut`
 /// ([`LinkError::UndeclaredExternWrite`]), when no contract entry describes a
 /// storing import at all ([`LinkError::UndescribedExternWrite`]), or when
 /// `contracts` holds two entries for one `(module, field)`
@@ -862,7 +869,8 @@ pub fn codegen(
 /// external's globals are merged into the output above main's with its accessors
 /// remapped, an admission kept sound by address provenance tagging a
 /// global-derived value `NotParam`, so a closure that computes a memory address
-/// through a global is still rejected. That admission is what makes a real
+/// through a global is still rejected, unless the global is the stack pointer it
+/// shares with the program. That admission is what makes a real
 /// toolchain artifact linkable when its closure genuinely reads or writes a
 /// module global — a counter, a mode flag, a seed — and not only when its leaf
 /// functions leave lld's `__stack_pointer` untouched.
