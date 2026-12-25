@@ -9,7 +9,7 @@ that consumes the generated `.v` files.
 
 The consumer is wasm-verifier (a private Inferara repository; this
 document is the authoritative, in-repo statement of the contract —
-verified against wasm-verifier commit `b94b791`, and the vendored
+verified against wasm-verifier commit `ba405bf`, and the vendored
 signature stub in `rocq-stub/` type-checks the emittable subset of it
 locally), built on **vanilla WasmCert-Coq v2.2.0** at commit `0fd83fa`
 — not the `WasmCert-Coq-Essence` fork this crate previously targeted.
@@ -80,18 +80,20 @@ collapsed:
    other raw byte may be spliced into or rewritten in the proof companion.
 
 Inference pins the independent companions, manifest, discharger, and Docker
-adapters at wasm-verifier `b94b7916eebe35d688fad8173c3eac6a4e8195d8`. That
+adapters at wasm-verifier `ba405bf6b8444be6394fcce49a61bd52acb09754`. That
 revision certifies all ten cases: twenty-three proved endpoints and the false
 fixture's refuted one. It holds [the 128-bit vocabulary](#the-128-bit-vocabulary),
 its discharge lemmas and the specifications of the four synthesized 128-bit
 routines, and `wide-fast-path` is the first selected case whose obligations
-are over 128-bit integers. That case reached the pinned revision through the
-same A -> B -> C round `linked-extern`, `overflow`, `unique-blocks` and
-`unique-reach` took before it: this repository published the artifact first
-(A), the verifier proved it against those exact bytes and admitted it to its
-manifest (B), and the pin move to that revision is the C that lets the
-configured lane require the ten-case marker and pass it. Nothing certified
-twenty-three endpoints before that move. Absence of the configured executable
+are over 128-bit integers. A case reaches the pinned revision through an
+A -> B -> C round, as `linked-extern`, `overflow`, `unique-blocks`,
+`unique-reach` and `wide-fast-path` did: this repository publishes the
+artifact first (A), the verifier proves it against those exact bytes and
+admits it to its manifest (B), and the pin move to that revision is the C that
+lets the configured lane require the case and pass it. A change to the bytes
+of a selected artifact takes the same round again: `spec_wide_fast_path.v`
+holds the whole body of `__inf_divmod128_u`, so changing that routine is such
+a change. Absence of the configured executable
 is reported as `Selected-artifact dischargeability: SKIPPED`, never as proof
 success.
 
@@ -1226,7 +1228,11 @@ one of the program's own symbols passes.
 Two producers write those strings into **one** name section, and an
 obligation may name either. They are held apart by a character the
 Inference identifier grammar cannot produce, so no program can be written
-whose own function answers for a linked body or the reverse:
+whose own function answers for a linked body or the reverse. (A [128-bit
+routine](#synthesized-128-bit-routines) taken from a library may keep a name
+without that character. Code generation writes no obligation that applies a
+routine and refuses a program function named with its prefix, and the linker
+leaves no library's routine under a name the program's obligations apply.)
 
 - **compiled from source** — `FnKey::name_section_symbol`, the
   function's file-qualified name over the alphabet `[A-Za-z0-9_.]`
@@ -1897,10 +1903,11 @@ program's own, since the public `link` entry point accepts main bytes
 that never went through code generation
 (`LinkError::CheckedGuardUnderReachabilitySpec`, whose message says which
 case it fired on). The two phases do not double-report: a library's
-closure that reached back into the program's imports is already refused
-as needing a relocatable build, so a path from a specification to a
-guarded main body lies wholly inside the program, where `P018` has
-already walked it.
+closure that reaches the library's own imports is already refused, and the
+one function of the program a library may call is a shared 128-bit routine,
+which calls nothing and is never guarded. So a path from a specification to a
+guarded main body lies wholly inside the program, where `P018` has already
+walked it.
 
 Which merged bodies trap is read off the `inference.checked` custom
 section each input carries. That section is the **only** carrier of the
@@ -1912,7 +1919,9 @@ carries an Inference-emitted overflow guard, which is exactly true of a
 module any other toolchain produced. Its second wire form says that some
 function of the module traps and that which ones can no longer be told —
 what `infs` writes over an artifact a post-build optimizer has just
-renumbered — and the linker reads that as every function of that module.
+renumbered — and the linker reads that as every function of that module, bar
+a shared [128-bit routine](#synthesized-128-bit-routines) that another module
+brings too and does answer for.
 
 Because the walk has to start somewhere, an `exists`/`unique` obligation
 whose own symbol resolves to no function of the merged module is a hard
@@ -2169,10 +2178,23 @@ A module that applies `*`, `/` or `%` to a `u128` or `i128` carries the routine
 that implements it, after every function derived from the source:
 `__inf_mul128_u`, `__inf_mul128_s`, `__inf_divmod128_u`, `__inf_divmod128_s`,
 in that order, each only when used. In the `.v` they are ordinary
-`module_func` definitions named `f_inf_mul128_u` and so on, listed last in
-`mod_funcs`.
+`module_func` definitions named `f_inf_mul128_u` and so on. In a module that
+is not linked they are listed last in `mod_funcs`.
 
-A routine's locals and instructions are the same in every module: it uses its
+A linked module keeps one copy of each. The linker drops a library's routine when
+its name, signature and body bytes equal those of a copy the module already has,
+the program's own or an earlier library's, and the library's functions call that
+copy. So a routine the program brings comes before the merged bodies, one that only
+a library brings sits among them, and either way the definition is
+`f_inf_mul128_u`. A library whose routine has another body, because another
+version of the compiler built it, keeps its own, under the library's name when the
+bare one is taken: `mathlib_inf_mul128_u`. The specifications below say nothing
+about such a body, and it has the bare name when the program brings no copy and
+that library's comes first. So the name alone does not show that a definition is
+the body they read; the body does.
+
+A routine's locals and instructions are the same in every module this compiler
+produces: it uses its
 own locals only, and holds no call, no global access and no function index.
 Only its `modfunc_type` index varies, with the module's type section. That is
 what lets a proof about a routine be written once.
@@ -2205,7 +2227,11 @@ every global unchanged; when the divisor is not zero it stores the quotient at
 routine, whose `MIN / -1` quotient is the wrapped `MIN` with remainder `0`.
 Nothing is stated about the stored words when the divisor is zero. The
 statements take the two remainder locals at zero, as a call leaves every
-declared local: both bodies read them before writing them. The bodies are
+declared local: the division by a one-word divisor never writes the high one,
+and the loop reads it before writing it. The word-level
+algorithm behind the statements is in `theories/WideDivDigits.v`, division by
+one word, and `theories/WideDivWords.v`, the 64-iteration loop a longer
+divisor takes and the choice between the two. The bodies are
 committed as `tests/test_data/rocq/wide_div_routines.v` and checked by
 `the_divide_routines_print_the_bodies_their_specifications_read`, and the
 same drift test holds them to the wasm-verifier definitions.
