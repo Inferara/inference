@@ -224,6 +224,27 @@ pub fn rewrite_default_build_for_stellar(
     ))
 }
 
+/// Builds `program` for `target` and links it with `library`, a default build
+/// bound as `module`, keeping the program's per-export descriptor.
+///
+/// The library is a default build because a target's rules about exports are for
+/// the artifact that runs there.
+///
+/// # Errors
+///
+/// Returns whichever build failed, or the linker's refusal.
+pub fn link_library_for_target(
+    program: &str,
+    module: &str,
+    library: &str,
+    target: Target,
+) -> anyhow::Result<(Vec<u8>, CodegenOutput)> {
+    let library = codegen_for_target(library, Target::Wasm32)?;
+    let output = codegen_for_target(program, target)?;
+    let linked = inference::link(output.wasm(), &[(module, library.wasm())], None)?;
+    Ok((linked, output))
+}
+
 /// Root of the opt-in golden family: modules the compiler produced with a
 /// post-MVP feature requested, so they are deliberately not Wasm 1.0.
 ///
