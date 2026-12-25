@@ -1172,6 +1172,11 @@ pub struct MemoryLayout {
     /// or the memory import's. Equal to `pages` unless the build asked for
     /// more, so by default the memory is fixed rather than growable.
     max_pages: u32,
+    /// Whether the build asked for `max_pages`. A requested maximum is a
+    /// constraint of the build's own even when it equals the size, so a
+    /// suggestion that grows the memory past it has to raise it too; an
+    /// unrequested one simply follows the size.
+    max_requested: bool,
     /// Size of the shadow-stack region in bytes, occupying `[0, stack_size)`.
     stack_size: u32,
     /// Whether the build asked for `stack_size`. A requested stack is kept as
@@ -1197,6 +1202,7 @@ impl Default for MemoryLayout {
         Self {
             pages: 1,
             max_pages: 1,
+            max_requested: false,
             stack_size: DEFAULT_STACK_SIZE,
             stack_requested: false,
             data_size: 0,
@@ -1260,6 +1266,7 @@ impl MemoryLayout {
         let layout = Self {
             pages,
             max_pages: max_pages.unwrap_or(pages),
+            max_requested: max_pages.is_some(),
             stack_size: stack_size.unwrap_or(defaults.stack_size),
             stack_requested: stack_size.is_some(),
             data_size: 0,
@@ -1299,6 +1306,14 @@ impl MemoryLayout {
     #[must_use]
     pub fn stack_size(self) -> u32 {
         self.stack_size
+    }
+
+    /// Whether the build asked for the maximum, rather than letting it follow
+    /// the size. A requested maximum stays a constraint when the memory has to
+    /// grow, even one that equals the size and so leaves the memory fixed.
+    #[must_use]
+    pub fn is_max_requested(self) -> bool {
+        self.max_requested
     }
 
     /// Whether the build asked for the stack size, rather than taking the
@@ -1426,10 +1441,13 @@ impl MemoryLayout {
     ///
     /// Only what has to change is set: the page count when the memory has to
     /// grow, the stack size when a default stack would not be enough or a
-    /// requested one is too small, and the maximum when a growable memory's cap
-    /// is below the new size. A fixed memory stays fixed. The import is left
-    /// unset even for an imported layout: no fit needs the memory to come from
-    /// somewhere else, so it is never part of the change. The answer is checked
+    /// requested one is too small, and the maximum when the build asked for one
+    /// and it is below the new size — a growable memory's cap, or a maximum
+    /// pinned to the size, which the build would otherwise refuse as below the
+    /// new size. A memory whose maximum was never asked for stays fixed, its
+    /// maximum following the size unstated. The import is left unset even for
+    /// an imported layout: no fit needs the memory to come from somewhere
+    /// else, so it is never part of the change. The answer is checked
     /// by [`Self::resolve`] and [`Self::with_static_data`] themselves, on the
     /// layout the build would have after following it, import included, so a
     /// suggestion is never a layout either would refuse.
@@ -1448,7 +1466,8 @@ impl MemoryLayout {
         let pages = u32::try_from(pages_needed.max(u64::from(self.pages))).ok()?;
         let request = MemoryRequest {
             pages: (pages > self.pages).then_some(pages),
-            max_pages: (self.is_growable() && pages > self.max_pages).then_some(pages),
+            max_pages: ((self.max_requested || self.is_growable()) && pages > self.max_pages)
+                .then_some(pages),
             stack_size: if keep_default_stack {
                 None
             } else {
@@ -1459,7 +1478,12 @@ impl MemoryLayout {
         };
         let effective = MemoryRequest {
             pages: Some(pages),
-            max_pages: Some(self.max_pages.max(pages)),
+            // The maximum the build would ask for after following the
+            // suggestion: the suggested one, else the one it already asked for,
+            // else none, which follows the size.
+            max_pages: request
+                .max_pages
+                .or(self.max_requested.then_some(self.max_pages)),
             stack_size: request
                 .stack_size
                 .or(self.stack_requested.then_some(self.stack_size)),
@@ -1497,6 +1521,8 @@ impl MemoryLayout {
         let Self {
             pages,
             max_pages,
+            // Whether the maximum was asked for changes no bound either.
+            max_requested: _,
             stack_size,
             stack_requested: _,
             data_size: _,
@@ -2314,13 +2340,25 @@ mod tests {
                 import: false
             })
         );
-        // A growable memory whose cap is below the new size raises the cap too.
-        let capped = growable(1, 1, 65_536).expect("fixed one page");
+        // A memory whose maximum was never asked for stays fixed: the maximum
+        // follows the size, unstated.
+        let fixed = requested(Some(1), None, None).expect("fixed one page");
         assert_eq!(
-            capped.request_to_fit(70_000, 0).map(|r| r.max_pages),
+            fixed.request_to_fit(70_000, 0).map(|r| r.max_pages),
             Some(None),
-            "a fixed memory stays fixed: the maximum follows the size"
+            "an unrequested maximum follows the size"
         );
+        // A maximum the build pinned to the size is a constraint: growing past
+        // it has to raise it, or the build refuses the suggestion (#532).
+        let pinned = growable(1, 1, 65_536).expect("one page, maximum pinned to one");
+        assert!(pinned.is_max_requested() && !pinned.is_growable());
+        assert_eq!(
+            pinned
+                .request_to_fit(70_000, 0)
+                .map(|r| (r.pages, r.max_pages)),
+            Some((Some(2), Some(2)))
+        );
+        // A growable memory whose cap is below the new size raises the cap too.
         let growable_two = growable(1, 2, 65_536).expect("growable to two");
         assert_eq!(
             growable_two
@@ -2981,12 +3019,13 @@ mod tests {
                 }),
             ),
             (
-                "a fixed memory stays fixed",
+                "a maximum pinned to the size is raised with it",
                 stated(1, 1, 65_536),
                 70_000,
                 0,
                 Some(MemoryRequest {
                     pages: Some(2),
+                    max_pages: Some(2),
                     stack_size: Some(70_000),
                     ..MemoryRequest::default()
                 }),
