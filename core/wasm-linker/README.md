@@ -638,6 +638,11 @@ past the declared type. The guard is sufficient, not necessary, so it can
 refuse a call that would in fact have stayed inside; it is placed in the body
 itself, so calls to that function from inside the library meet it too; and a
 body two imports share is guarded by the intersection of what each needs.
+An import whose closure calls a body guarded for another import needs no guard
+of its own and still traps where that call leaves the guard; the merge reports
+`LinkWarning::ContainmentGuardReached` for it, naming both imports and the
+condition. Calls and nested blocks open at once are bounded in total across the
+call chain, and a closure past the bound is refused, not analyzed.
 
 A guard can also cut off an access no region could hold. A walk declared over a
 bare address, `sum_n(p: i32, n: i32)`, has nothing to stay inside, but it

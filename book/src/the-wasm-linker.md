@@ -574,6 +574,17 @@ the body, so a call to that function from inside the library meets it as well.
 And a body two imports resolve to is guarded by the intersection of what each
 needs.
 
+The second property has a visible consequence. If the library also exports
+`big`, which checks its own index and then calls the guarded function, `big` is
+contained on its own terms and gets no guard, yet it traps wherever that inner
+call passes an argument outside the guard. The merge reports this as a
+`ContainmentGuardReached` warning naming `big`, the import whose body it calls,
+and the condition, so the trap is explained at link time.
+
+The analysis follows calls by walking the callee for each caller, and bounds
+the total of calls and nested blocks open at once. A closure past that bound is
+refused with `ExternEscapesDeclaredRegion` rather than analyzed.
+
 The guard is no wider than the proof needs in two common cases. A body that
 clamps its count, `n > 0 ? n : 0`, is proved separately for negative `n`, so
 the guard is `n <= 4` and a negative count still runs. And an access no region

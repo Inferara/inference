@@ -718,6 +718,9 @@ impl Plan {
         // was found for, which the warning names.
         let mut entry_guards: BTreeMap<(usize, u32), EntryGuard> = BTreeMap::new();
         let mut guarded_imports: Vec<(usize, u32, String, String)> = Vec::new();
+        // Every satisfied import with the functions of its closure, to find
+        // the ones that call into a body guarded for another import.
+        let mut import_closures: Vec<(usize, u32, String, String, Vec<u32>)> = Vec::new();
 
         // 3. For every satisfied import, compute its closure, classify the tier,
         //    and allocate output indices + output types for the whole closure.
@@ -776,8 +779,15 @@ impl Plan {
             if !guard.is_empty() {
                 let slot = entry_guards.entry((ext_idx, root)).or_default();
                 *slot = slot.intersect(&guard);
-                guarded_imports.push((ext_idx, root, logical_module.clone(), field.clone()));
             }
+            guarded_imports.push((ext_idx, root, logical_module.clone(), field.clone()));
+            import_closures.push((
+                ext_idx,
+                root,
+                logical_module.clone(),
+                field.clone(),
+                cl.local_func_indices.clone(),
+            ));
             external_contributes_globals[ext_idx] |= cl.effects.uses_globals;
 
             // Record this external's memory for the shared output memory: its
@@ -1099,22 +1109,56 @@ impl Plan {
         // stating the guard its body ends up carrying.
         guarded_imports.sort_by(|a, b| (&a.2, &a.3).cmp(&(&b.2, &b.3)));
         guarded_imports.dedup();
-        let guard_warnings: Vec<LinkWarning> = guarded_imports
-            .into_iter()
+        //
+        // Every import of a guarded body is named, including one whose own
+        // proof needed no guard: the body it resolves to carries the other
+        // import's all the same.
+        let names_of = |module: &str, field: &str| {
+            contracts
+                .and_then(|list| list.iter().find(|c| c.module == module && c.field == field))
+                .map(|c| c.param_names.clone())
+                .unwrap_or_default()
+        };
+        let mut guard_warnings: Vec<LinkWarning> = guarded_imports
+            .iter()
             .filter_map(|(ext_idx, root, module, field)| {
-                let conditions = entry_guards.get(&(ext_idx, root))?.params.clone();
-                let param_names = contracts
-                    .and_then(|list| list.iter().find(|c| c.module == module && c.field == field))
-                    .map(|c| c.param_names.clone())
-                    .unwrap_or_default();
+                let conditions = entry_guards.get(&(*ext_idx, *root))?.params.clone();
                 Some(LinkWarning::ContainmentGuardInserted {
-                    module,
-                    field,
+                    module: module.clone(),
+                    field: field.clone(),
                     conditions,
-                    param_names,
+                    param_names: names_of(module, field),
                 })
             })
             .collect();
+        // Then one per import whose closure calls a body guarded for another
+        // import: its own proof needed no such condition, and it meets the
+        // guard anyway. The guarded body is named by the least of its imports.
+        import_closures.sort_by(|a, b| (&a.2, &a.3).cmp(&(&b.2, &b.3)));
+        import_closures.dedup();
+        for (ext_idx, root, module, field, funcs) in &import_closures {
+            for (&(guarded_ext, guarded_root), guard) in &entry_guards {
+                if guarded_ext != *ext_idx
+                    || guarded_root == *root
+                    || !funcs.contains(&guarded_root)
+                {
+                    continue;
+                }
+                let Some((_, _, through_module, through)) = guarded_imports
+                    .iter()
+                    .find(|g| g.0 == guarded_ext && g.1 == guarded_root)
+                else {
+                    continue;
+                };
+                guard_warnings.push(LinkWarning::ContainmentGuardReached {
+                    module: module.clone(),
+                    field: field.clone(),
+                    through: through.clone(),
+                    conditions: guard.params.clone(),
+                    param_names: names_of(through_module, through),
+                });
+            }
+        }
 
         Ok(Plan {
             out_types,

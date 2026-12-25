@@ -1306,6 +1306,8 @@ struct Attempt<'m> {
     /// remembered as verified; the settled body is walked once more for that.
     settling: u32,
     call_stack: Vec<u32>,
+    /// Regions open right now, summed over the whole call stack.
+    nesting: usize,
     verified: std::collections::HashSet<(u32, Vec<Val>, Syms)>,
 }
 
@@ -1689,7 +1691,31 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
         }
     }
 
+    /// Walks one region. Every region open at once, across every activation
+    /// of the abstract inlining, is one frame of this recursion on the host
+    /// stack, so the limit is on their total and not on one function's own
+    /// nesting: thirty-two calls each a few hundred blocks deep would
+    /// otherwise overflow the stack of an ordinary thread.
     fn interpret(
+        &mut self,
+        start: usize,
+        end: usize,
+        entry: State,
+        depth: usize,
+    ) -> Flow<RegionResult> {
+        if self.attempt.nesting >= MAX_ANALYSIS_DEPTH {
+            return self.abort(
+                "the closure's calls and structured control flow nest too deeply to analyze"
+                    .to_string(),
+            );
+        }
+        self.attempt.nesting += 1;
+        let result = self.interpret_region(start, end, entry, depth);
+        self.attempt.nesting -= 1;
+        result
+    }
+
+    fn interpret_region(
         &mut self,
         start: usize,
         end: usize,
@@ -2817,6 +2843,7 @@ pub(crate) fn verify_containment(
                 hints: Vec::new(),
                 soft_hints: Vec::new(),
                 call_stack: Vec::new(),
+                nesting: 0,
                 verified: std::collections::HashSet::new(),
                 no_grant,
             };

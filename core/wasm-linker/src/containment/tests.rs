@@ -1453,3 +1453,49 @@ fn a_mask_or_modulus_that_wraps_is_reduced_first() {
         }
     }
 }
+
+#[test]
+fn a_deep_call_chain_of_deeply_nested_bodies_is_refused_not_overflowed() {
+    // Twenty-five functions, each two hundred blocks deep with its call at
+    // the bottom. Every block and every call is a frame of the analysis on
+    // the host stack, and this test runs on an ordinary test thread.
+    const FUNCS: usize = 25;
+    const BLOCKS: usize = 200;
+    let mut wat = String::from(r#"(module (memory (export "mem") 16)"#);
+    for f in 0..FUNCS {
+        let export = if f == 0 { r#"(export "f")"# } else { "" };
+        let innermost = if f + 1 < FUNCS {
+            format!("local.get 0 call {}", f + 1)
+        } else {
+            "local.get 0 i32.const -1 i32.store8".to_string()
+        };
+        wat.push_str(&format!(
+            "(func {export} (param i32) {} {innermost} {})",
+            "block ".repeat(BLOCKS),
+            "end ".repeat(BLOCKS),
+        ));
+    }
+    wat.push(')');
+    let reason = rejected(&wat, &[Some(16)]);
+    assert!(reason.contains("nest too deeply"), "{reason}");
+}
+
+#[test]
+fn a_call_chain_within_the_nesting_limit_is_still_followed() {
+    let mut wat = String::from(r#"(module (memory (export "mem") 16)"#);
+    for f in 0..8 {
+        let export = if f == 0 { r#"(export "f")"# } else { "" };
+        let innermost = if f < 7 {
+            format!("local.get 0 call {}", f + 1)
+        } else {
+            "local.get 0 i32.const -1 i32.store8".to_string()
+        };
+        wat.push_str(&format!(
+            "(func {export} (param i32) {} {innermost} {})",
+            "block ".repeat(20),
+            "end ".repeat(20),
+        ));
+    }
+    wat.push(')');
+    admitted(&wat, &[Some(16)], &EntryGuard::default());
+}

@@ -10214,4 +10214,113 @@ mod declared_regions {
              cannot tell which import a call came through"
         );
     }
+
+    #[test]
+    fn an_external_calling_a_guarded_sibling_is_named_in_a_warning_of_its_own() {
+        // `big` checks its index against sixteen elements and hands the store
+        // to `set`. Over a sixty-four byte array `big` is contained with no
+        // guard; `set`, imported over sixteen bytes, is guarded to `i <= 3`.
+        // The one merged `set` body serves both, so `big(p, 10)` traps there.
+        let lib = wasm(
+            r#"
+            (module
+              (type (;0;) (func (param i32 i32)))
+              (memory (;0;) 1)
+              (func (;0;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                i32.const 2
+                i32.shl
+                i32.add
+                i32.const -1
+                i32.store)
+              (func (;1;) (type 0) (param i32 i32)
+                local.get 1
+                i32.const 16
+                i32.lt_u
+                if
+                  local.get 0
+                  local.get 1
+                  call 0
+                end)
+              (export "set" (func 0))
+              (export "big" (func 1)))
+            "#,
+        );
+        let main = wasm(
+            r#"
+            (module
+              (type (;0;) (func (param i32 i32)))
+              (import "veclib" "set" (func (;0;) (type 0)))
+              (import "veclib" "big" (func (;1;) (type 0)))
+              (memory (;0;) 1 1)
+              (func (;2;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                call 1)
+              (func (;3;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                call 0)
+              (export "memory" (memory 0))
+              (export "run" (func 2))
+              (export "run_set" (func 3)))
+            "#,
+        );
+        let names = vec![Some("p".to_string()), Some("i".to_string())];
+        let conditions = vec![GuardedParam {
+            param: 1,
+            min: Some(0),
+            max: Some(3),
+        }];
+
+        // On its own `big` owes nothing: no guard, no warning, all sixteen
+        // indices store.
+        let alone = raw_link_with_warnings(
+            &main_calling("big"),
+            &[("veclib", &lib)],
+            Some(&[contract("big", 64)]),
+        )
+        .expect("big links alone");
+        assert_eq!(alone.warnings, vec![]);
+        assert_eq!(written(&alone.wasm, 256, 10), Some((296..300).collect()));
+
+        let contracts = [contract("set", 16), contract("big", 64)];
+        let out = raw_link_with_warnings(&main, &[("veclib", &lib)], Some(&contracts))
+            .expect("both imports link");
+        assert_valid(&out.wasm);
+        assert_eq!(
+            out.warnings,
+            vec![
+                LinkWarning::ContainmentGuardInserted {
+                    module: "veclib".to_string(),
+                    field: "set".to_string(),
+                    conditions: conditions.clone(),
+                    param_names: names.clone(),
+                },
+                LinkWarning::ContainmentGuardReached {
+                    module: "veclib".to_string(),
+                    field: "big".to_string(),
+                    through: "set".to_string(),
+                    conditions,
+                    param_names: names,
+                },
+            ],
+            "`big` meets a guard its own declaration does not explain, so it is named too"
+        );
+        let rendered = out.warnings[1].to_string();
+        assert!(
+            rendered.contains("`veclib::big`")
+                && rendered.contains("`veclib::set`")
+                && rendered.contains("0 <= `i` <= 3"),
+            "{rendered}"
+        );
+
+        assert_eq!(written(&out.wasm, 256, 3), Some((268..272).collect()));
+        assert_eq!(
+            written(&out.wasm, 256, 10),
+            None,
+            "this is the trap the second warning is about"
+        );
+    }
 }

@@ -941,6 +941,30 @@ pub enum LinkWarning {
         param_names: Vec<Option<String>>,
     },
 
+    /// A merged external calls, inside its own library, a function that the
+    /// merge guarded for another import, so it traps wherever that call
+    /// passes arguments outside the guard.
+    ///
+    /// The guard of [`Self::ContainmentGuardInserted`] sits at the entry of
+    /// the one merged body, and a library function calling that body meets it
+    /// like any caller. `big(p: [i32; 16], i)` that checks `i < 16` and then
+    /// calls `set(p, i)` is contained on its own terms and needs no guard,
+    /// yet with `set` also imported as `set(p: [i32; 4], i)` and guarded to
+    /// `i <= 3`, `big(p, 10)` traps. Nothing escapes; the warning exists
+    /// because this import's own declaration does not explain the trap.
+    ContainmentGuardReached {
+        /// Logical module the import was bound under.
+        module: String,
+        /// Export field the import names.
+        field: String,
+        /// The import whose guarded body this one's closure calls.
+        through: String,
+        /// The range that body enforces, ascending by parameter index.
+        conditions: Vec<GuardedParam>,
+        /// Declared parameter names of `through`, positionally.
+        param_names: Vec<Option<String>>,
+    },
+
     /// One or more linked libraries ship proof obligations of their own that
     /// this merge did not carry into the output.
     ///
@@ -1166,6 +1190,26 @@ impl fmt::Display for LinkWarning {
                      call with any other argument now traps before the body runs. This is the \
                      condition under which the merge proved containment, not a fault found in \
                      the library"
+                )
+            }
+            LinkWarning::ContainmentGuardReached {
+                module,
+                field,
+                through,
+                conditions,
+                param_names,
+            } => {
+                let rendered = conditions
+                    .iter()
+                    .map(|c| render_guarded_param(c, param_names))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                write!(
+                    f,
+                    "merged external `{module}::{field}` calls the body of `{module}::{through}`, \
+                     which the merge guards on entry to {rendered}: a call of `{field}` that \
+                     reaches it with any other argument traps there, although `{field}` stays \
+                     inside the memory its own declaration grants"
                 )
             }
             LinkWarning::ExternalSpecsDropped { modules } => {
