@@ -9100,6 +9100,27 @@ fn an_asserting_branch_holding_a_refused_if_is_not_p022() {
     );
 }
 
+/// The rule is about the `if`, not about the body around it: an empty `if`
+/// states nothing whether or not a real `assert` follows it, so it is refused
+/// there too and the author removes the `if`, not the claim.
+#[test]
+fn a_claimless_if_is_refused_even_when_an_assert_follows_it() {
+    let followed = err("spec R { fn f() exists { let x: i32 = @; if x > 0 { } assert(x == 1); } }");
+    assert_eq!(followed.matches("error[P022]").count(), 1, "{followed}");
+}
+
+/// What counts as asserting is structural, as it is for `P010`: any `assert`
+/// contributes a conjunct, a constant-true one included, so `assert(true)` in
+/// a branch keeps the `if`. Neither rule recognizes tautologies; telling a
+/// trivial claim from a real one is the proof's business, and a recognizer
+/// here would have to decide where triviality ends.
+#[test]
+fn a_constant_true_assert_counts_as_an_assert_as_it_does_for_p010() {
+    let _ = ok("spec S { fn f() forall { let x: i32 = @; \
+                exists { if x > 0 { assert(true); } else { } } } }");
+    let _ = ok("spec S { fn f() forall { assert(true); } }");
+}
+
 /// One asserting branch is enough: the disjunction then carries a claim the
 /// author wrote, and the other arm stays the bare guard it always was.
 #[test]
