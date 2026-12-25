@@ -276,7 +276,8 @@ A routine is named in the `name` section and nowhere else: it has no export, no
 shadow-stack frame, no entry in `frame_sizes` or `inference.checked`, and no source
 identity. A program function whose own name starts with `__inf_` is refused
 (`CodegenError::ReservedFunctionName`), in every mode, so no function shares a routine's
-name.
+name. When modules are linked, the static linker keeps one copy of each routine for all of
+them (see [Shared Routines](../../wasm-linker/README.md#shared-routines)).
 
 Each routine takes `(a.lo, a.hi, b.lo, b.hi, out: i32)`. The operands are lowered first,
 left then right, and the staging region's address is pushed last, so an operand that itself
@@ -304,10 +305,10 @@ asked for. `i128::MIN % -1` is `0` and does not trap.
 
 A routine uses its own locals only and contains no `unreachable`. Given an `out` address
 with 16 writable bytes for a product and 32 for a quotient and its remainder — which every
-call site provides from its own frame — no operand values make it trap: its two division
-instructions, one `i64.div_u` and one `i64.rem_u` on the one-word fast path, run only when
-the divisor is not zero. It terminates for every input: its one loop, which the fast path
-skips, runs exactly 128 times when it runs. Its body's bytes are the same in every module.
+call site provides from its own frame — no operand values make it trap: every `i64.div_u`
+and `i64.rem_u` runs only when the divisor's low word is not zero. It terminates for every
+input: its one loop, which every non-zero divisor below 2^64 skips, runs exactly 64 times
+when it runs. Its body's bytes are the same in every module.
 
 ## Drop Emission Rules
 
@@ -503,7 +504,7 @@ position supplies none.
 | `wasm_codegen_emit_self_copy_on_entry` | varies | `self` frame copy emitted for each method whose receiver was given a frame slot (a receiver the body assigns through, or one that escapes to an `external fn` declaring a `mut` parameter) |
 | `wasm_codegen_param_escapes_to_extern` | varies | A compound parameter or receiver reaches an argument of an `external fn` declaring a `mut` parameter, so the layout pass allocates it a frame slot |
 | `wasm_codegen_self_escapes_to_extern` | varies | That escaping parameter was an immutable `self` receiver |
-| `wasm_codegen_param_reaches_read_only_extern` | varies | A compound parameter or receiver reaches an `external fn` argument, but every declaration it reaches marks nothing `mut` — the link then admits only a merged body that stores nowhere, so no slot is allocated |
+| `wasm_codegen_param_reaches_read_only_extern` | varies | A compound parameter or receiver reaches an `external fn` argument, but every declaration it reaches marks nothing `mut` — the link then admits only a merged body that stores nowhere outside its own stack frames, so no slot is allocated |
 | `wasm_codegen_param_by_reference` | varies | A compound parameter or receiver is neither assigned through nor forwarded to an `external fn` that declares a `mut` parameter, so it gets no frame slot and no entry copy |
 | `wasm_codegen_emit_import_section` | 1+ | Import section emitted (fires whenever at least one bound `external fn` is present, or the layout imports its memory) |
 | `wasm_codegen_emit_extern_call` | 1+ | Extern call lowered to `call <import_idx>` (fires in `single_import_test`) |

@@ -34,20 +34,21 @@
 //! proven only by never being reached keeps its guard; it costs nothing at run
 //! time.
 //!
-//! A literal index is A037's (it folds and range-checks it) and a 64-bit index
-//! is A019's; neither is reported here. The bodies examined are the ones code
-//! generation lowers, since a `forall` body never runs.
+//! A literal index is A037's (it folds and range-checks it) and a 64- or 128-bit
+//! index is A019's; neither is reported here. The bodies examined are the ones
+//! code generation lowers, since a `forall` body never runs.
 
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{BlockId, ExprId, NodeId};
 use inference_ast::nodes::Expr;
+use inference_type_checker::ConstInt;
 use inference_type_checker::type_info::{NumberType, TypeInfoKind};
 use inference_type_checker::typed_context::TypedContext;
 use rustc_hash::FxHashSet;
 
 use crate::{
     errors::{AnalysisDiagnostic, LabeledDiagnostic},
-    range::{self, BodyRanges, IndexReach, Interval, TrackedNumber},
+    range::{self, BodyRanges, IndexReach, Interval},
     walker,
 };
 
@@ -161,12 +162,12 @@ fn for_each_verdict(ctx: &TypedContext, f: &mut dyn FnMut(&[String], &CoveredAcc
 }
 
 /// An array access this rule covers: its index is neither a bare literal
-/// (A037's) nor 64-bit (A019's), and its array has a length the type checker
-/// accepted.
+/// (A037's) nor 64- or 128-bit (A019's), and its array has a length the type
+/// checker accepted.
 struct CoveredAccess {
     node: ExprId,
     index: ExprId,
-    number: TrackedNumber,
+    number: NumberType,
     length: u32,
 }
 
@@ -219,8 +220,7 @@ fn covered_access(ctx: &TypedContext, node: ExprId) -> Option<CoveredAccess> {
     Some(CoveredAccess {
         node,
         index: *index,
-        number: TrackedNumber::new(number)
-            .expect("every index type A019 lets through fits an Interval"),
+        number,
         length,
     })
 }
@@ -233,7 +233,7 @@ fn verdict(ranges: &BodyRanges, access: &CoveredAccess) -> Verdict {
         Some(IndexReach::Within(range)) => *range,
         None => Interval::of_type(access.number),
     };
-    if range.lo >= 0 && range.hi < i128::from(access.length) {
+    if range.lo >= ConstInt::ZERO && range.hi < ConstInt::from(access.length) {
         Verdict::InBounds
     } else {
         Verdict::Unproven(range)
@@ -243,12 +243,17 @@ fn verdict(ranges: &BodyRanges, access: &CoveredAccess) -> Verdict {
 /// The diagnostic for `access`, whose index the analysis bounded only to
 /// `range`.
 fn unproven(arena: &AstArena, access: &CoveredAccess, range: Interval) -> AnalysisDiagnostic {
+    let reported = |bound: ConstInt| {
+        bound
+            .to_i128()
+            .expect("an index type A019 lets through is at most 32 bits wide")
+    };
     AnalysisDiagnostic::ArrayIndexNotProvenInBounds {
         index: local_name(arena, access.index),
-        number: access.number.number(),
+        number: access.number,
         length: access.length,
-        lo: range.lo,
-        hi: range.hi,
+        lo: reported(range.lo),
+        hi: reported(range.hi),
         location: arena[access.node].location,
     }
 }

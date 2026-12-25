@@ -591,8 +591,9 @@ Aligned: (12 + 15) & ~15 = 16 bytes
 The declaration is what makes the second clause decidable. `mut` on an `external fn` parameter
 declares that the foreign body may store through the address that parameter denotes, and the
 linker checks the merged bytes against that declaration; a declaration marking nothing `mut`
-declares the empty write set, and the link then requires the merged body to record no store at
-all. Reaching such an external therefore cannot disturb anything, and the copy is dropped.
+declares the empty write set, and the link then requires the merged body to record no store
+outside its own stack frames. Those lie below everything the caller passes a pointer to, so
+reaching such an external cannot disturb any of it, and the copy is dropped.
 
 The classification is whole-declaration, not per-argument-position. The link proves which
 declared parameter a store's *address derives from*, never which bytes it reaches, so a body
