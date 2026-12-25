@@ -9,10 +9,14 @@
 //!
 //! The two halves are held apart by a character the Inference identifier
 //! grammar cannot produce: a compiled function's symbol joins identifiers with
-//! `.` only, and every merged body's name carries `::`. Within the merged half a
+//! `.` only, and a merged body's name carries `::`. Within the merged half a
 //! second mark separates a root — named after the export field an `external fn`
 //! declaration binds — from a private callee, whose debug name comes from a
 //! foreign module and is unconstrained.
+//!
+//! One kind of merged body goes without the `::`: a library's copy of a 128-bit
+//! arithmetic routine keeps its bare `__inf_` name when no other function has
+//! it. That prefix is reserved, so no function of the program is named with it.
 //!
 //! Every test here asserts on **which function** an obligation applies, not on
 //! the translation succeeding. A symbol that resolves to the wrong body still

@@ -980,10 +980,10 @@ struct ExternCallScope<'a> {
 /// outside `a`'s region entirely, so a position-wise rule would hand `b`'s
 /// caller storage to a body free to land in it. Only the empty write set
 /// closes without a containment premise: a declaration marking nothing `mut`
-/// links only if the merged body records no store at all, and a body that
-/// never stores cannot disturb anything a caller elided. Lifting this to the
-/// mixed declaration needs a containment analysis the linker does not have
-/// (#420).
+/// links only if the merged body records no store outside its own stack
+/// frames, and those lie below the stack pointer the caller calls with, where
+/// nothing it elided a copy of can be. Lifting this to the mixed declaration
+/// needs a containment analysis the linker does not have (#420).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ExternReach {
     /// No call to a bound `external fn` takes an argument rooted at the
@@ -3880,8 +3880,8 @@ impl Compiler {
     /// entry copy in [`Self::compute_frame_layout`], redirecting the foreign
     /// stores into it. [`ExternReach::ReadOnly`] does not: every declaration the
     /// parameter reaches marks no parameter `mut`, which the linker admits only
-    /// for a merged body that records no store anywhere, so the copy would be
-    /// unobservable.
+    /// for a merged body that records no store outside its own stack frames, so the
+    /// copy would be unobservable.
     ///
     /// The scan is deliberately type-blind about the *argument*: any argument
     /// whose root is `param_name` counts, whether or not that argument is
@@ -4126,8 +4126,8 @@ impl Compiler {
     ///
     /// The declaration is what makes the second clause decidable here. Reaching
     /// an external is not by itself a write: a declaration marking nothing `mut`
-    /// links only against a merged body that records no store at all, so nothing
-    /// it is handed can be disturbed. Reaching one that marks *any* parameter
+    /// links only against a merged body that records no store outside its own stack
+    /// frames, so nothing it is handed can be disturbed. Reaching one that marks *any* parameter
     /// `mut` keeps the copy for *every* parameter it is handed — see
     /// [`ExternReach`] for why the position the argument occupies cannot narrow
     /// that.
@@ -11315,8 +11315,9 @@ struct Pair {{
         ///
         /// That is a distinct answer from reaching nothing at all, and the
         /// distinction is the licence for the elision: the linker admits a body
-        /// for such a declaration only if the merged bytes record no store
-        /// anywhere, so there is nothing the receiver's caller could observe.
+        /// for such a declaration only if the merged bytes record no store outside
+        /// its own stack frames, so there is nothing the receiver's caller could
+        /// observe.
         #[test]
         fn receivers_reaching_only_read_only_declarations_are_read_only() {
             for body in [
@@ -11934,8 +11935,8 @@ fn forwards(mut h: Holder) -> i32 {
         /// This and the test above differ in one keyword, which is exactly the
         /// claim: it is the declaration, not the act of forwarding, that costs
         /// the caller a copy. A declaration with an empty write set links only
-        /// against a merged body that stores nowhere at all, so the elided
-        /// storage cannot be reached.
+        /// against a merged body that stores nowhere outside its own stack
+        /// frames, so the elided storage cannot be reached.
         #[test]
         fn parameters_forwarded_to_a_read_only_extern_are_by_reference() {
             let source = "\
