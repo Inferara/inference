@@ -1207,7 +1207,8 @@ impl<'a> SpecFnTranslator<'a> {
                 else_block,
             } => {
                 let (condition, then_block, else_block) = (*condition, *then_block, *else_block);
-                let guarded = self.t_if(condition, then_block, else_block, mode);
+                let location = self.arena[stmt_id].location;
+                let guarded = self.t_if(location, condition, then_block, else_block, mode);
                 self.t_structural(guarded, rest, mode)
             }
             Stmt::Block(block_id) => {
@@ -1753,8 +1754,13 @@ impl<'a> SpecFnTranslator<'a> {
     /// introduces are committed around the whole contribution rather than per
     /// arm. They stay inside what the caller's drain makes the consequent, which
     /// is why the guards need no draining here.
+    ///
+    /// An existential `if` whose arms both contribute nothing is refused
+    /// ([`PCode::P022`]): its disjunction would state only that the condition
+    /// has a value.
     fn t_if(
         &mut self,
+        location: Location,
         condition: ExprId,
         then_block: BlockId,
         else_block: Option<BlockId>,
@@ -1781,9 +1787,19 @@ impl<'a> SpecFnTranslator<'a> {
             // enclosing mode so a reachability branch keeps reading its choice
             // parameters.
             Mode::Exist | Mode::Reach => {
+                let reported = s.diags.len();
                 let then_h = s.arm(then_block, mode);
-                if let Some(else_id) = else_block {
-                    let else_h = s.arm(else_id, mode);
+                let else_h = else_block.map(|else_id| s.arm(else_id, mode));
+                // An arm a diagnostic already rejected folds to `⊤` as well;
+                // that diagnostic is the one to report, not this.
+                if then_h == HAssert::True
+                    && else_h.as_ref().is_none_or(|h| *h == HAssert::True)
+                    && s.antecedent == 0
+                    && s.diags.len() == reported
+                {
+                    s.refuse_claimless_existential_if(location);
+                }
+                if let Some(else_h) = else_h {
                     HAssert::or(
                         HAssert::and(HAssert::nz(cond.clone()), then_h),
                         HAssert::and(HAssert::eqz(cond), else_h),
@@ -3820,6 +3836,25 @@ impl<'a> SpecFnTranslator<'a> {
         let _ = self.prebind_values(&scan.witnesses, 0, true);
         for (draw, prebound) in scan.rejected {
             self.prebound.insert(draw, prebound);
+        }
+    }
+
+    /// An existential `if` neither branch of which asserts anything. A `unique`
+    /// block is translated once per statement of its claim, so the same `if`
+    /// can arrive here twice and is reported once.
+    fn refuse_claimless_existential_if(&mut self, location: Location) {
+        let diagnostic = HassertDiagnostic::new(
+            PCode::P022,
+            location,
+            self.module_path.to_vec(),
+            "this `if` is read existentially and neither of its branches asserts anything, so \
+             all it states is that its condition has a value — which a proof discharges without \
+             reading the program whenever the condition cannot fail to have one; assert the \
+             property in the branch it holds on, or remove the `if`"
+                .to_string(),
+        );
+        if !self.diags.contains(&diagnostic) {
+            self.diags.push(diagnostic);
         }
     }
 

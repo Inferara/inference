@@ -280,6 +280,23 @@ pub(crate) enum PCode {
     /// block is stated twice — once for its own value and once for every rival
     /// — so each level of nesting doubles the obligation.
     P021,
+    /// An `if` read existentially — in an `exists` block, or in the body of an
+    /// `exists`/`unique`-quantified function — whose branches assert nothing.
+    ///
+    /// Such an `if` contributes `Hor (nz c) (eqz c)`. Neither operand is
+    /// `HA_true`, so the disjunction does not fold away and [`PCode::P010`]
+    /// never sees it, yet under the strict reading all it states is that the
+    /// condition `c` has a value. For a total condition that is discharged
+    /// without reading the program, so the author gets a green proof for a
+    /// claim that constrains nothing; for a partial one it is a definedness
+    /// side condition nobody wrote down. The rule is syntactic on purpose: it
+    /// looks at what the branches contribute, not at whether `c` is total,
+    /// which for a call is the very thing the verifier is asked to establish.
+    ///
+    /// An `if` in an `assume` filter of a universal body is left alone: there
+    /// the disjunction is a hypothesis, and a hypothesis that says little
+    /// weakens no claim.
+    P022,
 }
 
 impl fmt::Display for PCode {
@@ -306,6 +323,7 @@ impl fmt::Display for PCode {
             PCode::P019 => "P019",
             PCode::P020 => "P020",
             PCode::P021 => "P021",
+            PCode::P022 => "P022",
         };
         f.write_str(code)
     }
