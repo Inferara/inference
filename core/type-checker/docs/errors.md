@@ -173,8 +173,9 @@ expression, or the result of another call. The error is reported at the callee.
 fn test() -> i32 {
     let mut i: i32 = 8;
     i = 0();
-    // Error: this is not a function, so it cannot be called; a call names a function,
-    // a `::` path to one, or a method on a value
+    // Error: this expression cannot be called; a call names its function directly,
+    // by a name, a `::` path to one, or a method on a value, and not through
+    // parentheses or another call's result
     return i;
 }
 ```

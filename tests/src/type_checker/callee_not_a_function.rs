@@ -64,7 +64,22 @@ fn the_call_is_reported_rather_than_the_statement_around_it() {
         "{found:?}"
     );
     let message = found[0].0.to_string();
-    assert!(message.contains("this is not a function, so it cannot be called"), "{message}");
+    assert!(message.contains("this expression cannot be called"), "{message}");
+}
+
+/// A parenthesized callee can wrap a real function, so the message says the
+/// expression cannot be called and how a call is written. It used to say
+/// "this is not a function", which is false of `(one)()`.
+#[test]
+fn a_parenthesized_function_is_not_told_it_is_not_a_function() {
+    let found = errors_in("i32", "return (one)();");
+    assert!(
+        matches!(found.first(), Some((TypeCheckError::CalleeNotAFunction { .. }, _))),
+        "{found:?}"
+    );
+    let message = found[0].0.to_string();
+    assert!(!message.contains("is not a function"), "{message}");
+    assert!(message.contains("not through parentheses"), "{message}");
 }
 
 /// Its arguments are still checked, so a mistake inside them is not hidden
