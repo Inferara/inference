@@ -1270,8 +1270,9 @@ pub fn link_resolved(
 /// - `mod_name`: The name of the Rocq module to generate: a valid Rocq
 ///   identifier that the generated `.v` does not reserve (see `# Errors`).
 ///   A module name in the binary's `name` section, which [`codegen`] writes
-///   from its `module_name` argument, takes precedence and is checked the same
-///   way, so pass both the same name.
+///   from its `module_name` argument, is checked the same way and must be
+///   this name, so pass both the same name: a different one is
+///   `WasmToVError::EmbeddedModuleNameMismatch`.
 /// - `wasm`: The WebAssembly binary to translate, as produced by [`codegen`].
 /// - `spec_funcs_by_spec`: WASM function indices that originated from `spec`
 ///   blocks, grouped by spec name (typically obtained from
@@ -1287,9 +1288,13 @@ pub fn link_resolved(
 /// downcastable `inference_wasm_to_v_translator::errors::WasmToVError`:
 ///
 /// - `WasmToVError::InvalidRocqIdentifier` — the module or a spec name does
-///   not satisfy the Rocq identifier rules
-/// - `WasmToVError::RocqStdlibShadow` — the module or a spec name would
-///   shadow a Rocq stdlib type
+///   not satisfy the Rocq identifier rules. A spec name is held to the
+///   structural ones only (charset, length, no `__`): it is emitted joined
+///   to the module name, so `spec list` and `spec fun` are fine
+/// - `WasmToVError::RocqStdlibShadow` — the module name would shadow a Rocq
+///   stdlib type
+/// - `WasmToVError::EmbeddedModuleNameMismatch` — the binary's `name` section
+///   names the module differently from `mod_name`
 /// - `WasmToVError::EmbeddedSpecMismatch` — the caller passed a non-empty
 ///   explicit spec map that disagrees with the binary's embedded section
 /// - `WasmToVError::ModuleNameReserved` — the module name is reserved in the

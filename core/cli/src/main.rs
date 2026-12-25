@@ -1156,12 +1156,11 @@ fn host_import_inventory(declared: &[HostImport], allowlisted: bool) -> Option<S
 /// dedicated guidance for the `__` collision, and a generic invalid-Rocq-identifier
 /// fallthrough for the remaining reasons.
 ///
-/// The rejected name can be either the source-derived module name OR a spec
-/// name declared in the source (since `translate()` now validates each spec
-/// name up-front). The diagnostic uses neutral phrasing because the CLI does
-/// not currently have a way to tell which source the name came from —
-/// labelling it "source filename" when the offender was a spec name was a
-/// wrong guess.
+/// A structurally invalid name can be either the source-derived module name
+/// or a spec name declared in the source (`translate()` validates each spec
+/// name up-front), so those diagnostics use neutral phrasing: the CLI cannot
+/// tell which of the two the name came from. A stdlib or keyword collision is
+/// always the module name's, because a spec name is not held to those lists.
 ///
 /// `source` is the file the build compiled, whose name a module-name rename
 /// hint spells, extension included.
@@ -1171,10 +1170,14 @@ fn eprint_translation_error(e: &anyhow::Error, source: &Path) {
     if let Some(wte) = e.downcast_ref::<WasmToVError>() {
         match wte {
             WasmToVError::RocqStdlibShadow { name } => {
+                // Only the output module name is held to the stdlib list: a
+                // spec name is emitted joined to the module name and shadows
+                // nothing.
                 eprintln!(
-                    "error: '{name}' would shadow the Rocq stdlib type '{name}'. \
-                     Rename the source file or spec to avoid the collision (e.g. \
-                     'list_ops', 'my_list')."
+                    "error: the output module name '{name}' would shadow the Rocq \
+                     stdlib name '{name}'. The module name comes from the source \
+                     filename. Rename the source file: {}.",
+                    source_file_rename(source, &format!("{name}_module"))
                 );
                 return;
             }
@@ -1214,6 +1217,19 @@ fn eprint_translation_error(e: &anyhow::Error, source: &Path) {
                 );
                 return;
             }
+            WasmToVError::EmbeddedModuleNameMismatch {
+                requested,
+                embedded,
+            } => {
+                eprintln!(
+                    "error: internal inconsistency: the module was built under \
+                     the name '{embedded}' but its Rocq translation was \
+                     requested under '{requested}'.\n\n  \
+                     This is a compiler bug; please file an issue with the .inf \
+                     source attached."
+                );
+                return;
+            }
             WasmToVError::EmbeddedSpecMismatch { .. } => {
                 eprintln!(
                     "error: internal inconsistency — the codegen-emitted spec map \
@@ -1229,7 +1245,7 @@ fn eprint_translation_error(e: &anyhow::Error, source: &Path) {
                 joined,
                 fix_hint,
             } => {
-                eprint_spec_join_boundary_error(offender_kind, offender, joined, fix_hint);
+                eprint_spec_join_boundary_error(offender_kind, offender, joined, fix_hint, source);
                 return;
             }
             WasmToVError::ModuleNameReserved {
@@ -1275,15 +1291,20 @@ fn eprint_translation_error(e: &anyhow::Error, source: &Path) {
 /// Renders the educational diagnostic for a spec/module name whose trailing `_`
 /// fabricates Rocq's reserved `__` separator when joined into the proof grammar.
 /// The fix differs by which component offended (rename the source file vs. the
-/// spec block); both are surfaced as a concrete rename.
+/// spec block); both are surfaced as a concrete rename. A file rename spells
+/// `source`, the file the build compiled, with its own extension.
 fn eprint_spec_join_boundary_error(
     offender_kind: &str,
     offender: &str,
     joined: &str,
     fix_hint: &str,
+    source: &Path,
 ) {
     let rename = if offender_kind == "output module name" {
-        format!("Rename the source file: '{offender}.inf' -> '{fix_hint}.inf'.")
+        format!(
+            "Rename the source file: {}.",
+            source_file_rename(source, fix_hint)
+        )
     } else {
         format!("Rename the spec: 'spec {offender}' -> 'spec {fix_hint}'.")
     };

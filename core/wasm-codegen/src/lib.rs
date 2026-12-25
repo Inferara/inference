@@ -143,8 +143,9 @@ pub use crate::bounds_elided_section::SECTION_VERSION as BOUNDS_ELIDED_SECTION_V
 ///
 /// `module_name` is written into the WASM module-name subsection and flows
 /// downstream to the Rocq translator: if the binary is translated, it is the
-/// Rocq module name, which takes precedence over the name the translator's
-/// caller passes. The CLI derives it from the input file stem. Any name
+/// Rocq module name, and the translator refuses any other name its caller
+/// passes (`WasmToVError::EmbeddedModuleNameMismatch`). The CLI derives it
+/// from the input file stem. Any name
 /// compiles, but the binary can be translated only under a name that passes
 /// the translator's `validate_rocq_identifier` and that the generated `.v` does
 /// not reserve (a name it does is refused with

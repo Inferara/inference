@@ -293,7 +293,7 @@ Recoverable `WasmToVError`s the translator returns:
 
 - **`UnsupportedFeature`**: a construct outside the subset the wasm-verifier proof contract covers — any floating-point, SIMD/vector, or conversion instruction; an `f32`/`f64`/`v128` value type in any position; a non-deterministic instruction in any body the emitted module retains; `memory64`, shared, or custom-page-size memories; atomics; and the proposal families (GC, exception handling, stack switching, tail calls, wide arithmetic, typed references) the contract does not cover. See [Rejection Policy](#rejection-policy).
 - **`WasmParse`**: malformed bytes, surfaced by the parser phase
-- **Identifier errors**: a module or spec name that is not a legal Rocq identifier, a Coq keyword or a name in the curated prelude list (`InvalidRocqIdentifier`, `RocqStdlibShadow`); a module or spec name ending in `_`, which `SpecNameReservesSeparator` rejects when the two are joined into a proof name; or a module name the `.v` reserves (`ModuleNameReserved`, whose `owner` is a `ReservedNameOwner`: `PreambleHelper`, `Contract { library }` or `HostSectionBinder`). A function name is never an error: it is rewritten instead
+- **Identifier errors**: a module or spec name that is not a legal Rocq identifier (`InvalidRocqIdentifier`); a module name that is a Coq keyword or a name in the curated prelude list (`InvalidRocqIdentifier`, `RocqStdlibShadow`), which a spec name may be, since it is only ever emitted joined to the module name; a binary whose `name` section names the module differently from the requested name (`EmbeddedModuleNameMismatch`); a module or spec name ending in `_`, which `SpecNameReservesSeparator` rejects when the two are joined into a proof name; or a module name the `.v` reserves (`ModuleNameReserved`, whose `owner` is a `ReservedNameOwner`: `PreambleHelper`, `Contract { library }` or `HostSectionBinder`). A function name is never an error: it is rewritten instead
 
 The tag section (exception handling) and component model sections are silently ignored by the parser itself rather than producing errors.
 
@@ -579,10 +579,10 @@ fn add(a: i32, b: i32) -> i32 {
 
 **Generated Rocq Code (simplified):**
 ```coq
-Require Import List.
-Require Import String.
-Require Import BinNat.
-Require Import ZArith.
+From Coq Require Import List.
+From Coq Require Import String.
+From Coq Require Import BinNat.
+From Coq Require Import ZArith.
 From Wasm Require Import bytes numerics datatypes host.
 From WasmVerifier Require Import Assertions Verifier.
 

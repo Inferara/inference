@@ -143,10 +143,10 @@
 //!
 //! ```coq
 //! (* Standard library imports *)
-//! Require Import List.
-//! Require Import String.
-//! Require Import BinNat.
-//! Require Import ZArith.
+//! From Coq Require Import List.
+//! From Coq Require Import String.
+//! From Coq Require Import BinNat.
+//! From Coq Require Import ZArith.
 //! From Wasm Require Import bytes numerics datatypes host.
 //! From WasmVerifier Require Import Assertions Verifier.
 //! (* The proof-contract import line gains ` Exists` when the module carries a
@@ -634,10 +634,14 @@ impl WasmParseData<'_> {
         let remap = FuncRemap::new(omitted, retained, func_import_count);
 
         let mut res = String::new();
-        res.push_str("Require Import List.\n");
-        res.push_str("Require Import String.\n");
-        res.push_str("Require Import BinNat.\n");
-        res.push_str("Require Import ZArith.\n");
+        // Qualified with the standard library's root: an unqualified
+        // `Require Import String.` loads whichever `String.vo` the load path
+        // finds first, and a user module named `String` compiled into the
+        // same directory would capture it (#518).
+        res.push_str("From Coq Require Import List.\n");
+        res.push_str("From Coq Require Import String.\n");
+        res.push_str("From Coq Require Import BinNat.\n");
+        res.push_str("From Coq Require Import ZArith.\n");
         res.push_str("From Wasm Require Import bytes numerics datatypes host.\n");
         // The reachability grammar (`reachability_spec` records and the
         // `ValidExistsSpec`/`ValidUniqueSpec` predicates) lives in the
