@@ -253,10 +253,13 @@ fn struct_values_hold_their_fields_in_declaration_order() {
     );
     assert_eq!(
         value,
-        ConstValue::Struct(vec![
-            ("a".to_string(), int(2, NumberType::U8)),
-            ("b".to_string(), int(-1, NumberType::I64)),
-        ])
+        ConstValue::Struct(
+            vec![
+                ("a".to_string(), int(2, NumberType::U8)),
+                ("b".to_string(), int(-1, NumberType::I64)),
+            ]
+            .into()
+        )
     );
 }
 
@@ -574,5 +577,107 @@ fn a_value_cycle_through_conversions_is_reported() {
             .iter()
             .any(|e| matches!(e, TypeCheckError::ConstEvaluationFailed { .. })),
         "the cycle is reported once, as a cycle: {errs:?}"
+    );
+}
+
+/// A constant's declared type is held to the rule a `let`'s is: an array of
+/// length zero is refused, at module scope and in a body, so no read of one
+/// reaches code generation with no memory to load from (#528).
+#[test]
+fn a_zero_length_constant_type_is_refused() {
+    for source in [
+        "const S: [i32; 0] = [];\npub fn f(i: i32) -> i32 { return S[i]; }",
+        "pub fn f() -> i32 { const S: [i32; 0] = []; return 0; }",
+    ] {
+        let errs = errors(source);
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                TypeCheckError::InvalidArraySize { size, .. } if size == "0"
+            )),
+            "expected an invalid array size for `{source}`, got {errs:?}"
+        );
+    }
+}
+
+/// A `wrapping` product of two `u64`s whose exact value is past the 128-bit
+/// signed range is the low 64 bits, in every build profile (#528).
+#[test]
+fn a_wrapping_product_past_the_evaluators_own_width_wraps() {
+    let source = "const A: u64 = 18446744073709551615;\nconst B: u64 = wrapping(A * A);";
+    assert_eq!(value_of(source, "B"), int(1, NumberType::U64));
+}
+
+/// A constant of more bytes than the largest linear memory holds has no value,
+/// and its size is never computed past what `u64` counts (#528).
+#[test]
+fn a_constant_larger_than_any_memory_is_refused() {
+    let just_over = "const B: [[u8; 65536]; 65537] = [[0; 65536]; 65537];";
+    assert_eq!(
+        failure(just_over),
+        ConstEvalFailure::TooLarge {
+            bytes: (1 << 32) + 65536
+        }
+    );
+    for uncountable in [
+        "const B: [[[u64; 4000000000]; 4000000000]; 2] = [[[0; 4000000000]; 4000000000]; 2];",
+        "const B: [[u64; 2147483648]; 1073741824] = [[7; 2147483648]; 1073741824];",
+    ] {
+        assert_eq!(
+            failure(uncountable),
+            ConstEvalFailure::TooLarge { bytes: u64::MAX },
+            "{uncountable}"
+        );
+    }
+    let whole_memory = "const B: [[u8; 65536]; 65536] = [[0; 65536]; 65536];";
+    assert_eq!(value_of(whole_memory, "B").byte_size(), 1 << 32);
+}
+
+/// A constant built from two copies of another shares the other's value, so a
+/// chain of them costs what its source does. Thirty links copied element by
+/// element would be a billion values (#528).
+#[test]
+fn a_constant_built_from_constants_shares_their_values() {
+    let mut source = String::from("const A0: [u8; 2] = [1, 2];\n");
+    let mut ty = String::from("[u8; 2]");
+    for level in 1..=30 {
+        ty = format!("[{ty}; 2]");
+        let below = level - 1;
+        source.push_str(&format!("const A{level}: {ty} = [A{below}, A{below}];\n"));
+    }
+    assert_eq!(value_of(&source, "A30").byte_size(), 1 << 31);
+}
+
+/// Constants are computed dependencies first, so a long chain declared with
+/// each constant ahead of the one it reads is no deeper to evaluate than the
+/// same chain declared in order (#528).
+#[test]
+fn a_long_chain_declared_dependents_first_is_evaluated_without_recursion() {
+    const LINKS: usize = 20_000;
+    let mut source = String::new();
+    for link in (1..=LINKS).rev() {
+        let below = link - 1;
+        source.push_str(&format!("const C{link}: i64 = C{below} + 1;\n"));
+    }
+    source.push_str("const C0: i64 = 0;\n");
+    assert_eq!(
+        value_of(&source, &format!("C{LINKS}")),
+        int(LINKS as i128, NumberType::I64)
+    );
+}
+
+/// An operator over two arrays or two structs has no constant value, and says
+/// so at the operator instead of leaving the constant silently without one
+/// (#528).
+#[test]
+fn an_operator_over_compound_operands_is_refused_by_name() {
+    let errs = errors("const A: [i32; 2] = [1, 2];\nconst B: bool = A == [1, 2];");
+    assert!(
+        errs.iter().any(|e| matches!(
+            e,
+            TypeCheckError::NonConstantInitializer { name, construct, .. }
+                if name == "B" && construct.contains("array")
+        )),
+        "expected a refusal naming `B`, got {errs:?}"
     );
 }
