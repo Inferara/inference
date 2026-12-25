@@ -1073,6 +1073,50 @@ fn the_committed_rustc_pointer_walk_is_guarded_by_its_length() {
         Ok(guard(&[(1, None, Some(16))])),
         "the bound must follow the declared size"
     );
-    let scalar = verdict(&[None, None]).expect_err("a scalar pointer grants nothing");
-    assert!(scalar.contains("not an address"), "got: {scalar}");
+    assert_eq!(
+        verdict(&[None, None]),
+        Ok(guard(&[(1, None, Some(0))])),
+        "declared over a bare address the walk may touch nothing, which is what a count of \
+         zero or less does"
+    );
+}
+
+// ===========================================================================
+// Accesses no region can hold
+// ===========================================================================
+
+#[test]
+fn an_access_through_a_scalar_is_cut_off_when_a_count_gates_it() {
+    // if (n >s 0) { *q = 1 }, with q a scalar: contained exactly when the
+    // store is not reached.
+    let wat = module(
+        "(param i32 i32)",
+        "local.get 1 i32.const 0 i32.gt_s if
+           local.get 0 i32.const 1 i32.store8
+         end",
+    );
+    admitted(&wat, &[None, None], &guard(&[(1, None, Some(0))]));
+}
+
+#[test]
+fn an_access_through_a_scalar_on_every_path_is_rejected() {
+    let wat = module("(param i32 i32)", "local.get 0 i32.const 1 i32.store8");
+    let reason = rejected(&wat, &[None, None]);
+    assert!(reason.contains("scalar"), "got: {reason}");
+}
+
+#[test]
+fn an_access_through_a_scalar_gated_from_both_sides_is_rejected() {
+    // if (2 <=s n && n <=s 5) { *q = 1 }: no single range of n avoids the
+    // store without also being one a guard cannot express from this path, and
+    // cutting either end alone leaves the store reachable.
+    let wat = module(
+        "(param i32 i32)",
+        "local.get 1 i32.const 2 i32.ge_s if
+           local.get 1 i32.const 5 i32.le_s if
+             local.get 0 i32.const 1 i32.store8
+           end
+         end",
+    );
+    rejected(&wat, &[None, None]);
 }

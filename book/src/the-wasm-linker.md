@@ -528,7 +528,7 @@ use { poke } from pokelib;
 ```text
 error: merged external `pokelib::poke` is not proven to stay inside the memory
 its `external fn` declaration grants: function 0: a 4-byte store may reach
-byte 12 of parameter 0, past its 8 declared bytes
+byte 16 of parameter 0's 8 declared bytes
 ```
 
 The analysis is an abstract interpretation of the merged bytes. A value is an

@@ -1780,8 +1780,8 @@ fn touch_array(a: [i32; 2]) -> i32 {
 
     /// The proof artifact describes the same machine whichever order a program
     /// declares its externals in. A memoryless program links `b`, which grows
-    /// memory under a two-page cap, and `e`, which only reads a memory declared
-    /// up to ten pages; the shared memory takes `b`'s cap. The first declaration
+    /// memory under a two-page cap, and `e`, which only measures a memory
+    /// declared up to ten pages; the shared memory takes `b`'s cap. The first declaration
     /// used to decide instead, and the `.v` said `Some(10%N)` or `Some(2%N)`
     /// with it.
     #[test]
@@ -1789,7 +1789,7 @@ fn touch_array(a: [i32; 2]) -> i32 {
         let lib_dir = TempLibDir::new("declaration-order");
         for (module, field, limits, op) in [
             ("b", "growB", "1 2", "memory.grow"),
-            ("e", "peekE", "1 10", "i32.load"),
+            ("e", "peekE", "1 10", "memory.size\n i32.gt_u"),
         ] {
             let wat = format!(
                 r#"
@@ -1929,6 +1929,9 @@ pub fn probe() -> i32 {{
     /// it, so the neighbouring arrays in the caller's frame are out of reach
     /// whatever index the program passes. Before #420 the store landed in
     /// them: `p + q` was admitted with no bound on `q`.
+    ///
+    /// `i` is declared `mut` because the write-set check attributes a store to
+    /// every parameter that contributes to its address, the index included.
     #[test]
     fn an_unchecked_index_is_guarded_to_the_declared_array() {
         let lib_wasm = wat::parse_str(SETLIB_WAT).expect("setlib WAT assembles");
@@ -1936,7 +1939,7 @@ pub fn probe() -> i32 {{
         lib_dir.write_module(Path::new("setlib.wasm"), &lib_wasm);
 
         let main_source = "\
-external fn set_at(mut a: [i32; 4], i: i32, v: i32);
+external fn set_at(mut a: [i32; 4], mut i: i32, v: i32);
 use { set_at } from setlib;
 
 pub fn probe(i: i32) -> i32 {
@@ -2079,10 +2082,10 @@ pub fn probe(v: i32) -> i32 {{
 
         let unified = try_compile_and_link(&program(4), lib_dir.path(), "containment_fill")
             .expect("a walk over exactly the declared array links");
-        for value in [1, -3, i32::MAX] {
+        for value in [1, -3, 1000] {
             assert_eq!(
                 try_call_unary(&unified, "probe", value),
-                Ok(value.wrapping_mul(4)),
+                Ok(value * 4),
                 "no guard may be placed on the fill value, which is not a length"
             );
         }

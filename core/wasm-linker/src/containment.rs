@@ -1313,6 +1313,41 @@ impl Attempt<'_> {
         self.hints.push(hint);
     }
 
+    /// Asks for the path an unrepairable access sits on to be made
+    /// unreachable, when a bound on one scalar can do that.
+    ///
+    /// An access through something that is no declared region cannot be put
+    /// inside one by any bound. But a body often reaches such an access only
+    /// for some arguments, a positive count say, and is contained for the
+    /// rest because it then touches nothing. The path's own range for a scalar
+    /// says which arguments reach it; when that range is one end of the
+    /// assumed one, cutting it off is a guard.
+    fn exclude_path(&mut self, syms: &Syms) {
+        if self.settling > 0 {
+            return;
+        }
+        for (idx, (&(lo, hi), &(alo, ahi))) in syms.iter().zip(self.assumed).enumerate() {
+            let sym = u32::try_from(idx).unwrap_or(u32::MAX);
+            let hint = if lo > alo && hi == ahi {
+                Hint {
+                    sym,
+                    min: None,
+                    max: Some(lo - 1),
+                }
+            } else if hi < ahi && lo == alo {
+                Hint {
+                    sym,
+                    min: Some(hi + 1),
+                    max: None,
+                }
+            } else {
+                continue;
+            };
+            self.hints.push(hint);
+            return;
+        }
+    }
+
     /// Asks for the symbol behind a plain number to be non-negative, when
     /// that number is exactly a positive multiple of one symbol.
     fn hint_nonneg(&mut self, v: &Val, syms: &Syms) {
@@ -1355,12 +1390,14 @@ impl Attempt<'_> {
                 None => "a value that is not an address inside any parameter's declared type"
                     .to_string(),
             };
+            self.exclude_path(syms);
             self.fail(format!(
                 "function {func}: {what} addresses memory through {through}"
             ));
             return;
         };
         let Some(size) = self.region_size(param) else {
+            self.exclude_path(syms);
             self.fail(format!(
                 "function {func}: {what} addresses memory through parameter {param}, {}",
                 self.no_grant
@@ -1903,6 +1940,24 @@ impl<'a, 'b, 'm> Interp<'a, 'b, 'm> {
                 && le(hi, below, &st.syms)
             {
                 return None;
+            }
+            // A range between a number and a bound in a symbol is non-empty
+            // only for some values of the symbol: `1 <= x <= n` says `n >= 1`.
+            if let (Some(lo), Some(hi)) = (new.lo, new.hi)
+                && let Some(width) = lo.neg().and_then(|n| hi.add(n))
+                && !width.is_const()
+                && let Some(needed) = solve_ge(width, 0)
+                && let Some(range) = st.syms.get_mut(needed.sym as usize)
+            {
+                if let Some(min) = needed.min {
+                    range.0 = range.0.max(min);
+                }
+                if let Some(max) = needed.max {
+                    range.1 = range.1.min(max);
+                }
+                if range.0 > range.1 {
+                    return None;
+                }
             }
             // A side that is exactly a symbol keeps that form; what was learned
             // goes into the symbol's own range instead.

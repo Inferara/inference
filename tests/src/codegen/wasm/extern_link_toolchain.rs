@@ -551,25 +551,24 @@ mod extern_link_toolchain_tests {
             .expect_err("a count past the declared array must trap at the external's entry");
     }
 
-    /// Tier B into a main that asked for one page: the merge adopts the
-    /// external's sixteen, and the walk is still held to the declared array.
+    /// The walk declared over a bare address, into a memoryless main.
     ///
-    /// Sixteen pages are where derivation alone stops being enough: an address
-    /// past the caller's buffer lands in valid memory instead of trapping. The
-    /// program did not choose that size, a foreign toolchain declared it. So
-    /// this is the configuration in which the only thing between `sum_n` and
-    /// the rest of the memory is the containment proof, and the test holds the
-    /// link to having made it: the one warning is the guard, not a statement
-    /// that reach is unbounded.
+    /// `p: i32` is a number, and a number grants the foreign body no memory.
+    /// So the only calls the merge can vouch for are the ones in which the
+    /// loop reads nothing: a count of zero or less. It proves that from
+    /// rustc's bytes, guards the entry accordingly, and says so. A main with
+    /// no array has no memory of its own, so the merged module is the
+    /// external's sixteen pages, the size at which an unguarded read past a
+    /// buffer lands in valid memory instead of trapping.
+    ///
+    /// This is the declaration `spec_linked_toolchain.inf` uses, and why its
+    /// obligation `sum_n(p, 0) == 0` still has a body to be about.
     #[test]
-    fn a_main_adopting_the_externals_memory_still_holds_the_walk_to_its_array() {
+    fn the_walk_declared_over_a_bare_address_may_read_nothing() {
         let (linked, warnings) = link_against_artifact(
-            "external fn sum_n(p: [i32; 2], n: i32) -> i32;\n\
+            "external fn sum_n(p: i32, n: i32) -> i32;\n\
              use { sum_n } from rustlib;\n\
-             pub fn total(n: i32) -> i32 {\n\
-                 let values: [i32; 2] = [10, 20];\n\
-                 return sum_n(values, n);\n\
-             }",
+             pub fn total(p: i32, n: i32) -> i32 { return sum_n(p, n); }",
             "toolchain_tier_b_warning",
             1,
         );
@@ -577,8 +576,8 @@ mod extern_link_toolchain_tests {
         assert_eq!(
             sections(&linked).memory_pages,
             vec![16],
-            "the merged module must be the external's sixteen pages, adopted by a main that \
-             asked for one"
+            "the main declares no memory of its own, so the merged module must be the \
+             external's sixteen pages"
         );
 
         let [warning] = warnings.as_slice() else {
@@ -592,54 +591,32 @@ mod extern_link_toolchain_tests {
                 conditions: vec![GuardedParam {
                     param: 1,
                     min: None,
-                    max: Some(2),
+                    max: Some(0),
                 }],
                 param_names: vec![Some("p".to_string()), Some("n".to_string())],
             },
-            "the bound must follow the declared type, two elements here"
+            "with no declared pointee the walk is contained only when it reads nothing"
         );
         assert!(
-            warning.to_string().contains("`n` <= 2"),
+            warning.to_string().contains("`n` <= 0"),
             "the rendered warning must state the condition a caller has to meet; got: {warning}"
         );
 
         let (mut store, instance) = instantiate(&linked);
-        let total: TypedFunc<i32, i32> = instance
+        let total: TypedFunc<(i32, i32), i32> = instance
             .get_typed_func(&mut store, "total")
             .expect("the merged module exports `total`");
-        assert_eq!(total.call(&mut store, 2).expect("executes"), 30);
+        for (p, n) in [(0, 0), (4096, 0), (-8, -1), (i32::MAX, i32::MIN)] {
+            assert_eq!(
+                total.call(&mut store, (p, n)).expect("executes"),
+                0,
+                "total({p}, {n}) reads nothing and must still run"
+            );
+        }
+        // One page in, well inside sixteen: the read would succeed. It is the
+        // guard that stops it.
         total
-            .call(&mut store, 3)
-            .expect_err("three elements of a two-element array must trap, sixteen pages or not");
-    }
-
-    /// The declaration the previous revision of this suite linked: the pointer
-    /// as a bare `i32`. A scalar says nothing about how many bytes it is good
-    /// for, so the walk has no region to stay inside and the link is refused.
-    #[test]
-    fn the_walk_declared_over_a_bare_address_does_not_link() {
-        let source = "external fn sum_n(p: i32, n: i32) -> i32;\n\
-             use { sum_n } from rustlib;\n\
-             pub fn total(p: i32, n: i32) -> i32 { return sum_n(p, n); }";
-        let arena = parse(source).expect("main source parses");
-        let typed = type_check(arena).expect("main source type-checks");
-        analyze(&typed).expect("main source passes analysis");
-        let mut search_path = SearchPath::new();
-        search_path.push_lib_dir(wasmlib_dir());
-        let externals = resolve_external_modules(&typed, &search_path, None)
-            .expect("the committed artifact resolves and validates");
-        let output = codegen(&typed, "toolchain_bare_address", CodegenOptions::default())
-            .expect("main codegen succeeds");
-        let error = link_with_warnings(
-            output.wasm(),
-            &externals.module_bytes(),
-            Some(&externals.contracts),
-        )
-        .expect_err("a walk through a scalar must not link");
-        let text = error.to_string();
-        assert!(
-            text.contains("rustlib::sum_n") && text.contains("a scalar parameter grants none"),
-            "the refusal must name the external and say why a scalar is not enough; got: {text}"
-        );
+            .call(&mut store, (4096, 1))
+            .expect_err("a read through a bare address must trap at the external's entry");
     }
 }
