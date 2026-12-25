@@ -1373,15 +1373,19 @@ impl<'s> Lowering<'s> {
                 })
             }
             SyntaxKind::TypeFn => {
-                // Mirrors `builder.rs`'s `type_fn` arm, which reads the
-                // `argument` field on the `type_fn` node itself. In the
-                // tree-sitter grammar that field lives on the nested
-                // `argument_list`, not on `type_fn`, so the lookup finds nothing
-                // and the parameter list is always empty. We replicate that:
-                // `fn(...)` type parameters are *not* lowered (a long-standing
-                // quirk the AST parity contract pins). Only the return type is
-                // lowered, from after the `->` arrow.
-                let params: Vec<TypeId> = Vec::new();
+                // The parameter types are the node children of the
+                // `argument_list`, one per parameter. A function type keeps
+                // each parameter's type and drops a name written beside it
+                // (`fn(left: i32, right: i32) -> i32`): the name documents the
+                // parameter and is no part of the type.
+                let param_nodes: Vec<&SyntaxNode> = node
+                    .child(SyntaxKind::ArgumentList)
+                    .map(|list| list.node_children().collect())
+                    .unwrap_or_default();
+                let params: Vec<TypeId> = param_nodes
+                    .into_iter()
+                    .map(|param| self.lower_fn_type_parameter(param))
+                    .collect();
                 let ret = self
                     .function_return_type(node)
                     .map(|ret_node| self.lower_type(ret_node));
@@ -1421,6 +1425,30 @@ impl<'s> Lowering<'s> {
         match self.first_type_child(node) {
             Some(type_node) => self.lower_type(type_node),
             None => self.alloc_simple_type(location, SimpleTypeKind::Unit),
+        }
+    }
+
+    /// The type of one parameter of a function type (`fn(i32, flag: bool)`).
+    ///
+    /// A named or ignored parameter contributes the type after its `:`. `self`
+    /// names the receiver of a method, which a function type does not have, so
+    /// it is reported and stands as the unit type to keep the parameter count
+    /// the source wrote.
+    fn lower_fn_type_parameter(&mut self, node: &SyntaxNode) -> TypeId {
+        match node.kind {
+            SyntaxKind::ArgumentDeclaration | SyntaxKind::IgnoreArgument => {
+                self.lower_type_after_colon_or_unit(node, node.loc)
+            }
+            SyntaxKind::SelfReference => {
+                self.push_error(
+                    node,
+                    "A function type has no `self` parameter: `self` is the receiver of a method, \
+                     so write the receiver's type instead"
+                        .to_string(),
+                );
+                self.alloc_simple_type(node.loc, SimpleTypeKind::Unit)
+            }
+            _ => self.lower_type(node),
         }
     }
 
@@ -3747,14 +3775,28 @@ mod tests {
         }
     }
 
+    /// The parameter types of a function type, and whether it has a return type.
+    fn fn_type_shape(src: &str) -> (Vec<TypeNode>, bool) {
+        let arena = lower(src);
+        match let_type(&arena) {
+            TypeNode::Function { params, ret } => (
+                params.iter().map(|p| arena[*p].kind.clone()).collect(),
+                ret.is_some(),
+            ),
+            other => panic!("expected function type, got {other:?}"),
+        }
+    }
+
     #[test]
     fn lowers_fn_type() {
         let arena = lower("fn f() { let v: fn(i32) -> i32 = h; }");
         match let_type(&arena) {
             TypeNode::Function { params, ret } => {
-                // `fn(...)` params are not lowered (a parity quirk); only the
-                // return type is.
-                assert!(params.is_empty());
+                assert_eq!(params.len(), 1);
+                assert!(matches!(
+                    arena[params[0]].kind,
+                    TypeNode::Simple(SimpleTypeKind::I32)
+                ));
                 let ret = ret.expect("declared return type");
                 assert!(matches!(
                     arena[ret].kind,
@@ -3763,6 +3805,68 @@ mod tests {
             }
             other => panic!("expected function type, got {other:?}"),
         }
+    }
+
+    /// Every parameter of a function type is kept, in order (#392).
+    #[test]
+    fn a_fn_type_keeps_every_parameter_type() {
+        let (params, has_ret) = fn_type_shape("fn f() { let v: fn(i32, bool) -> i64 = h; }");
+        assert!(has_ret);
+        assert!(
+            matches!(
+                params.as_slice(),
+                [
+                    TypeNode::Simple(SimpleTypeKind::I32),
+                    TypeNode::Simple(SimpleTypeKind::Bool)
+                ]
+            ),
+            "{params:?}"
+        );
+        let (params, has_ret) = fn_type_shape("fn f() { let v: fn() = h; }");
+        assert!(params.is_empty() && !has_ret);
+    }
+
+    /// A parameter may be named or ignored; the type is what is kept. Compound
+    /// and nested function types are parameters like any other.
+    #[test]
+    fn a_fn_type_keeps_the_type_of_a_named_or_ignored_parameter() {
+        let (params, _) =
+            fn_type_shape("fn f() { let v: fn(left: i32, _: bool, mut n: u8) -> i32 = h; }");
+        assert!(
+            matches!(
+                params.as_slice(),
+                [
+                    TypeNode::Simple(SimpleTypeKind::I32),
+                    TypeNode::Simple(SimpleTypeKind::Bool),
+                    TypeNode::Simple(SimpleTypeKind::U8)
+                ]
+            ),
+            "{params:?}"
+        );
+        let (params, _) =
+            fn_type_shape("fn f() { let v: fn([i32; 2], P, fn(bool) -> bool) -> i32 = h; }");
+        assert!(
+            matches!(
+                params.as_slice(),
+                [
+                    TypeNode::Array { .. },
+                    TypeNode::Custom(_),
+                    TypeNode::Function { .. }
+                ]
+            ),
+            "{params:?}"
+        );
+    }
+
+    /// `self` is no parameter of a function type.
+    #[test]
+    fn a_fn_type_with_a_self_parameter_is_an_error() {
+        let result = parse("fn f() { let v: fn(self, i32) -> i32 = h; }");
+        let messages: Vec<&str> = result.errors.iter().map(|e| e.message.as_str()).collect();
+        assert!(
+            matches!(messages.as_slice(), [m] if m.starts_with("A function type has no `self` parameter")),
+            "{messages:?}"
+        );
     }
 
     #[test]

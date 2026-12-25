@@ -657,12 +657,13 @@ fn caller() -> i32 { return get(); }";
     #[test]
     fn hover_function_type_parameter_shows_a_source_like_spelling() {
         // A function-typed parameter hovers as the source-like `fn(…) -> i32`,
-        // never the checker-internal `Function<0, i32>` carrier. The parser drops
-        // `fn(…)` parameter types (a pinned AST-parity quirk), so the written
-        // params do not survive to the hover — the return type does — which is the
-        // clearest form the available data allows.
+        // never the checker-internal `Function<0, i32>` carrier, with the
+        // parameter types the source wrote (#392).
         let source = "fn apply(f: fn(i32, bool) -> i32) -> i32 { return 0; }";
         let hover = hover_at(source, at(source, "f: fn")).expect("hover on the fn-typed param");
-        assert_eq!(hover.contents_markdown, "```inference\nf: fn() -> i32\n```");
+        assert_eq!(
+            hover.contents_markdown,
+            "```inference\nf: fn(i32, bool) -> i32\n```"
+        );
     }
 }
