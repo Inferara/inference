@@ -934,7 +934,7 @@ impl WasmParseData<'_> {
     /// Parameter count of the defined function at absolute index `abs`, read
     /// from its type-section entry. `None` when the function or its type
     /// cannot be located (a malformed module; callers fail closed).
-    fn defined_func_param_count(&self, abs: u32) -> Option<u32> {
+    pub(crate) fn defined_func_param_count(&self, abs: u32) -> Option<u32> {
         let defined = (abs as usize).checked_sub(self.func_import_count())?;
         let type_idx = *self.function_type_indexes.get(defined)? as usize;
         // The type index space flattens recursion groups in section order.
@@ -952,7 +952,7 @@ impl WasmParseData<'_> {
     /// Declared-local count (locals section, parameters excluded) of the
     /// defined function at absolute index `abs`. `None` when the body cannot
     /// be located or its locals cannot be read.
-    fn defined_func_local_count(&self, abs: u32) -> Option<u32> {
+    pub(crate) fn defined_func_local_count(&self, abs: u32) -> Option<u32> {
         let defined = (abs as usize).checked_sub(self.func_import_count())?;
         let body = self.function_bodies.get(defined)?;
         let mut count: u32 = 0;
@@ -1490,7 +1490,7 @@ impl WasmParseData<'_> {
     /// is non-zero only when a pre-link or third-party module is translated
     /// directly; the offset below keeps that case correctly indexed rather than
     /// relying on the invariant for soundness.
-    fn func_import_count(&self) -> usize {
+    pub(crate) fn func_import_count(&self) -> usize {
         self.imports
             .iter()
             .filter(|import| matches!(import.ty, TypeRef::Func(_)))

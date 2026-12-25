@@ -1475,6 +1475,282 @@ mod scenario_6b_embedded_data_validation {
             "caller-supplied mod_name should not appear once an embedded name overrides it; got:\n{v_output}"
         );
     }
+
+    // --- #434: spec function indices are range-checked -------------------
+
+    use inference_wasm_to_v_translator::errors::WasmToVError;
+
+    /// An `inference.spec_funcs` payload with the given `(name, indices)`
+    /// entries, in the order given.
+    fn spec_funcs_payload(entries: &[(&str, &[u32])]) -> Vec<u8> {
+        let mut p = Vec::new();
+        encode_leb128_u32(inference::SPEC_FUNCS_SECTION_VERSION, &mut p);
+        encode_leb128_u32(u32::try_from(entries.len()).unwrap(), &mut p);
+        for (name, indices) in entries {
+            encode_leb128_u32(u32::try_from(name.len()).unwrap(), &mut p);
+            p.extend_from_slice(name.as_bytes());
+            encode_leb128_u32(u32::try_from(indices.len()).unwrap(), &mut p);
+            for &index in *indices {
+                encode_leb128_u32(index, &mut p);
+            }
+        }
+        p
+    }
+
+    fn translate(wasm: &[u8], explicit: &FxHashMap<String, Vec<u32>>) -> anyhow::Result<String> {
+        inference::wasm_to_v("Mod", wasm, explicit, &inference::HSpecMap::default())
+    }
+
+    fn translate_embedded(wasm: &[u8]) -> anyhow::Result<String> {
+        translate(wasm, &FxHashMap::default())
+    }
+
+    /// The typed error of a translation that must fail.
+    fn rejection(result: anyhow::Result<String>, why: &str) -> WasmToVError {
+        let err = result.expect_err(why);
+        err.downcast_ref::<WasmToVError>()
+            .unwrap_or_else(|| panic!("expected a WasmToVError, got {err:?}"))
+            .clone()
+    }
+
+    /// The `WasmParse` message of a translation that must fail with one.
+    fn parse_rejection(result: anyhow::Result<String>, why: &str) -> String {
+        match rejection(result, why) {
+            WasmToVError::WasmParse(message) => message,
+            other => panic!("expected WasmParse, got {other:?}"),
+        }
+    }
+
+    /// A module that imports one function, so its function index space is
+    /// `0` (the import) followed by its two bodies at `1` and `2`. Nothing
+    /// calls the import, so naming index 0 in a spec trips no other guard.
+    fn wasm_with_one_import() -> Vec<u8> {
+        wat::parse_str(
+            r#"(module
+                 (import "env" "host" (func $host (param i32) (result i32)))
+                 (func $helper (result i32) i32.const 1)
+                 (func (export "main") (result i32) call $helper))"#,
+        )
+        .expect("the module is well-formed")
+    }
+
+    fn assert_out_of_range(err: &WasmToVError, spec: &str, index: u32, imports: u32, defined: u32) {
+        match err {
+            WasmToVError::SpecFuncIndexOutOfRange {
+                spec: s,
+                index: i,
+                imports: im,
+                defined: d,
+            } => assert_eq!(
+                (s.as_str(), *i, *im, *d),
+                (spec, index, imports, defined),
+                "{err}"
+            ),
+            other => panic!("expected SpecFuncIndexOutOfRange, got {other:?}"),
+        }
+    }
+
+    /// A spec index past the last body is refused on the embedded-section
+    /// path, naming the spec and the index. Before #434 it was accepted.
+    #[test]
+    fn embedded_spec_index_past_the_last_body_is_rejected() {
+        let mut wasm = baseline_wasm();
+        let payload = spec_funcs_payload(&[("Reach", &[7])]);
+        append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload);
+        let err = rejection(translate_embedded(&wasm), "index 7 names no function");
+        assert_out_of_range(&err, "Reach", 7, 0, 1);
+        assert_eq!(
+            err.to_string(),
+            "spec `Reach` names function index 7, which is not a defined function of the module: \
+             defined functions are 0..=0"
+        );
+    }
+
+    /// The same index is refused when it comes from the caller's explicit map.
+    #[test]
+    fn explicit_spec_index_past_the_last_body_is_rejected() {
+        let wasm = baseline_wasm();
+        let mut explicit: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        explicit.insert("Reach".to_string(), vec![7]);
+        let err = rejection(translate(&wasm, &explicit), "index 7 names no function");
+        assert_out_of_range(&err, "Reach", 7, 0, 1);
+    }
+
+    /// The case the issue is about: an index inside the import range. It
+    /// skips no body, yet `FuncRemap` counted it as omitted and shifted every
+    /// later call target down by one, so `call 1` (to `helper`) was emitted as
+    /// `BI_call 0%N`. It is now refused on both paths, and the same module
+    /// with an in-range spec map still translates.
+    #[test]
+    fn spec_index_inside_the_import_range_is_rejected_on_both_paths() {
+        let wasm = wasm_with_one_import();
+
+        let mut embedded = wasm.clone();
+        let payload = spec_funcs_payload(&[("Reach", &[0])]);
+        append_custom_section(&mut embedded, inference::SPEC_FUNCS_SECTION_NAME, &payload);
+        let err = rejection(translate_embedded(&embedded), "index 0 is the import");
+        assert_out_of_range(&err, "Reach", 0, 1, 2);
+        assert!(err.to_string().ends_with("defined functions are 1..=2"), "{err}");
+
+        let mut explicit: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        explicit.insert("Reach".to_string(), vec![0]);
+        let err = rejection(translate(&wasm, &explicit), "index 0 is the import");
+        assert_out_of_range(&err, "Reach", 0, 1, 2);
+
+        translate_embedded(&wasm).expect("the module itself translates");
+    }
+
+    /// Where the explicit map and the embedded section disagree, that
+    /// disagreement is still what is reported, even when the explicit indices
+    /// are also out of range: the range check runs on the reconciled map.
+    #[test]
+    fn an_explicit_embedded_mismatch_wins_over_the_range_check() {
+        let mut wasm = baseline_wasm();
+        let payload = spec_funcs_payload(&[("Reach", &[0])]);
+        append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload);
+        let mut explicit: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        explicit.insert("Reach".to_string(), vec![99]);
+        let err = rejection(translate(&wasm, &explicit), "the two sources disagree");
+        assert!(
+            matches!(err, WasmToVError::EmbeddedSpecMismatch { .. }),
+            "{err:?}"
+        );
+    }
+
+    // --- #435: canonical encodings ---------------------------------------
+
+    /// A spec name written twice is refused, as the `inference.hspecs` decoder
+    /// refuses one. Before #435 the last entry silently won, dropping the
+    /// first entry's indices from the omitted set.
+    #[test]
+    fn embedded_spec_funcs_duplicate_spec_name_is_rejected() {
+        let mut wasm = baseline_wasm();
+        let payload = spec_funcs_payload(&[("Reach", &[0]), ("Reach", &[])]);
+        append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload);
+        let message = parse_rejection(translate_embedded(&wasm), "`Reach` is written twice");
+        assert_eq!(message, "spec_funcs section: duplicate spec name `Reach`");
+    }
+
+    /// One name-section subsection: `id`, then its length-prefixed body.
+    fn name_subsection(id: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![id];
+        encode_leb128_u32(u32::try_from(body.len()).unwrap(), &mut out);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// The function-names subsection (id 1) naming each `(index, name)`.
+    fn function_names(names: &[(u32, &str)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        encode_leb128_u32(u32::try_from(names.len()).unwrap(), &mut body);
+        for (index, name) in names {
+            encode_leb128_u32(*index, &mut body);
+            encode_leb128_u32(u32::try_from(name.len()).unwrap(), &mut body);
+            body.extend_from_slice(name.as_bytes());
+        }
+        name_subsection(1, &body)
+    }
+
+    /// The local-names subsection (id 2) naming one local of one function.
+    fn local_name(function: u32, local: u32, name: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        encode_leb128_u32(1, &mut body); // one function
+        encode_leb128_u32(function, &mut body);
+        encode_leb128_u32(1, &mut body); // one local
+        encode_leb128_u32(local, &mut body);
+        encode_leb128_u32(u32::try_from(name.len()).unwrap(), &mut body);
+        body.extend_from_slice(name.as_bytes());
+        name_subsection(2, &body)
+    }
+
+    /// The baseline module with its `name` section replaced by `payload`.
+    fn wasm_with_name_section(payload: &[u8]) -> Vec<u8> {
+        let mut wasm = baseline_wasm_without_custom_section("name");
+        append_custom_section(&mut wasm, "name", payload);
+        wasm
+    }
+
+    /// A well-formed name section is still accepted, and names the function.
+    #[test]
+    fn a_canonical_name_section_is_accepted() {
+        let wasm = wasm_with_name_section(&function_names(&[(0, "entry")]));
+        let v = translate_embedded(&wasm).expect("one function-name subsection is canonical");
+        assert!(v.contains("Definition entry"), "{v}");
+    }
+
+    /// A second function-name subsection is refused. Before #435 it replaced
+    /// the first, so `entry` silently became `renamed`.
+    #[test]
+    fn a_repeated_function_name_subsection_is_rejected() {
+        let mut payload = function_names(&[(0, "entry")]);
+        payload.extend(function_names(&[(0, "renamed")]));
+        let message = parse_rejection(
+            translate_embedded(&wasm_with_name_section(&payload)),
+            "two function-name subsections",
+        );
+        assert_eq!(message, "name section: duplicate function-name subsection");
+    }
+
+    #[test]
+    fn a_repeated_module_name_subsection_is_rejected() {
+        let mut payload = name_section_payload_with_module("First");
+        payload.extend(name_section_payload_with_module("Second"));
+        let message = parse_rejection(
+            translate_embedded(&wasm_with_name_section(&payload)),
+            "two module-name subsections",
+        );
+        assert_eq!(message, "name section: duplicate module-name subsection");
+    }
+
+    #[test]
+    fn a_repeated_local_name_subsection_is_rejected() {
+        let mut payload = local_name(0, 0, "a");
+        payload.extend(local_name(0, 0, "b"));
+        let message = parse_rejection(
+            translate_embedded(&wasm_with_name_section(&payload)),
+            "two local-name subsections",
+        );
+        assert_eq!(message, "name section: duplicate local-name subsection");
+    }
+
+    /// A function name for an index the module does not have is refused.
+    #[test]
+    fn a_function_name_index_out_of_range_is_rejected() {
+        let payload = function_names(&[(0, "entry"), (5, "ghost")]);
+        let message = parse_rejection(
+            translate_embedded(&wasm_with_name_section(&payload)),
+            "function 5 does not exist",
+        );
+        assert_eq!(
+            message,
+            "name section: function index 5 is out of range for a module with 1 function(s)"
+        );
+    }
+
+    /// Local names for a function the module does not have, and a local name
+    /// past a function's parameters and locals, are both refused.
+    #[test]
+    fn local_name_indices_out_of_range_are_rejected() {
+        let message = parse_rejection(
+            translate_embedded(&wasm_with_name_section(&local_name(5, 0, "x"))),
+            "function 5 does not exist",
+        );
+        assert_eq!(
+            message,
+            "name section: local names are given for function index 5, which is out of range \
+             for a module with 1 function(s)"
+        );
+        let message = parse_rejection(
+            translate_embedded(&wasm_with_name_section(&local_name(0, 1000, "x"))),
+            "function 0 has no local 1000",
+        );
+        assert!(
+            message.starts_with(
+                "name section: local index 1000 of function index 0 is out of range for its "
+            ),
+            "{message}"
+        );
+    }
 }
 
 // Scenario 7: Empty spec block surfaces a per-spec entry (B1 regression)
