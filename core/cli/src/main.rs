@@ -1640,6 +1640,23 @@ fn run() {
         process::exit(1);
     }
 
+    // Refuse proof mode at a target that cannot carry it here, where the mode
+    // and the target are both known, and not only in code generation: by then
+    // the artifacts an earlier build wrote have been cleared, and a refusal the
+    // flags alone decide would have deleted a contract or a proof it never
+    // meant to replace. After the layout refusal above, as code generation
+    // orders its own two.
+    if args.codegen
+        && matches!(args.mode, Some(CliMode::Proof))
+        && let Err(refusal) = inference_wasm_codegen::check_proof_target_support(
+            inference_wasm_codegen::CompilationMode::Proof,
+            target,
+        )
+    {
+        eprintln!("Error: {refusal}");
+        process::exit(1);
+    }
+
     // Refuse a proof artifact for a module that imports its memory, as soon as
     // the layout is known: the layout alone decides it. The predicate is the
     // `.v` request, written only under `--codegen`, rather than the mode, so
