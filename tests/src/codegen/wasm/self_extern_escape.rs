@@ -13,7 +13,8 @@
 //! parameter states that the foreign body may store through the address it
 //! denotes, and the linker holds the merged body to that statement; a
 //! declaration marking nothing `mut` links only against a body that records no
-//! store at all, so a receiver handed to one is read where it lies.
+//! store outside its own stack frames, so a receiver handed to one is read where
+//! it lies.
 //!
 //! The fixtures pin both directions. Five drive the escape through a different
 //! syntactic position — whole receiver, sub-object, nested block, nested
@@ -319,8 +320,8 @@ mod self_extern_escape_tests {
     /// declaration marks no parameter `mut`.
     ///
     /// A declaration with an empty write set links only against a merged body
-    /// that records no store at all, so nothing the receiver's address is handed
-    /// to can disturb it. `Writable.touch` sits in the same module handing its
+    /// that records no store outside its own stack frames, so nothing the
+    /// receiver's address is handed to can disturb it. `Writable.touch` sits in the same module handing its
     /// own receiver to a `mut`-declaring external and keeps its copy, which is
     /// what makes this a per-declaration decision rather than a property of the
     /// module: a gate keyed on the module having imports would copy both.

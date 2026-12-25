@@ -1,10 +1,10 @@
 //! The compiler's exact compile-time integer.
 //!
 //! Every pass that computes with a source value before the program runs — the
-//! module-constant evaluator, the analysis rules that fold literals, the code
-//! generator and the specification translator — computes with [`ConstInt`]. It
-//! holds every integer in `-(2^128 - 1)..=2^128 - 1`: every value of every
-//! integer type, and the negation of each.
+//! module-constant evaluator, the analysis rules that fold literals, the range
+//! analysis, the code generator and the specification translator — computes with
+//! [`ConstInt`]. It holds every integer in `-(2^128 - 1)..=2^128 - 1`: every
+//! value of every integer type, and the negation of each.
 //!
 //! Exact arithmetic is checked: a sum, difference or product outside that range
 //! is `None`, which a caller reports as a result beyond the 128-bit range rather

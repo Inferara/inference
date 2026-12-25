@@ -68,7 +68,8 @@ pub(crate) const VERSION: u32 = func_list::EXACT_VERSION;
 /// [`FuncList::Exact`] names the guarded functions, so a walk can ask whether it
 /// reached one of them, while [`FuncList::Opaque`] says only that the module has
 /// at least one and that its producer can no longer say which — which leaves
-/// every function of that module a candidate.
+/// every function of that module a candidate, bar a shared routine another input
+/// answers for.
 pub(crate) type CheckedGuards = FuncList;
 
 /// Decodes the `inference.checked` payload into what its module claims.

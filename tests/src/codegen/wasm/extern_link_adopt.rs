@@ -24,6 +24,7 @@ mod extern_link_adopt_tests {
     use inference::wasm_link::{resolve_external_modules, SearchPath};
     use inference::{ExternalSpecPolicy, LinkOptions, LinkOutput, LinkWarning};
     use inference_wasm_codegen::CompilationMode;
+    use std::collections::BTreeMap;
 
     /// The library whose single specification is universal, so a link adopts all
     /// of it and reports nothing left behind.
@@ -74,6 +75,7 @@ mod extern_link_adopt_tests {
             None,
             &LinkOptions {
                 external_specs: policy,
+                entry_stack_reserves: BTreeMap::new(),
             },
         )
         .unwrap_or_else(|e| panic!("link failed for {program}: {e}"))
@@ -499,6 +501,7 @@ spec Aliased {
             None,
             &LinkOptions {
                 external_specs: ExternalSpecPolicy::Adopt,
+                entry_stack_reserves: BTreeMap::new(),
             },
         )
         .expect("a library naming a specification function like a top-level one is adoptable");
@@ -556,6 +559,7 @@ spec Aliased {
             Some(&externals.contracts),
             &LinkOptions {
                 external_specs: ExternalSpecPolicy::Adopt,
+                entry_stack_reserves: BTreeMap::new(),
             },
         )
         .expect("the resolved library links");
