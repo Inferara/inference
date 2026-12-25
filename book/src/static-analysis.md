@@ -487,10 +487,11 @@ plain local is narrowed by a condition; an index read from a field or an
 element is proven by its type alone, so the fix is to bind it to a local and
 guard that.
 
-The analysis does not track `u128` or `i128` values, so a condition on one
-proves nothing about an index. Convert to a 32-bit local first and guard that
-local; a checked `x as u32` traps on a value the target cannot hold, but leaves
-the local anywhere in `u32`, so the guard is still needed.
+A 128-bit value cannot index an array directly (A019), but a condition on one
+bounds the index converted from it. Guard the 128-bit local, then convert:
+`if x < 8 { r = a[x as u32]; }`. For an `i128`, guard both ends. With only the
+upper one, `x as i32` can be negative and is rejected, while a checked
+`x as u32` is accepted but halts the program on a negative `x`.
 
 An `assert` proves nothing for A056: it establishes its condition only by
 halting when the condition is false, which is the outcome the rule exists to
