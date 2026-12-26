@@ -363,7 +363,7 @@ mod scenario_3_custom_section_round_trip {
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let v = inference::wasm_to_v(
-            "Mod",
+            "output",
             output.wasm(),
             &empty,
             &inference::HSpecMap::default(),
@@ -489,10 +489,9 @@ mod scenario_4_per_spec_emission {
     /// alphabetically. Each spec yields a `ValidSpec <mod> <mod>__<Spec>_specs`
     /// theorem.
     ///
-    /// Note: the codegen always embeds module name `"output"` into the WASM
-    /// name section, which the translator's custom-name-section handling uses
-    /// to override the caller-supplied `mod_name`. So even though we pass
-    /// `"Mod"` to `wasm_to_v`, the generated `.v` references `output`.
+    /// Note: the codegen helper embeds module name `"output"` into the WASM
+    /// name section, and the translator refuses any other requested name, so
+    /// `wasm_to_v` is called under `"output"` too.
     #[test]
     fn two_specs_yield_sorted_per_spec_definitions_and_theorems() {
         let source = r#"fn one() -> i32 { return 1; } fn two() -> i32 { return 2; } spec A { fn p() { assert(one() == 1); } } spec B { fn q() { assert(two() == 2); } }"#;
@@ -500,7 +499,7 @@ mod scenario_4_per_spec_emission {
 
         // Pass the in-memory map explicitly to bypass the binary embedding path.
         let map = output.spec_func_indices_by_spec().clone();
-        let v = inference::wasm_to_v("Mod", output.wasm(), &map, &inference::HSpecMap::default())
+        let v = inference::wasm_to_v("output", output.wasm(), &map, &inference::HSpecMap::default())
             .expect("translate ok");
 
         let pos_a = v.find("Definition output__A_specs");
@@ -711,8 +710,8 @@ mod scenario_4_per_spec_emission {
         // disagreeing with the embedded one. Obligations ride along in the
         // embedded `inference.hspecs` section (empty explicit hspecs adopts it).
         let map = output.spec_func_indices_by_spec().clone();
-        // mod_name argument is overridden by the embedded "output" module name.
-        let v = inference::wasm_to_v("M", output.wasm(), &map, &inference::HSpecMap::default())
+        // The requested name is the embedded "output" module name.
+        let v = inference::wasm_to_v("output", output.wasm(), &map, &inference::HSpecMap::default())
             .expect("translate ok");
         assert!(
             v.contains("Definition output__A_specs : list hassert :="),
@@ -747,8 +746,7 @@ mod scenario_5_empty_list {
     /// is empty.
     ///
     /// The codegen embeds module name `"output"` into the WASM name section,
-    /// so even though we pass `"Empty"`, the module definition is named
-    /// `output`. With no specs, the translator emits no per-spec `ValidSpec`
+    /// and the translation is requested under the same name. With no specs, the translator emits no per-spec `ValidSpec`
     /// theorem — only the always-present 1-ary `ValidModule` one.
     #[test]
     fn empty_map_yields_no_spec_definition() {
@@ -756,7 +754,7 @@ mod scenario_5_empty_list {
         let output = compile(source, CompilationMode::Proof);
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let v = inference::wasm_to_v(
-            "Empty",
+            "output",
             output.wasm(),
             &empty,
             &inference::HSpecMap::default(),
@@ -787,7 +785,7 @@ mod scenario_5_empty_list {
         // Avoid `S` here: it shadows the Peano successor constructor and is
         // now rejected by `validate_rocq_identifier`.
         map.insert("MySpec".to_string(), Vec::new());
-        let v = inference::wasm_to_v("Mod", output.wasm(), &map, &inference::HSpecMap::default())
+        let v = inference::wasm_to_v("output", output.wasm(), &map, &inference::HSpecMap::default())
             .expect("translate ok");
         assert!(
             v.contains("Definition output__MySpec_specs : list hassert := (@nil hassert)."),
@@ -1161,7 +1159,7 @@ mod scenario_6b_embedded_data_validation {
         append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload);
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let err = inference::wasm_to_v("Mod", &wasm, &empty, &inference::HSpecMap::default())
+        let err = inference::wasm_to_v("output", &wasm, &empty, &inference::HSpecMap::default())
             .expect_err("expected decode-boundary rejection of `foo__bar`");
         let typed: Option<&inference_wasm_to_v_translator::errors::WasmToVError> =
             err.downcast_ref();
@@ -1177,15 +1175,14 @@ mod scenario_6b_embedded_data_validation {
         );
     }
 
-    /// B3: a hand-crafted binary whose `name` section overrides `mod_name` with
-    /// an invalid identifier (`bad-name`) must be re-validated immediately after
-    /// the override; the validated CLI argument cannot rescue an invalid
-    /// embedded name.
+    /// B3: a hand-crafted binary whose `name` section carries an invalid
+    /// identifier (`bad-name`) is refused for that identifier; the validated
+    /// CLI argument cannot rescue an invalid embedded name.
     #[test]
     fn embedded_name_section_with_invalid_module_name_is_rejected() {
         // Strip the codegen-emitted `name` section first; the parser rejects
         // duplicate `name` custom sections, so appending a second one would
-        // be caught before the override-then-validate path runs.
+        // be caught before the embedded name is validated.
         let mut wasm = baseline_wasm_without_custom_section("name");
         let payload = name_section_payload_with_module("bad-name");
         append_custom_section(&mut wasm, "name", &payload);
@@ -1222,7 +1219,7 @@ mod scenario_6b_embedded_data_validation {
         append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload);
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let err = inference::wasm_to_v("Mod", &wasm, &empty, &inference::HSpecMap::default())
+        let err = inference::wasm_to_v("output", &wasm, &empty, &inference::HSpecMap::default())
             .expect_err("truncated LEB128 must be rejected");
         let typed: Option<&inference_wasm_to_v_translator::errors::WasmToVError> =
             err.downcast_ref();
@@ -1250,7 +1247,7 @@ mod scenario_6b_embedded_data_validation {
         append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload);
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let err = inference::wasm_to_v("Mod", &wasm, &empty, &inference::HSpecMap::default())
+        let err = inference::wasm_to_v("output", &wasm, &empty, &inference::HSpecMap::default())
             .expect_err("overflowing count must be rejected");
         let typed: Option<&inference_wasm_to_v_translator::errors::WasmToVError> =
             err.downcast_ref();
@@ -1277,7 +1274,7 @@ mod scenario_6b_embedded_data_validation {
         append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload);
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let err = inference::wasm_to_v("Mod", &wasm, &empty, &inference::HSpecMap::default())
+        let err = inference::wasm_to_v("output", &wasm, &empty, &inference::HSpecMap::default())
             .expect_err("invalid UTF-8 spec name must be rejected");
         let typed: Option<&inference_wasm_to_v_translator::errors::WasmToVError> =
             err.downcast_ref();
@@ -1310,7 +1307,7 @@ mod scenario_6b_embedded_data_validation {
         append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload);
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let err = inference::wasm_to_v("Mod", &wasm, &empty, &inference::HSpecMap::default())
+        let err = inference::wasm_to_v("output", &wasm, &empty, &inference::HSpecMap::default())
             .expect_err("unsupported spec_funcs version must be rejected");
         let typed: Option<&inference_wasm_to_v_translator::errors::WasmToVError> =
             err.downcast_ref();
@@ -1340,7 +1337,7 @@ mod scenario_6b_embedded_data_validation {
         append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload_b);
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let err = inference::wasm_to_v("Mod", &wasm, &empty, &inference::HSpecMap::default())
+        let err = inference::wasm_to_v("output", &wasm, &empty, &inference::HSpecMap::default())
             .expect_err("duplicate `inference.spec_funcs` sections must be rejected");
         let typed: Option<&inference_wasm_to_v_translator::errors::WasmToVError> =
             err.downcast_ref();
@@ -1374,7 +1371,7 @@ mod scenario_6b_embedded_data_validation {
         append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload);
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let err = inference::wasm_to_v("Mod", &wasm, &empty, &inference::HSpecMap::default())
+        let err = inference::wasm_to_v("output", &wasm, &empty, &inference::HSpecMap::default())
             .expect_err("trailing bytes must be rejected");
         let typed: Option<&inference_wasm_to_v_translator::errors::WasmToVError> =
             err.downcast_ref();
@@ -1407,7 +1404,7 @@ mod scenario_6b_embedded_data_validation {
         append_custom_section(&mut wasm, inference::SPEC_FUNCS_SECTION_NAME, &payload);
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let err = inference::wasm_to_v("Mod", &wasm, &empty, &inference::HSpecMap::default())
+        let err = inference::wasm_to_v("output", &wasm, &empty, &inference::HSpecMap::default())
             .expect_err("over-large idx_count must be rejected");
         let typed: Option<&inference_wasm_to_v_translator::errors::WasmToVError> =
             err.downcast_ref();
@@ -1435,7 +1432,7 @@ mod scenario_6b_embedded_data_validation {
         append_custom_section(&mut wasm, "name", &payload);
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let err = inference::wasm_to_v("Mod", &wasm, &empty, &inference::HSpecMap::default())
+        let err = inference::wasm_to_v("output", &wasm, &empty, &inference::HSpecMap::default())
             .expect_err("duplicate `name` sections must be rejected");
         let typed: Option<&inference_wasm_to_v_translator::errors::WasmToVError> =
             err.downcast_ref();
@@ -1450,29 +1447,67 @@ mod scenario_6b_embedded_data_validation {
         }
     }
 
-    /// Positive test: a single embedded `name` section overrides the
-    /// caller-supplied `mod_name` argument, and that override flows into
-    /// the emitted Rocq output (it determines the `Definition <mod> : module`
-    /// identifier prefix).
+    /// A binary that names itself in its `name` section is translated only
+    /// under that name (#518). Before, the embedded name silently replaced the
+    /// requested one: `wasm_to_v("Caller", …)` returned a `.v` defining
+    /// `Embedded`.
     #[test]
-    fn embedded_name_section_overrides_caller_mod_name() {
-        // Strip the codegen-emitted `name` section, then append one whose
-        // module name differs from the caller-supplied `Caller` argument.
+    fn embedded_module_name_that_differs_from_the_requested_one_is_rejected() {
+        use inference_wasm_to_v_translator::errors::WasmToVError;
+
+        let mut wasm = baseline_wasm_without_custom_section("name");
+        let payload = name_section_payload_with_module("Embedded");
+        append_custom_section(&mut wasm, "name", &payload);
+
+        let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        let err = inference::wasm_to_v("Caller", &wasm, &empty, &inference::HSpecMap::default())
+            .expect_err("neither spelling may silently name the artifact");
+        match err.downcast_ref::<WasmToVError>() {
+            Some(WasmToVError::EmbeddedModuleNameMismatch {
+                requested,
+                embedded,
+            }) => {
+                assert_eq!(requested, "Caller");
+                assert_eq!(embedded, "Embedded");
+            }
+            other => panic!("expected EmbeddedModuleNameMismatch, got {other:?}"),
+        }
+        let message = err.to_string();
+        assert!(
+            message.contains("`Caller`") && message.contains("`Embedded`"),
+            "the message names both spellings: {message}"
+        );
+    }
+
+    /// The same binary under its own name translates, and that name is the
+    /// module identifier.
+    #[test]
+    fn embedded_module_name_that_matches_the_requested_one_translates() {
         let mut wasm = baseline_wasm_without_custom_section("name");
         let payload = name_section_payload_with_module("Embedded");
         append_custom_section(&mut wasm, "name", &payload);
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let v_output =
-            inference::wasm_to_v("Caller", &wasm, &empty, &inference::HSpecMap::default())
-                .expect("override-then-validate must succeed for a valid embedded name");
+            inference::wasm_to_v("Embedded", &wasm, &empty, &inference::HSpecMap::default())
+                .expect("a matching name translates");
         assert!(
             v_output.contains("Definition Embedded : module"),
-            "embedded module name should drive the module identifier; got:\n{v_output}"
+            "the module name is the module identifier; got:\n{v_output}"
         );
+    }
+
+    /// A binary with no `name` section takes the requested name.
+    #[test]
+    fn a_binary_without_a_name_section_takes_the_requested_module_name() {
+        let wasm = baseline_wasm_without_custom_section("name");
+        let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        let v_output =
+            inference::wasm_to_v("Caller", &wasm, &empty, &inference::HSpecMap::default())
+                .expect("a binary that does not name itself translates under any free name");
         assert!(
-            !v_output.contains("Definition Caller : module"),
-            "caller-supplied mod_name should not appear once an embedded name overrides it; got:\n{v_output}"
+            v_output.contains("Definition Caller : module"),
+            "the requested name is the module identifier; got:\n{v_output}"
         );
     }
 }
@@ -1509,7 +1544,7 @@ mod scenario_7_empty_spec {
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let v = inference::wasm_to_v(
-            "Mod",
+            "output",
             output.wasm(),
             &empty,
             &inference::HSpecMap::default(),
@@ -1549,7 +1584,7 @@ mod scenario_7_empty_spec {
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let v = inference::wasm_to_v(
-            "Mod",
+            "output",
             output.wasm(),
             &empty,
             &inference::HSpecMap::default(),
@@ -1626,7 +1661,7 @@ mod scenario_7b_spec_methods {
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let v = inference::wasm_to_v(
-            "Mod",
+            "output",
             output.wasm(),
             &empty,
             &inference::HSpecMap::default(),
@@ -1688,7 +1723,7 @@ mod scenario_8_compile_mode_no_section {
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let v = inference::wasm_to_v(
-            "Mod",
+            "output",
             output.wasm(),
             &empty,
             &inference::HSpecMap::default(),
@@ -1713,14 +1748,14 @@ mod scenario_9_explicit_vs_embedded {
     /// `parse` step compares the two and proceeds when they agree, emitting
     /// the expected per-spec definitions.
     ///
-    /// The WASM-embedded module name `"output"` overrides `mod_name`.
+    /// The requested name is the WASM-embedded module name, `"output"`.
     #[test]
     fn explicit_map_matching_codegen_output_translates_ok() {
         let source = r#"fn one() -> i32 { return 1; } fn two() -> i32 { return 2; } spec A { fn p() { assert(one() == 1); } } spec B { fn q() { assert(two() == 2); } }"#;
         let output = compile(source, CompilationMode::Proof);
         let explicit = output.spec_func_indices_by_spec().clone();
         let v = inference::wasm_to_v(
-            "Mod",
+            "output",
             output.wasm(),
             &explicit,
             &inference::HSpecMap::default(),
@@ -1753,7 +1788,7 @@ mod scenario_9_explicit_vs_embedded {
         bogus.insert("B".to_string(), vec![100]);
 
         let result = inference::wasm_to_v(
-            "Mod",
+            "output",
             output.wasm(),
             &bogus,
             &inference::HSpecMap::default(),
@@ -1787,14 +1822,14 @@ mod scenario_10_wasm_to_v_compile_mode {
     /// per-spec `ValidSpec` theorem. The 1-ary `ValidModule` theorem, however,
     /// is emitted for every module regardless of specs.
     ///
-    /// The WASM-embedded module name `"output"` overrides `mod_name`.
+    /// The requested name is the WASM-embedded module name, `"output"`.
     #[test]
     fn compile_mode_binary_translates_to_specless_v() {
         let source = r#"spec A { fn p() -> i32 { return 1; } } spec B { fn q() -> i32 { return 2; } }"#;
         let output = compile(source, CompilationMode::Compile);
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let v = inference::wasm_to_v(
-            "Mod",
+            "output",
             output.wasm(),
             &empty,
             &inference::HSpecMap::default(),

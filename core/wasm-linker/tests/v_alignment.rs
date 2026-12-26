@@ -1063,17 +1063,15 @@ fn an_adopted_application_names_the_merged_body_by_index() {
     );
 }
 
-/// The documented carve-out, proven rather than argued: the linker restates the
-/// translator's *structural* identifier rule and not its stdlib/keyword
-/// denylist, so a key that shadows a Rocq stdlib name links and is refused one
-/// phase later — before any artifact is written.
+/// The linker and the translator hold a spec key to the same structural rule,
+/// and neither holds it to the Rocq stdlib/keyword denylist: a spec key is only
+/// ever emitted joined to the module name, so a key that spells a stdlib name
+/// shadows nothing (#518). It links and it translates.
 ///
 /// `eq` + `refl` is the reachable instance: two denylist entries contain `_`, so
 /// the fold can reach one.
 #[test]
-fn an_adopted_key_that_is_a_rocq_keyword_links_and_is_refused_by_the_translator() {
-    use inference_wasm_to_v_translator::errors::WasmToVError;
-
+fn an_adopted_key_that_spells_a_rocq_stdlib_name_links_and_translates() {
     let lib = proof_mode_library("refl");
     let main = main_importing_sum_from("eq");
     let linked = link_adopting("eq", &main, &lib)
@@ -1081,14 +1079,11 @@ fn an_adopted_key_that_is_a_rocq_keyword_links_and_is_refused_by_the_translator(
 
     let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
     let empty_hspecs = inference_hassert::HSpecMap::default();
-    let err = translate_bytes("Prog", &linked, &empty, &empty_hspecs)
-        .expect_err("the translator's denylist must refuse it");
-    let downcast = err
-        .downcast_ref::<WasmToVError>()
-        .unwrap_or_else(|| panic!("expected a typed translator error, got {err}"));
+    let v = translate_bytes("Prog", &linked, &empty, &empty_hspecs)
+        .expect("the translator's spec-name rule is structural too");
     assert!(
-        matches!(downcast, WasmToVError::RocqStdlibShadow { name } if name == "eq_refl"),
-        "expected the stdlib-shadow rejection naming the key, got {downcast}"
+        v.contains("Prog__eq_refl_specs"),
+        "the key is emitted joined to the module name:\n{v}"
     );
 }
 

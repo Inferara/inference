@@ -530,15 +530,12 @@ with an unfilled proof, to be discharged against the merged module. That is what
 makes it sound across everything the merge changes about the library's
 environment — one shared linear memory, remapped globals, renumbered calls.
 
-The linker restates the translator's **structural** identifier rule
-(`spec_name_problem`) but not its Rocq stdlib/keyword denylist, which it would
-have to track by hand. A name the linker admits and the translator refuses fails
-at translation in the same `infc -v` invocation, before any artifact is written,
-and a test in this crate pins that the denylist is the only thing in that
-direction — in both directions, so the deferral cannot widen silently. Two
-denylist entries contain `_` (`eq_refl`, `well_founded`), so the gap is
-reachable: a library spec named `refl` bound under logical module `eq` folds to
-`eq_refl`. The cost is a message that names the identifier but not the library.
+The linker restates the translator's spec-name rule (`spec_name_problem`), and a
+test in this crate pins the two to each other. The rule is structural: neither
+side holds a spec key to the Rocq stdlib/keyword denylist, because a spec name
+is only ever emitted joined to the module name. A library spec named `refl`
+bound under logical module `eq` folds to `eq_refl`, which links and translates
+to `<module>__eq_refl_specs`.
 
 The other direction has one entry of its own: the linker refuses a key ending in
 `_`, which `validate_rocq_identifier` admits. The translator enforces that

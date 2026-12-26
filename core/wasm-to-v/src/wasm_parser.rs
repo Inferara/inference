@@ -105,6 +105,7 @@ use crate::errors::WasmToVError;
 use crate::gallina::neutralize_comment_delimiters;
 use crate::rocq_names::{
     sanitize_rocq_identifier, validate_module_name_available, validate_rocq_identifier,
+    validate_spec_name,
 };
 use crate::translator::WasmParseData;
 
@@ -118,8 +119,15 @@ use crate::translator::WasmParseData;
 ///
 /// # Parameters
 ///
-/// - `mod_name`: The Rocq module name for generated definitions (may be overridden by WASM custom name section)
+/// - `mod_name`: The Rocq module name for generated definitions. A binary
+///   that names itself in its `name` section must carry the same name:
+///   a different one is [`WasmToVError::EmbeddedModuleNameMismatch`]
 /// - `bytes`: Raw WASM bytecode to translate
+/// - `spec_funcs_by_spec`: the spec functions of each spec, by function
+///   index; empty to take them from the binary's `inference.spec_funcs`
+///   section
+/// - `hspecs_by_spec`: the obligations of each spec; empty to take them
+///   from the binary's `inference.hspecs` section
 ///
 /// # Returns
 ///
@@ -142,13 +150,22 @@ use crate::translator::WasmParseData;
 ///
 /// Basic usage:
 ///
-/// ```ignore
+/// ```no_run
+/// use inference_hassert::HSpecMap;
 /// use inference_wasm_to_v_translator::wasm_parser::translate_bytes;
 /// use rustc_hash::FxHashMap;
 ///
+/// # fn main() -> anyhow::Result<()> {
 /// let wasm_bytes = std::fs::read("output.wasm")?;
-/// let rocq_code = translate_bytes("my_module", &wasm_bytes, &FxHashMap::default())?;
+/// let rocq_code = translate_bytes(
+///     "my_module",
+///     &wasm_bytes,
+///     &FxHashMap::default(),
+///     &HSpecMap::default(),
+/// )?;
 /// std::fs::write("output.v", rocq_code)?;
+/// # Ok(())
+/// # }
 /// ```
 ///
 /// Integration with Inference compiler:
@@ -161,10 +178,15 @@ use crate::translator::WasmParseData;
 /// let source = std::fs::read_to_string("program.inf")?;
 /// let arena = parse(&source)?;
 /// let typed_context = type_check(arena)?;
-/// let codegen_output = codegen(&typed_context)?;
+/// let codegen_output = codegen(&typed_context, "Program")?;
 ///
-/// // Translate to Rocq
-/// let rocq_code = translate_bytes("Program", codegen_output.wasm(), &FxHashMap::default())?;
+/// // Translate to Rocq, under the name the module was built with.
+/// let rocq_code = translate_bytes(
+///     "Program",
+///     codegen_output.wasm(),
+///     codegen_output.spec_func_indices_by_spec(),
+///     codegen_output.hspecs(),
+/// )?;
 /// std::fs::write("program.v", rocq_code)?;
 /// ```
 pub fn translate_bytes(
@@ -183,8 +205,10 @@ pub fn translate_bytes(
     // names for its preamble, the proof contract and the host binder, which
     // the module record cannot take.
     validate_module_name_available(mod_name)?;
+    // A spec name is only ever emitted joined to the module name, so it is
+    // held to the structural rules alone: no keyword or stdlib denylist.
     for spec_name in spec_funcs_by_spec.keys() {
-        validate_rocq_identifier(spec_name)?;
+        validate_spec_name(spec_name)?;
     }
 
     match parse(
@@ -449,15 +473,25 @@ fn parse(
                         let name = name?;
                         match name {
                             inf_wasmparser::Name::Module { name, .. } => {
-                                wasm_parse_data.mod_name = name.to_string();
                                 // The embedded `name` section bypasses the
-                                // CLI-side validation. Re-run validation so
-                                // a hand-crafted binary cannot smuggle an
-                                // invalid identifier — or a name the
-                                // generated `.v` reserves — into Rocq
-                                // emission.
-                                validate_rocq_identifier(&wasm_parse_data.mod_name)?;
-                                validate_module_name_available(&wasm_parse_data.mod_name)?;
+                                // CLI-side validation. Validate it first, so
+                                // a hand-crafted binary that carries an
+                                // invalid identifier, or a name the generated
+                                // `.v` reserves, is refused for that reason.
+                                validate_rocq_identifier(name)?;
+                                validate_module_name_available(name)?;
+                                // The requested name and the embedded one
+                                // must agree. Neither silently wins: the
+                                // caller names the artifact it asked for, and
+                                // the binary names the one it is (#518).
+                                if name != wasm_parse_data.mod_name {
+                                    return Err(anyhow::anyhow!(
+                                        WasmToVError::EmbeddedModuleNameMismatch {
+                                            requested: wasm_parse_data.mod_name.clone(),
+                                            embedded: name.to_string(),
+                                        }
+                                    ));
+                                }
                             }
                             inf_wasmparser::Name::Function(func_names) => {
                                 let mut func_names_map = HashMap::new();
@@ -732,9 +766,9 @@ fn decode_spec_funcs_section(data: &[u8]) -> anyhow::Result<FxHashMap<String, Ve
             ))));
         }
         // Validate at the decode boundary so a hand-crafted binary cannot
-        // smuggle an invalid Rocq identifier (empty name, `__`, reserved
-        // keyword, stdlib shadow) past `translate()`'s per-spec check.
-        validate_rocq_identifier(&name)?;
+        // smuggle a name the joined identifiers cannot spell (empty name,
+        // illegal character, `__`) past `translate()`'s per-spec check.
+        validate_spec_name(&name)?;
 
         let idx_count = reader
             .read_var_u32()

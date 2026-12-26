@@ -238,10 +238,10 @@ The translator assumes a Rocq context supplying two logical libraries,
 `Require` lines at the top of every emitted `.v` file:
 
 ```coq
-Require Import List.
-Require Import String.
-Require Import BinNat.
-Require Import ZArith.
+From Coq Require Import List.
+From Coq Require Import String.
+From Coq Require Import BinNat.
+From Coq Require Import ZArith.
 From Wasm Require Import bytes numerics datatypes host.
 From WasmVerifier Require Import Assertions Verifier.
 ```
@@ -634,10 +634,10 @@ antecedent, an `if` guard, a cross-call into `check`, a universal `@`, a
 `==` comparison, and a nested `exists` block:
 
 ```coq
-Require Import List.
-Require Import String.
-Require Import BinNat.
-Require Import ZArith.
+From Coq Require Import List.
+From Coq Require Import String.
+From Coq Require Import BinNat.
+From Coq Require Import ZArith.
 From Wasm Require Import bytes numerics datatypes host.
 From WasmVerifier Require Import Assertions Verifier.
 
@@ -890,8 +890,16 @@ prints the file rename (`'host.inf' -> 'host_module.inf'`) for a reserved
 name. The module name is
 normally the source file's stem. When the binary's `name` section carries
 a module name, which `codegen` writes from its `module_name` argument,
-that name takes precedence over the one passed to `wasm_to_v` and is
-checked the same way.
+that name is checked the same way and must be the one passed to
+`wasm_to_v`: a different one is refused with
+`WasmToVError::EmbeddedModuleNameMismatch`, so neither spelling silently
+names the artifact.
+
+A spec name is not held to the keyword and prelude lists. It is only ever
+emitted joined to the module name (`<module>__<spec>_specs`,
+`valid_<module>__<spec>`), so `spec list` emits `prog__list_specs` and
+shadows nothing. It is checked structurally: an ASCII letter, then letters,
+digits and `_`, no `__`, no trailing `_`, at most 255 characters.
 
 The boundary is the stub's vocabulary, not the full real library. A name
 that only the real `Wasm` or `WasmVerifier` libraries declare is not
@@ -917,10 +925,10 @@ call-argument choice, filters them through `assume` blocks, and
 cross-calls `double`:
 
 ```coq
-Require Import List.
-Require Import String.
-Require Import BinNat.
-Require Import ZArith.
+From Coq Require Import List.
+From Coq Require Import String.
+From Coq Require Import BinNat.
+From Coq Require Import ZArith.
 From Wasm Require Import bytes numerics datatypes host.
 From WasmVerifier Require Import Assertions Verifier Exists.
 

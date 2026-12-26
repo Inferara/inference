@@ -106,6 +106,26 @@ pub enum WasmToVError {
         fix_hint: String,
     },
 
+    /// The WASM binary names itself in its `name` section, and that name is
+    /// not the module name `translate_bytes` was asked for. The emitted `.v`
+    /// is named after its module (`Definition <module> : module`,
+    /// `Theorem valid_<module>`), so neither spelling may silently win. A
+    /// binary with no module name in its `name` section takes the requested
+    /// one.
+    ///
+    /// * `requested`: the `mod_name` the caller passed.
+    /// * `embedded`: the module name the binary carries.
+    #[error(
+        "the module name `{requested}` was requested, but the binary's `name` section names \
+         the module `{embedded}`; pass `{embedded}`, or build the module under `{requested}`"
+    )]
+    EmbeddedModuleNameMismatch {
+        /// Module name supplied by the caller of `translate_bytes`.
+        requested: String,
+        /// Module name decoded from the WASM `name` section.
+        embedded: String,
+    },
+
     /// `translate_bytes` was called with an explicit non-empty spec map and the
     /// WASM binary also embeds an `inference.spec_funcs` section, but the two
     /// disagree. We refuse to silently override either side.
