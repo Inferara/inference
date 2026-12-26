@@ -355,6 +355,15 @@ pub(super) const CASES: &[CaseSpec] = &[
         2,
         0,
     ),
+    CaseSpec::new(
+        "scalar-adapters",
+        "spec_adapter_discharge.inf",
+        "spec_adapter_discharge",
+        Linkage::SingleFile,
+        "tests/test_data/rocq/spec_adapter_discharge.v",
+        2,
+        0,
+    ),
 ];
 
 #[cfg(test)]
@@ -476,13 +485,22 @@ mod tests {
                     2,
                     0,
                 ),
+                (
+                    "scalar-adapters",
+                    "spec_adapter_discharge.inf",
+                    "spec_adapter_discharge",
+                    vec![],
+                    "spec_adapter_discharge.v",
+                    2,
+                    0,
+                ),
             ]
         );
     }
 
     #[test]
     fn selected_case_ids_and_basenames_are_unique_and_safe() {
-        assert_eq!(CASES.len(), 10, "the uniqueness checks must cover ten cases");
+        assert_eq!(CASES.len(), 11, "the uniqueness checks must cover eleven cases");
         let mut ids = BTreeSet::new();
         let mut basenames = BTreeSet::new();
 
@@ -511,14 +529,14 @@ mod tests {
     }
 
     #[test]
-    fn selected_case_floor_is_ten_cases_twenty_three_proved_one_refuted() {
-        assert_eq!(CASES.len(), 10);
+    fn selected_case_floor_is_eleven_cases_twenty_five_proved_one_refuted() {
+        assert_eq!(CASES.len(), 11);
         assert_eq!(
             CASES
                 .iter()
                 .map(|case| case.expected_proved())
                 .sum::<usize>(),
-            23
+            25
         );
         assert_eq!(
             CASES
@@ -615,7 +633,7 @@ mod tests {
 
     #[test]
     fn selected_case_counts_agree_with_committed_golden_theorems() {
-        assert_eq!(CASES.len(), 10, "the golden checks must cover ten cases");
+        assert_eq!(CASES.len(), 11, "the golden checks must cover eleven cases");
         let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("tests crate has a repository parent");

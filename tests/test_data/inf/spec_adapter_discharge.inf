@@ -1,0 +1,55 @@
+// Calls that take or return a struct, in the smallest form that uses every part
+// of the function a proof build adds for one, so that a proof of these claims can
+// be written by hand and checked against the exact bytes of this module.
+//
+// The struct holds a leaf of every width a program can store: two 64-bit words
+// for `amount`, then 32, 16 and 8 bits. No function here can trap, so no claim
+// has to bound its inputs.
+struct Entry {
+  amount: u128;
+  delta: i32;
+  level: i16;
+  kind: u8;
+}
+
+// A struct result, from a struct between two scalars.
+fn revise(level: i16, e: Entry, kind: u8) -> Entry {
+  return Entry { amount: e.amount, delta: e.delta, level: level, kind: kind };
+}
+
+// A scalar result, from two structs.
+fn below(a: Entry, b: Entry) -> bool {
+  return a.level < b.level;
+}
+
+// No result: a specification can say only that the call finishes.
+fn note(e: Entry) {
+  return;
+}
+
+spec AdapterDischarge {
+  // Every leaf of a result, read back at its own width: the two scalars replace
+  // `level` and `kind`, and the rest is what the struct held.
+  fn revising_replaces_the_level_and_the_kind(level: i16, e: Entry, kind: u8) forall {
+    let next: Entry = revise(level, e, kind);
+    assert(next.amount == e.amount);
+    assert(next.delta == e.delta);
+    assert(next.level == level);
+    assert(next.kind == kind);
+  }
+
+  // One struct in both parameters: it is written to the stack twice.
+  fn an_entry_is_not_below_itself(e: Entry) forall {
+    assert(!below(e, e));
+  }
+
+  // What one call returned, passed to the next.
+  fn an_entry_is_below_its_revision_to_a_higher_level(e: Entry, level: i16) forall {
+    let next: Entry = revise(level, e, e.kind);
+    assert(below(e, next) == (e.level < level));
+  }
+
+  fn noting_an_entry_finishes(e: Entry) forall {
+    note(e);
+  }
+}

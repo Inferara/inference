@@ -8,7 +8,7 @@ mod direct;
 mod pin;
 mod protocol;
 
-const SUCCESS_LINE: &str = "rocq-discharge: result=pass cases=10 proved=23 refuted=1";
+const SUCCESS_LINE: &str = "rocq-discharge: result=pass cases=11 proved=25 refuted=1";
 
 pub fn export_cli(exchange: &Path) -> Result<()> {
     export(exchange)?;
@@ -740,7 +740,7 @@ mod tests {
     fn export_fresh_generates_golden_equal_raw_and_hashes_exact_written_bytes() {
         let exchange = tempfile::tempdir().expect("create exchange");
         let request = export(exchange.path()).expect("export fresh artifacts");
-        let expected_hashes = [
+        let expected_hashes: [&str; CASES.len()] = [
             "dd92a19cf5506f829b44a2d903fa00c742589b3a0b182e6d9f6f48097b9389de",
             "9e04be474dec8f07b734bd4b89c35919951355ea8cb003e3b5cd4bdbf0718446",
             "d5f3645b4c20e48375138001923b8a9e1cd5c6b6e461b39fea0268bfc2f95400",
@@ -751,6 +751,7 @@ mod tests {
             "d181589dbb0097619bc1d82378bdce96e0b2e0ca947c2b2655db1f9cc7d1f799",
             "0ba9090acd5688067161c8473dfe16d9d5c68219a27c0b49683126983a20c7e6",
             "f01d2efc373c78d931a4fa9c2cb579f6d7d08a5ea53ee6dfd4dde0ab0e31fda6",
+            "1471f5b6717df7a3b8413f3eabe192e852a5003d685595bf5273aa99afd6be15",
         ];
 
         let entries = exchange_names(exchange.path());

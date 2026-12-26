@@ -153,7 +153,7 @@ mod tests {
 
     const VERIFIER_B: &str = "ba405bf6b8444be6394fcce49a61bd52acb09754";
     const PROTECTED_CHECKOUT: &str = "actions/checkout@1d96c772d19495a3b5c517cd2bc0cb401ea0529f";
-    const SUCCESS_LINE: &str = "rocq-discharge: result=pass cases=10 proved=23 refuted=1";
+    const SUCCESS_LINE: &str = "rocq-discharge: result=pass cases=11 proved=25 refuted=1";
 
     /// The marker this module asserts the workflow contains is the one the
     /// harness prints.

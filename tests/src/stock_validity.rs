@@ -229,6 +229,12 @@ mod gate {
                   was already choice-lowered, so the universal one's draw is the strongest part",
         },
         Fixture {
+            stem: "spec_adapter_discharge",
+            expected: StockValid(NothingToLower),
+            why: "scalar adapters of three small functions, kept small so their obligations are \
+                  discharged in full; every quantified value is a parameter, so nothing is drawn",
+        },
+        Fixture {
             stem: "spec_aggregate_values",
             expected: StockValid(AggregateLeaves),
             why: "compound `@` at array, matrix and record type — one choice parameter per \
