@@ -477,15 +477,36 @@ pub(crate) fn evaluate(ctx: &TypedContext) -> (FxHashMap<DefId, ConstValue>, Vec
 const A_FUNCTION_CALL: &str = "a function call";
 /// How [`TypeCheckError::NonConstantInitializer`] names an `@`.
 const AN_UZUMAKI: &str = "`@`, a non-deterministic value,";
+/// How [`TypeCheckError::NonConstantInitializer`] names `==` or `!=` between
+/// two arrays or two structs.
+const A_COMPOUND_OPERATOR: &str = "an operator applied to an array or a struct";
 
-/// Appends every function call and `@` under `expr`, in source order, with the
-/// noun phrase that names it. A reference to another module constant is a
+/// Appends every function call, `@` and operator over an array or a struct
+/// under `expr`, in source order, with the noun phrase that names it. A reference to another module constant is a
 /// leaf: that constant's own initializer is searched when it is computed.
 fn collect_non_constant_constructs(
     ctx: &TypedContext,
     expr: ExprId,
     found: &mut Vec<(ExprId, &'static str)>,
 ) {
+    // `&&` and `||` take `bool`s. Any other operator the type checker let
+    // through over an array or a struct is `==` or `!=`, which has no constant
+    // value. It is found here, by the operands' recorded types, so that a short
+    // circuit before it cannot hide it.
+    if let Expr::Binary { left, right, op } = &ctx.arena()[expr].kind {
+        let compound = |operand: ExprId| {
+            matches!(
+                ctx.get_node_typeinfo(NodeId::Expr(operand))
+                    .map(|info| info.kind),
+                Some(TypeInfoKind::Array(..) | TypeInfoKind::Struct(..))
+            )
+        };
+        if !matches!(op, OperatorKind::And | OperatorKind::Or)
+            && (compound(*left) || compound(*right))
+        {
+            found.push((expr, A_COMPOUND_OPERATOR));
+        }
+    }
     let mut search = |child: ExprId| collect_non_constant_constructs(ctx, child, found);
     match &ctx.arena()[expr].kind {
         Expr::FunctionCall { .. } => found.push((expr, A_FUNCTION_CALL)),
@@ -602,8 +623,9 @@ impl Evaluator<'_> {
         result
     }
 
-    /// Refuses every function call and `@` written anywhere in the initializer
-    /// `root`, and says whether there was one.
+    /// Refuses every function call, `@` and operator over an array or a struct
+    /// written anywhere in the initializer `root`, and says whether there was
+    /// one.
     ///
     /// The search is over the syntax, operands evaluation would skip included,
     /// so whether an initializer is a constant expression does not depend on
@@ -919,15 +941,13 @@ impl Evaluator<'_> {
                 return comparison(a.cmp(&b)).map(ConstValue::Bool).ok_or(Stop);
             }
             // The type checker accepts `==` and `!=` between two arrays or two
-            // structs of one type, so nothing has been reported for this
-            // operator yet, and stopping quietly would leave the constant
-            // without a value and without a reason.
+            // structs of one type. The search over the initializer's syntax
+            // refuses that operator before anything is evaluated, so this arm
+            // is reached only for operands whose recorded type the search
+            // could not read; it still gives the reason and does not stop
+            // quietly.
             (lhs, rhs) if lhs.is_compound() || rhs.is_compound() => {
-                return Err(self.refuse(
-                    frame,
-                    "an operator applied to an array or a struct",
-                    expr,
-                ));
+                return Err(self.refuse(frame, A_COMPOUND_OPERATOR, expr));
             }
             _ => return Err(Stop),
         };

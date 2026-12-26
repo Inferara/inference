@@ -271,6 +271,37 @@ fn constness_does_not_change_with_the_value_of_a_literal() {
     }
 }
 
+/// The same holds for `==` and `!=` between arrays or structs, which no
+/// initializer may hold: the operator is refused whether or not the short
+/// circuit before it lets evaluation reach it, and it is refused once.
+#[test]
+fn a_compound_comparison_is_refused_on_either_side_of_a_short_circuit() {
+    for prelude_and_operand in [
+        ("const A: [i32; 2] = [1, 2];", "A == [1, 2]"),
+        ("const A: [i32; 2] = [1, 2];", "A != [1, 2]"),
+        (
+            "struct P { x: i32; }\nconst A: P = P { x: 1 };",
+            "A == P { x: 1 }",
+        ),
+    ] {
+        let (prelude, operand) = prelude_and_operand;
+        for left in ["false", "true"] {
+            let source = format!("{prelude}\nconst B: bool = {left} && {operand};");
+            let errs = errors(&source);
+            let refusals: Vec<String> = errs
+                .iter()
+                .filter(|e| matches!(e, TypeCheckError::NonConstantInitializer { .. }))
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(refusals.len(), 1, "{source}: {errs:?}");
+            assert!(
+                refusals[0].contains("an operator applied to an array or a struct"),
+                "{source}: {refusals:?}"
+            );
+        }
+    }
+}
+
 /// Every call and `@` in an initializer is reported, each once, in source
 /// order; a call's arguments are not searched, since the call is already not
 /// constant.
