@@ -670,6 +670,15 @@ pub(crate) fn forward_memory_layout(
 /// name it is imported under — `2 page(s), maximum 2, 32768-byte stack,
 /// imported from env.memory` — because the host constructs it, and a host
 /// memory with no maximum, or a larger one, does not match the import.
+///
+/// A `stack-size` the project set is stated as the stack: the compiler never
+/// shrinks one. A default stack is stated as an upper bound, `default stack of
+/// up to 65536 bytes`, because this runs before the program is compiled: the
+/// layout holds no static data yet, and a default stack gives up whatever part
+/// of itself the program's constant data needs when the memory has no other
+/// room for it (`MemoryLayout::with_static_data`). One page with 16 bytes of
+/// module constants has a 65520-byte stack, so printing `65536-byte stack`
+/// there stated a stack the artifact does not have (#549).
 fn layout_echo(layout: MemoryLayout) -> String {
     let (pages, max_pages) = (layout.pages(), layout.max_pages());
     let size = if layout.is_growable() {
@@ -680,11 +689,16 @@ fn layout_echo(layout: MemoryLayout) -> String {
         format!("{pages} page(s)")
     };
     let stack_size = layout.stack_size();
+    let stack = if layout.is_stack_requested() {
+        format!("{stack_size}-byte stack")
+    } else {
+        format!("default stack of up to {stack_size} bytes")
+    };
     if layout.is_imported() {
         let (module, field) = (MemoryImport::MODULE, MemoryImport::FIELD);
-        format!("{size}, {stack_size}-byte stack, imported from {module}.{field}")
+        format!("{size}, {stack}, imported from {module}.{field}")
     } else {
-        format!("{size}, {stack_size}-byte stack")
+        format!("{size}, {stack}")
     }
 }
 
@@ -2267,12 +2281,62 @@ mod project_tests {
             ),
             (
                 resolved(None, None, None, true),
-                "1 page(s), maximum 1, 65536-byte stack, imported from env.memory",
+                "1 page(s), maximum 1, default stack of up to 65536 bytes, imported from \
+                 env.memory",
             ),
-            (MemoryLayout::default(), "1 page(s), 65536-byte stack"),
+            (
+                MemoryLayout::default(),
+                "1 page(s), default stack of up to 65536 bytes",
+            ),
         ] {
             assert_eq!(layout_echo(layout), echo, "{layout:?}");
         }
+    }
+
+    /// The echo is printed before the program is compiled, so it cannot know
+    /// how much of a default stack the program's constant data will take. One
+    /// page with 16 bytes of module constants leaves a 65520-byte stack, and
+    /// the line must not state 65536 as the stack (#549): a default stack is
+    /// given as an upper bound, which the placed layout's stack stays within.
+    /// A stack the project set is never shrunk, so it is stated exactly.
+    #[test]
+    fn the_layout_echo_gives_a_default_stack_as_an_upper_bound() {
+        let default_stack = MemoryConfig {
+            pages: Some(1),
+            max_pages: None,
+            stack_size: None,
+            import: false,
+        }
+        .resolved_layout()
+        .expect("a usable layout");
+        let echo = layout_echo(default_stack);
+        assert_eq!(echo, "1 page(s), default stack of up to 65536 bytes");
+        let placed = default_stack
+            .with_static_data(16)
+            .expect("16 bytes of constants fit one page");
+        assert_eq!(placed.stack_size(), 65_520, "the stack the artifact has");
+        assert!(
+            !echo.contains("65536-byte stack"),
+            "the line must not state a stack the artifact does not have: {echo}"
+        );
+
+        let requested = MemoryConfig {
+            pages: Some(2),
+            max_pages: None,
+            stack_size: Some(65_536),
+            import: false,
+        }
+        .resolved_layout()
+        .expect("a usable layout");
+        assert_eq!(layout_echo(requested), "2 page(s), 65536-byte stack");
+        assert_eq!(
+            requested
+                .with_static_data(16)
+                .expect("the data fits the second page")
+                .stack_size(),
+            65_536,
+            "a requested stack is never shrunk"
+        );
     }
 
     // Host-import allowlist forwarding ---
