@@ -473,6 +473,9 @@ pub enum ConstEvalFailure {
     /// A checked narrowing `as` whose operand's value does not fit the target
     /// type `to`.
     CastOutOfRange { value: ConstInt, to: NumberType },
+    /// A value of more bytes than the largest linear memory holds. `bytes` is
+    /// `u64::MAX` for a size too large to count.
+    TooLarge { bytes: u64 },
 }
 
 impl Display for ConstEvalFailure {
@@ -520,6 +523,17 @@ impl Display for ConstEvalFailure {
                 "index {index} is out of bounds for an array of length {length}; valid indices \
                  are 0..{length}"
             ),
+            ConstEvalFailure::TooLarge { bytes } => {
+                let size = if *bytes == u64::MAX {
+                    String::from("more bytes than a 64-bit count holds")
+                } else {
+                    format!("{bytes} bytes")
+                };
+                write!(
+                    f,
+                    "its value is {size}, and the largest linear memory holds 4294967296"
+                )
+            }
             ConstEvalFailure::CastOutOfRange { value, to } => {
                 let range = to.range();
                 write!(
