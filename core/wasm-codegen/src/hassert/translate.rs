@@ -304,6 +304,8 @@
 //! block ([`PCode::P004`], once per block: the block is read again as the
 //! premise of every rival, the other negative position).
 
+use std::rc::Rc;
+
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{BlockId, DefId, ExprId, IdentId, StmtId, TypeId};
 use inference_ast::nodes::{
@@ -400,7 +402,10 @@ struct ReachCtx<'a> {
 }
 
 /// What an identifier resolves to inside a specification body.
-#[derive(Clone)]
+///
+/// Not `Clone`: reading a name into the obligation repeats what it is bound to,
+/// and [`SpecFnTranslator::repeat_term`] and its siblings are what charge that
+/// to the obligation's size budget.
 enum Binding {
     /// A universally-quantified slot (`T_local n`).
     Slot(u32),
@@ -419,6 +424,54 @@ enum Binding {
     /// witness pair first, and the pair is what is bound.
     Wide(HWideOperand),
 }
+
+/// The names in scope and what each is bound to.
+///
+/// A block is translated in a copy of the enclosing scope, so the bindings are
+/// shared: copying the scope must not copy the terms in it.
+#[derive(Clone, Default)]
+struct Env {
+    bindings: FxHashMap<String, Rc<Binding>>,
+}
+
+impl Env {
+    fn insert(&mut self, name: String, binding: Binding) {
+        self.bindings.insert(name, Rc::new(binding));
+    }
+
+    /// The binding `name` resolves to, shared rather than borrowed so that a
+    /// reader can go on translating while it holds the binding.
+    fn get(&self, name: &str) -> Option<Rc<Binding>> {
+        self.bindings.get(name).cloned()
+    }
+}
+
+/// How many nodes one specification function's obligation may hold —
+/// [`PCode::P022`] past it.
+///
+/// A node is one [`HAssert`] or [`HTerm`] constructor, as
+/// [`HAssert::node_count`] counts them; a 128-bit operand counts by the terms
+/// it holds. Two numbers are held to the budget. The nodes the translation
+/// *copies* are counted as it goes ([`SpecFnTranslator::charge_nodes`]), because
+/// a chain of `let`s that each read the one before twice doubles at every step
+/// and has to be refused before its last copies are made. The finished
+/// obligation is counted once at the end, which adds what the source wrote out
+/// itself.
+///
+/// Copies are the larger number only where a copied term is then dropped or
+/// copied again. A chain of `n` `let`s that each read the one before *once*,
+/// adding `k` nodes, copies about `k * n^2 / 2` nodes on the way to an
+/// obligation of `k * n`. At four nodes a step that is 180 steps, and the
+/// encoder's `inference_hassert::MAX_TREE_DEPTH` ends most such chains sooner.
+///
+/// The value is a margin over a measurement, not a limit of the encoding. Over
+/// everything the test suite translates, the largest obligation is 3999 nodes —
+/// a 200-value `unique` block built to overrun the encoder's depth cap — the
+/// largest one that is emitted 1293, and the largest in a `.inf` fixture 321.
+/// 65536 is the first power of two sixteen times above the first of those. It
+/// cuts a doubling chain at its fourteenth step, at a few megabytes of memory
+/// and about 0.4 MB of emitted `.v`.
+pub(crate) const SPEC_FN_MAX_OBLIGATION_NODES: usize = 1 << 16;
 
 /// Cumulative cap on the quantified scalar leaves one specification function
 /// may introduce, shared by every aggregate introduction (compound `@`s,
@@ -493,24 +546,15 @@ enum AggValue {
 }
 
 impl AggValue {
-    /// Appends this value's scalar leaf terms in enumeration order. Returns
-    /// `false` — leaving `out` unreliable — if a [`AggValue::Sentinel`] is
-    /// anywhere in the tree, so the caller can fall silent instead of building
-    /// a claim over an already-diagnosed value.
-    fn collect_leaves(&self, out: &mut Vec<HTerm>) -> bool {
+    /// The nodes of every leaf term together — what one more copy of the value
+    /// adds to an obligation.
+    fn node_count(&self) -> usize {
         match self {
-            AggValue::Scalar(term) => {
-                out.push(term.clone());
-                true
-            }
-            AggValue::Wide(operand) => {
-                let (lo, hi) = wide_halves(operand);
-                out.extend([lo, hi]);
-                true
-            }
-            AggValue::Array(children) => children.iter().all(|child| child.collect_leaves(out)),
-            AggValue::Struct(fields) => fields.iter().all(|(_, child)| child.collect_leaves(out)),
-            AggValue::Sentinel => false,
+            AggValue::Scalar(term) => term.node_count(),
+            AggValue::Wide(operand) => operand.node_count(),
+            AggValue::Array(children) => children.iter().map(AggValue::node_count).sum(),
+            AggValue::Struct(fields) => fields.iter().map(|(_, child)| child.node_count()).sum(),
+            AggValue::Sentinel => 0,
         }
     }
 }
@@ -533,21 +577,24 @@ enum AccessStep {
 /// step applies to all of them. The candidates are siblings of a single
 /// element type, so each later step resolves identically for each — which is
 /// what lets the step decision be taken once, and a bad step report once.
-enum ChainValue {
+///
+/// The values are borrowed from the aggregate the chain reads, so walking a
+/// chain copies nothing; what it ends at is copied once, by the reader.
+enum ChainValue<'v> {
     /// No non-constant index yet.
-    One(AggValue),
+    One(&'v AggValue),
     /// One non-constant index taken: its translated term, the numeric class
     /// that term rides in, and the candidates in index order.
     Split {
         index: HTerm,
         class: HNumType,
-        candidates: Vec<AggValue>,
+        candidates: Vec<&'v AggValue>,
     },
 }
 
-impl ChainValue {
+impl<'v> ChainValue<'v> {
     /// The candidate every step decision is taken against.
-    fn sample(&self) -> &AggValue {
+    fn sample(&self) -> &'v AggValue {
         match self {
             ChainValue::One(value) => value,
             ChainValue::Split { candidates, .. } => candidates
@@ -557,9 +604,9 @@ impl ChainValue {
     }
 
     /// Applies a decided step to every candidate, keeping the split.
-    fn map(self, select: impl Fn(&AggValue) -> AggValue) -> ChainValue {
+    fn map(self, select: impl Fn(&'v AggValue) -> &'v AggValue) -> ChainValue<'v> {
         match self {
-            ChainValue::One(value) => ChainValue::One(select(&value)),
+            ChainValue::One(value) => ChainValue::One(select(value)),
             ChainValue::Split {
                 index,
                 class,
@@ -567,7 +614,7 @@ impl ChainValue {
             } => ChainValue::Split {
                 index,
                 class,
-                candidates: candidates.iter().map(select).collect(),
+                candidates: candidates.into_iter().map(select).collect(),
             },
         }
     }
@@ -822,11 +869,22 @@ pub(super) struct SpecFnTranslator<'a> {
     /// The reachability context, `Some` exactly while an `exists`/`unique`
     /// body translates in [`Mode::Reach`].
     reach: Option<ReachCtx<'a>>,
-    env: FxHashMap<String, Binding>,
+    env: Env,
     diags: Vec<HassertDiagnostic>,
     /// The name of the function being translated, for the diagnostics that
     /// name it in their remedy.
     fn_name: String,
+    /// Where that name is written, for the one diagnostic that is about the
+    /// function as a whole rather than an expression in it.
+    fn_location: Location,
+    /// How many nodes the function's obligation may hold.
+    node_budget: usize,
+    /// Nodes this function's translation has copied so far; see
+    /// [`Self::charge_nodes`].
+    nodes_copied: usize,
+    /// Set once the obligation has passed `node_budget` and [`PCode::P022`] is
+    /// recorded. Nothing is copied and no statement is translated from then on.
+    oversized: bool,
     /// What a `let … = @;` is bound to when a `unique` block has already
     /// decided it, keyed by the `@` expression. A `unique` block reads its body
     /// twice against two sets of variables it wraps itself, so the `let`s that
@@ -872,13 +930,24 @@ impl<'a> SpecFnTranslator<'a> {
             leaves_introduced: 0,
             counted_child: None,
             reach: None,
-            env: FxHashMap::default(),
+            env: Env::default(),
             diags: Vec::new(),
             fn_name: String::new(),
+            fn_location: Location::default(),
+            node_budget: SPEC_FN_MAX_OBLIGATION_NODES,
+            nodes_copied: 0,
+            oversized: false,
             prebound: FxHashMap::default(),
             unique_nesting: 0,
             antecedent: 0,
         }
+    }
+
+    /// Replaces the budget of [`SPEC_FN_MAX_OBLIGATION_NODES`] nodes.
+    #[must_use = "returns the translator with the new budget"]
+    pub(super) fn with_node_budget(mut self, nodes: usize) -> Self {
+        self.node_budget = nodes;
+        self
     }
 
     /// Removes and returns the diagnostics gathered so far.
@@ -898,12 +967,15 @@ impl<'a> SpecFnTranslator<'a> {
     /// not a quantifier — and yields [`PCode::P001`] plus a trivial `⊤`
     /// obligation (discarded, since any diagnostic aborts code generation).
     pub(super) fn translate_fn(&mut self, def_id: DefId, plan: Option<ReachPlan<'a>>) -> HAssert {
-        let (args, body) = match &self.arena[def_id].kind {
-            Def::Function { args, body, .. } => (args.clone(), *body),
+        let (name, args, body) = match &self.arena[def_id].kind {
+            Def::Function {
+                name, args, body, ..
+            } => (*name, args.clone(), *body),
             _ => return HAssert::True,
         };
 
-        self.fn_name = self.arena.def_name(def_id).to_string();
+        self.fn_name = self.arena[name].name.clone();
+        self.fn_location = self.arena[name].location;
         let body_kind = self.arena[body].block_kind;
         let mode = match body_kind {
             BlockKind::Forall | BlockKind::Regular => Mode::Univ,
@@ -959,6 +1031,14 @@ impl<'a> SpecFnTranslator<'a> {
 
         let stmts = self.arena[body].stmts.clone();
         let raw = self.t_stmts(&stmts, mode);
+        // The charges bound what was copied; what the source spells out once
+        // counts toward the obligation too.
+        if raw.node_count() > self.node_budget {
+            self.refuse_oversized();
+        }
+        if self.oversized {
+            return HAssert::True;
+        }
         // Rewrite every logical-variable level to the de Bruijn index it has at
         // its own binder depth, now that the whole tree (and thus every binder)
         // is known.
@@ -1183,6 +1263,10 @@ impl<'a> SpecFnTranslator<'a> {
              binders around its own statement's atom, so a binder still pending here would be \
              wrapped around a later statement at a level that no longer names it"
         );
+        // Past the size budget the obligation is discarded whatever the rest of
+        // the body says, and every name read there would stand for a sentinel
+        // the author never wrote.
+        let stmts = if self.oversized { &[] } else { stmts };
         let Some((first, rest)) = stmts.split_first() else {
             // A slot introduced with nothing left to read it guards nothing.
             self.univ_guards.clear();
@@ -1769,7 +1853,7 @@ impl<'a> SpecFnTranslator<'a> {
                 if let Some(else_id) = else_block {
                     let else_h = s.arm(else_id, mode);
                     HAssert::and(
-                        HAssert::imp(HAssert::nz(cond.clone()), then_h),
+                        HAssert::imp(HAssert::nz(s.repeat_term(&cond)), then_h),
                         HAssert::imp(HAssert::eqz(cond), else_h),
                     )
                 } else {
@@ -1785,14 +1869,14 @@ impl<'a> SpecFnTranslator<'a> {
                 if let Some(else_id) = else_block {
                     let else_h = s.arm(else_id, mode);
                     HAssert::or(
-                        HAssert::and(HAssert::nz(cond.clone()), then_h),
+                        HAssert::and(HAssert::nz(s.repeat_term(&cond)), then_h),
                         HAssert::and(HAssert::eqz(cond), else_h),
                     )
                 } else {
                     // No `else`: the else path is trivially satisfiable, so a
                     // determinate false condition alone discharges it.
                     HAssert::or(
-                        HAssert::and(HAssert::nz(cond.clone()), then_h),
+                        HAssert::and(HAssert::nz(s.repeat_term(&cond)), then_h),
                         HAssert::eqz(cond),
                     )
                 }
@@ -2156,7 +2240,8 @@ impl<'a> SpecFnTranslator<'a> {
         };
         match rel {
             HWideRel::Eq if pins && !operand_may_fail(&a) && !operand_may_fail(&b) => {
-                let ((a_lo, a_hi), (b_lo, b_hi)) = (wide_halves(&a), wide_halves(&b));
+                let (a_lo, a_hi) = self.operand_halves(&a);
+                let (b_lo, b_hi) = self.operand_halves(&b);
                 HAssert::and(HAssert::TermEq(a_lo, b_lo), HAssert::TermEq(a_hi, b_hi))
             }
             HWideRel::Eq
@@ -2577,11 +2662,13 @@ impl<'a> SpecFnTranslator<'a> {
     /// except for the sentinel of an already-rejected aggregate, which stays
     /// silent so one mistake yields one message.
     fn identifier(&mut self, expr: ExprId, ident_id: IdentId) -> HTerm {
-        let name = &self.arena[ident_id].name;
-        match self.env.get(name) {
+        let binding = self.env.get(&self.arena[ident_id].name);
+        match binding.as_deref() {
             Some(Binding::Slot(n)) => HTerm::Local(*n),
             Some(Binding::Level(level)) => HTerm::LVar(*level),
-            Some(Binding::Term(term) | Binding::Aggregate(AggValue::Scalar(term))) => term.clone(),
+            Some(Binding::Term(term) | Binding::Aggregate(AggValue::Scalar(term))) => {
+                self.repeat_term(term)
+            }
             // A 128-bit binding read as one word is refused by `term`'s gate
             // before this lookup, from the type the read carries.
             Some(Binding::Aggregate(AggValue::Sentinel) | Binding::Wide(_)) => zero_sentinel(),
@@ -2693,7 +2780,7 @@ impl<'a> SpecFnTranslator<'a> {
     ) -> HTerm {
         let l = self.term(left, mode);
         let (r, right_defs) = self.capture_definitions(|s| s.term(right, mode));
-        let taken = HAssert::nz(l.clone());
+        let taken = HAssert::nz(self.repeat_term(&l));
         let skipped = HAssert::eqz(l);
         match op {
             OperatorKind::And => self.bind_witness(|v| {
@@ -2802,9 +2889,15 @@ impl<'a> SpecFnTranslator<'a> {
                 }
             }
             Expr::Identifier(ident_id) => {
-                let name = &self.arena[*ident_id].name;
-                match self.env.get(name) {
-                    Some(Binding::Wide(operand)) => operand.clone(),
+                let binding = self.env.get(&self.arena[*ident_id].name);
+                match binding.as_deref() {
+                    Some(Binding::Wide(operand)) => {
+                        if self.charge_nodes(operand.node_count()) {
+                            operand.clone()
+                        } else {
+                            wide_sentinel()
+                        }
+                    }
                     // A refused draw, already diagnosed.
                     Some(Binding::Aggregate(AggValue::Sentinel)) => wide_sentinel(),
                     _ => {
@@ -3205,7 +3298,7 @@ impl<'a> SpecFnTranslator<'a> {
                 } else {
                     self.wide(arg, mode)
                 };
-                let (lo, hi) = wide_halves(&operand);
+                let (lo, hi) = self.operand_halves(&operand);
                 terms.extend([lo, hi]);
             } else if uzumaki {
                 terms.push(self.uzumaki_argument(arg, mode));
@@ -4546,9 +4639,9 @@ impl<'a> SpecFnTranslator<'a> {
         }
         match &self.arena[expr].kind {
             Expr::Identifier(ident_id) => {
-                let name = self.arena[*ident_id].name.clone();
-                if let Some(Binding::Aggregate(value)) = self.env.get(&name) {
-                    value.clone()
+                let binding = self.env.get(&self.arena[*ident_id].name);
+                if let Some(Binding::Aggregate(value)) = binding.as_deref() {
+                    self.repeat_value(value)
                 } else {
                     self.error_non_scalar_expr(expr);
                     AggValue::Sentinel
@@ -4582,13 +4675,22 @@ impl<'a> SpecFnTranslator<'a> {
     /// a value tree.
     fn access_chain(&mut self, expr: ExprId, mode: Mode) -> AggValue {
         let (base_expr, steps) = self.split_access_chain(expr);
+        let bound = match &self.arena[base_expr].kind {
+            Expr::Identifier(ident_id) => self.env.get(&self.arena[*ident_id].name),
+            _ => None,
+        };
+        let built;
         let (base, rest) = if let Some(value) = self.module_const(base_expr) {
             let Some((value, at, taken)) = self.walk_const_steps(base_expr, value, &steps) else {
                 return AggValue::Sentinel;
             };
-            (self.module_const_agg_value(at, value), &steps[taken..])
+            built = self.module_const_agg_value(at, value);
+            (&built, &steps[taken..])
+        } else if let Some(Binding::Aggregate(value)) = bound.as_deref() {
+            (value, &steps[..])
         } else {
-            (self.agg_value(base_expr, mode), &steps[..])
+            built = self.agg_value(base_expr, mode);
+            (&built, &steps[..])
         };
         let mut current = ChainValue::One(base);
         for step in rest {
@@ -4598,7 +4700,7 @@ impl<'a> SpecFnTranslator<'a> {
             }
         }
         match current {
-            ChainValue::One(value) => value,
+            ChainValue::One(value) => self.repeat_value(value),
             ChainValue::Split {
                 index,
                 class,
@@ -4641,12 +4743,12 @@ impl<'a> SpecFnTranslator<'a> {
 
     /// Walks one step of a chain. `None` means the step was rejected and its
     /// diagnostic recorded, or that the chain already carries a sentinel.
-    fn walk_step(
+    fn walk_step<'v>(
         &mut self,
-        current: ChainValue,
+        current: ChainValue<'v>,
         step: &AccessStep,
         mode: Mode,
-    ) -> Option<ChainValue> {
+    ) -> Option<ChainValue<'v>> {
         if matches!(current.sample(), AggValue::Sentinel) {
             // Already reported where the aggregate was introduced.
             return None;
@@ -4683,7 +4785,7 @@ impl<'a> SpecFnTranslator<'a> {
                         };
                         Some(current.map(|value| element_child(value, position)))
                     }
-                    None => self.split_at_symbolic_index(current, at, index, mode),
+                    None => self.split_at_symbolic_index(&current, at, index, mode),
                 }
             }
         }
@@ -4698,7 +4800,7 @@ impl<'a> SpecFnTranslator<'a> {
         index: ExprId,
         k: ConstInt,
         len: usize,
-    ) -> Option<ChainValue> {
+    ) -> Option<ChainValue<'static>> {
         self.error(
             PCode::P014,
             self.arena[index].location,
@@ -4728,7 +4830,7 @@ impl<'a> SpecFnTranslator<'a> {
     /// entry-derived index behind a call reaches the same trap and empties the
     /// same observation set. Sending an author there would route them into the
     /// failure this rejection exists to prevent, at a site the rule cannot see.
-    fn reject_reach_dynamic_index(&mut self, index: ExprId) -> Option<ChainValue> {
+    fn reject_reach_dynamic_index(&mut self, index: ExprId) -> Option<ChainValue<'static>> {
         let kind = self.reach_kind();
         let article = quantifier_article(kind);
         self.error(
@@ -5084,18 +5186,18 @@ impl<'a> SpecFnTranslator<'a> {
     /// carrying two non-constant indices there reports the reason both are
     /// impossible rather than the encoding limit that would apply to a body
     /// where one of them is fine.
-    fn split_at_symbolic_index(
+    fn split_at_symbolic_index<'v>(
         &mut self,
-        current: ChainValue,
+        current: &ChainValue<'v>,
         at: ExprId,
         index: ExprId,
         mode: Mode,
-    ) -> Option<ChainValue> {
+    ) -> Option<ChainValue<'v>> {
         if mode.binds_choice_slots() {
             return self.reject_reach_dynamic_index(index);
         }
         let candidates = match current {
-            ChainValue::One(AggValue::Array(candidates)) => candidates,
+            ChainValue::One(AggValue::Array(candidates)) => candidates.iter().collect(),
             ChainValue::One(_) => {
                 unreachable!("the caller rejects an index step that does not read an array")
             }
@@ -5147,15 +5249,20 @@ impl<'a> SpecFnTranslator<'a> {
         chain: ExprId,
         index: &HTerm,
         class: HNumType,
-        candidates: &[AggValue],
+        candidates: &[&AggValue],
     ) -> AggValue {
+        // The definition spells the index once in its range bound and once per
+        // case; only the first of those is the index as it was written.
+        if !self.charge_nodes(index.node_count().saturating_mul(candidates.len())) {
+            return AggValue::Sentinel;
+        }
         if let Some(AggValue::Wide(_)) = candidates.first() {
             return self.symbolic_wide_element(index, class, candidates);
         }
         let mut leaves = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             match candidate {
-                AggValue::Scalar(term) => leaves.push(term.clone()),
+                AggValue::Scalar(term) => leaves.push(self.repeat_term(term)),
                 AggValue::Sentinel => return AggValue::Sentinel,
                 AggValue::Wide(_) => unreachable!("sibling elements share one type"),
                 AggValue::Array(_) | AggValue::Struct(_) => {
@@ -5202,12 +5309,17 @@ impl<'a> SpecFnTranslator<'a> {
         &mut self,
         index: &HTerm,
         class: HNumType,
-        candidates: &[AggValue],
+        candidates: &[&AggValue],
     ) -> AggValue {
         let mut leaves = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             match candidate {
-                AggValue::Wide(operand) => leaves.push(wide_halves(operand)),
+                AggValue::Wide(operand) => {
+                    if !self.charge_nodes(operand.node_count()) {
+                        return AggValue::Sentinel;
+                    }
+                    leaves.push(self.operand_halves(operand));
+                }
                 AggValue::Sentinel => return AggValue::Sentinel,
                 AggValue::Scalar(_) | AggValue::Array(_) | AggValue::Struct(_) => {
                     unreachable!("sibling elements share one type")
@@ -5336,6 +5448,10 @@ impl<'a> SpecFnTranslator<'a> {
                     return AggValue::Sentinel;
                 };
                 let element = self.literal_child(value, elem_shape, mode);
+                let copies = (*len as usize).saturating_sub(1);
+                if !self.charge_nodes(element.node_count().saturating_mul(copies)) {
+                    return AggValue::Sentinel;
+                }
                 AggValue::Array(vec![element; *len as usize])
             }
             Expr::StructLiteral { fields, .. } => {
@@ -5442,9 +5558,8 @@ impl<'a> SpecFnTranslator<'a> {
                 Some(number_value(width, value))
             }
             Expr::Identifier(ident_id) => {
-                let Some(Binding::Term(HTerm::Const(constant))) =
-                    self.env.get(&self.arena[*ident_id].name)
-                else {
+                let binding = self.env.get(&self.arena[*ident_id].name);
+                let Some(Binding::Term(HTerm::Const(constant))) = binding.as_deref() else {
                     return None;
                 };
                 Some(const_value(*constant, self.expr_is_unsigned(index)))
@@ -5508,8 +5623,8 @@ impl<'a> SpecFnTranslator<'a> {
         let right_value = self.agg_value(right, mode);
         let mut left_leaves = Vec::new();
         let mut right_leaves = Vec::new();
-        if !left_value.collect_leaves(&mut left_leaves)
-            || !right_value.collect_leaves(&mut right_leaves)
+        if !self.collect_leaves(left_value, &mut left_leaves)
+            || !self.collect_leaves(right_value, &mut right_leaves)
         {
             // A sentinel operand already carries its diagnostic; a claim
             // built over it would be about a value the source never defined.
@@ -5529,6 +5644,31 @@ impl<'a> SpecFnTranslator<'a> {
             )
         } else {
             conjoin(pairs.map(|(l, r)| HAssert::TermEq(l, r)).collect())
+        }
+    }
+
+    /// Appends the scalar leaf terms of `value` in enumeration order. Returns
+    /// `false` — leaving `out` unreliable — if a [`AggValue::Sentinel`] is
+    /// anywhere in the tree, so the caller can fall silent instead of building
+    /// a claim over an already-diagnosed value.
+    fn collect_leaves(&mut self, value: AggValue, out: &mut Vec<HTerm>) -> bool {
+        match value {
+            AggValue::Scalar(term) => {
+                out.push(term);
+                true
+            }
+            AggValue::Wide(operand) => {
+                let (lo, hi) = self.operand_halves(&operand);
+                out.extend([lo, hi]);
+                true
+            }
+            AggValue::Array(children) => children
+                .into_iter()
+                .all(|child| self.collect_leaves(child, out)),
+            AggValue::Struct(fields) => fields
+                .into_iter()
+                .all(|(_, child)| self.collect_leaves(child, out)),
+            AggValue::Sentinel => false,
         }
     }
 
@@ -5686,6 +5826,76 @@ impl<'a> SpecFnTranslator<'a> {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// Charges `nodes` more nodes to the function's obligation, *before* the
+    /// caller builds them, and returns whether it still fits its budget.
+    ///
+    /// Every place that writes a term it already has a second time calls this
+    /// first: such copies are the only way an obligation outgrows its source,
+    /// and a doubling chain is only cheap to refuse while its last copies have
+    /// not been made. The caller that gets `false` answers with its usual error
+    /// sentinel. [`PCode::P022`] is recorded by the charge that crosses the
+    /// budget, and only by that one.
+    ///
+    /// A copy is charged when it is made, whether or not the obligation keeps
+    /// it, because it costs the same memory either way.
+    fn charge_nodes(&mut self, nodes: usize) -> bool {
+        if self.oversized {
+            return false;
+        }
+        self.nodes_copied = self.nodes_copied.saturating_add(nodes);
+        if self.nodes_copied > self.node_budget {
+            self.refuse_oversized();
+        }
+        !self.oversized
+    }
+
+    /// Records [`PCode::P022`] at the specification function, once.
+    fn refuse_oversized(&mut self) {
+        if self.oversized {
+            return;
+        }
+        self.oversized = true;
+        let message = oversized_obligation_message(&self.fn_name, self.node_budget);
+        self.error(PCode::P022, self.fn_location, message);
+    }
+
+    /// One more copy of `term`, or the zero sentinel once the budget is spent.
+    fn repeat_term(&mut self, term: &HTerm) -> HTerm {
+        if self.charge_nodes(term.node_count()) {
+            term.clone()
+        } else {
+            zero_sentinel()
+        }
+    }
+
+    /// One more copy of `value`, or the sentinel once the budget is spent.
+    fn repeat_value(&mut self, value: &AggValue) -> AggValue {
+        if self.charge_nodes(value.node_count()) {
+            value.clone()
+        } else {
+            AggValue::Sentinel
+        }
+    }
+
+    /// [`wide_halves`] for a reader that keeps both halves. The sign word of a
+    /// signed extension spells the extended term a second time, which makes a
+    /// chain of such conversions double like a chain of `let`s.
+    fn operand_halves(&mut self, operand: &HWideOperand) -> (HTerm, HTerm) {
+        let repeated = match operand {
+            HWideOperand::Ext { signed: true, of } => of.node_count(),
+            HWideOperand::Ext32 { signed: true, of } => of.node_count().saturating_add(1),
+            HWideOperand::Ext { signed: false, .. }
+            | HWideOperand::Ext32 { signed: false, .. }
+            | HWideOperand::Pair(..)
+            | HWideOperand::Const(_) => 0,
+        };
+        if self.charge_nodes(repeated) {
+            wide_halves(operand)
+        } else {
+            wide_halves(&wide_sentinel())
         }
     }
 
@@ -6288,6 +6498,21 @@ fn operand_may_fail(operand: &HWideOperand) -> bool {
     operand.terms().any(term_may_fail)
 }
 
+/// The [`PCode::P022`] message for the specification function `name`.
+///
+/// The parentheses around `<expr>` are part of the remedy: `==` binds tighter
+/// than `&`, `|` and `^`, so without them `v == a ^ b` compares `v` with `a`.
+fn oversized_obligation_message(name: &str, budget: usize) -> String {
+    format!(
+        "the obligation of `{name}` is too large: a specification `let` names a term rather than \
+         storing a value, so every read of the name repeats the whole term, and a `let` that \
+         reads an earlier one repeats that too; variables, constants, operators, comparisons, \
+         conversions, calls and their arguments all count toward the limit of {budget}; bind the \
+         repeated value once with a quantified variable, as in `let v: T = @; assume {{ \
+         assert(v == (<expr>)); }}`, or state the property in several spec functions"
+    )
+}
+
 /// The comparison `op` over 128-bit operands of the given signedness, or
 /// `None` for an operator that is not a comparison.
 fn wide_relation(op: &OperatorKind, signed: bool) -> Option<HWideRel> {
@@ -6541,24 +6766,21 @@ fn index_const(class: HNumType, value: usize) -> HTerm {
 /// The field at `position` of a struct candidate. A candidate of another shape
 /// carries a sentinel from its own introduction — siblings of one element type
 /// cannot differ in shape.
-fn field_child(value: &AggValue, position: usize) -> AggValue {
+fn field_child(value: &AggValue, position: usize) -> &AggValue {
     match value {
         AggValue::Struct(fields) => fields
             .get(position)
-            .map_or(AggValue::Sentinel, |(_, child)| child.clone()),
-        _ => AggValue::Sentinel,
+            .map_or(&AggValue::Sentinel, |(_, child)| child),
+        _ => &AggValue::Sentinel,
     }
 }
 
 /// The element at `position` of an array candidate, on the same terms as
 /// [`field_child`].
-fn element_child(value: &AggValue, position: usize) -> AggValue {
+fn element_child(value: &AggValue, position: usize) -> &AggValue {
     match value {
-        AggValue::Array(children) => children
-            .get(position)
-            .cloned()
-            .unwrap_or(AggValue::Sentinel),
-        _ => AggValue::Sentinel,
+        AggValue::Array(children) => children.get(position).unwrap_or(&AggValue::Sentinel),
+        _ => &AggValue::Sentinel,
     }
 }
 
@@ -7538,6 +7760,37 @@ mod tests {
                 && rendered.contains("cannot appear in a specification term"),
             "the non-numeric literal must keep its P004 diagnostic, got: {rendered}"
         );
+    }
+
+    /// The size budget's counter saturates, refuses once, and stays refused: a
+    /// caller may charge a product it computed without knowing whether the
+    /// budget is already spent.
+    #[test]
+    fn charging_past_the_budget_saturates_and_is_reported_once() {
+        let (ctx, _) = context_with_orphan_literal();
+        let buckets = EmittableFunctions::default();
+        let callee = CalleeIndex::build(ctx.arena(), &buckets);
+        let externs = ctx.extern_index();
+        let guard_reach = GuardReach::default();
+        let mut translator = SpecFnTranslator::new(
+            &ctx,
+            &[],
+            "S",
+            &callee,
+            externs,
+            &guard_reach,
+            ArithMode::DEFAULT,
+        );
+        assert!(translator.charge_nodes(SPEC_FN_MAX_OBLIGATION_NODES));
+        assert!(translator.charge_nodes(0), "exactly the budget still fits");
+        assert!(!translator.charge_nodes(usize::MAX));
+        assert!(!translator.charge_nodes(usize::MAX));
+        assert!(!translator.charge_nodes(0));
+        let term = binop(HNumType::I32, HBinop::Add, zero_sentinel(), zero_sentinel());
+        assert_eq!(translator.repeat_term(&term), zero_sentinel());
+        let diagnostics = translator.take_diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].to_string().contains("error[P022]"));
     }
 
     /// `i8` and `i16` are read at `i32` width, so a value that overflows the
