@@ -1327,6 +1327,49 @@ spec S {
         assert_eq!(charged_adapter_frames(SOURCE), emitted);
     }
 
+    /// The adapters of a 128-bit result reserve its sixteen bytes and nothing more
+    /// when every argument is a scalar, and lay every struct or array argument out
+    /// after them otherwise. A statement call allocates what a value does.
+    #[test]
+    fn the_charge_is_the_frame_every_adapter_of_a_128_bit_result_allocates() {
+        const SOURCE: &str = "\
+struct Byte { b: u8; }
+struct Entry { seq: u16; amount: i128; }
+fn plain(n: u64) -> u128 { return n as u128; }
+fn mirror(n: i128, m: u128) -> i128 { return ~n; }
+fn tail(b: Byte) -> u128 { return b.b as u128; }
+fn sum(a: [u8; 3], e: Entry, k: i32) -> i128 { return e.amount; }
+fn rows(g: [u128; 2], f: [u8; 17]) -> u128 { return g[1]; }
+fn renumber(e: Entry, seq: u16) -> Entry { return Entry { seq: seq, amount: e.amount }; }
+fn quiet(a: [i64; 3]) -> u128 { return 0; }
+spec S {
+  fn scalars(n: u64, m: i128) forall {
+    assert(plain(n) == n as u128); assert(mirror(m, 1) == mirror(m, 2));
+  }
+  fn aggregates() forall {
+    let b: Byte = @; let a: [u8; 3] = @; let e: Entry = @; let g: [u128; 2] = @;
+    let f: [u8; 17] = @; let q: [i64; 3] = @;
+    assert(tail(b) as u8 == b.b); assert(sum(a, e, 1) == e.amount); assert(rows(g, f) == g[1]);
+    let r: Entry = renumber(e, 2); assert(r.seq == 2 && r.amount == e.amount);
+    quiet(q);
+  }
+}";
+        let output = crate::utils::codegen_output_with_mode(
+            SOURCE,
+            inference_wasm_codegen::CompilationMode::Proof,
+        );
+        let mut emitted = emitted_adapter_frames(output.wasm());
+        emitted.sort();
+        // `tail` is read through its low half only, `quiet` runs one adapter, and
+        // `renumber` has three.
+        assert_eq!(emitted.len(), 2 + 2 + 1 + 2 + 2 + 3 + 1, "{emitted:?}");
+        emitted.dedup();
+        assert_eq!(charged_adapter_frames(SOURCE), emitted);
+        for (callee, bytes) in [("plain", 16), ("mirror", 16), ("tail", 32)] {
+            assert!(emitted.contains(&(callee.to_string(), bytes)), "{callee}: {emitted:?}");
+        }
+    }
+
     /// The callee and the charged frame of every adapter an obligation of `source`
     /// may need.
     fn charged_adapter_frames(source: &str) -> Vec<(String, u32)> {

@@ -63,6 +63,7 @@ mod spacewasm_conformance;
 mod spacewasm_gate;
 mod spec_aggregate_arguments;
 mod spec_aggregate_results;
+mod spec_wide_results;
 mod stellar_gate;
 mod target_identity;
 mod u128_arith;

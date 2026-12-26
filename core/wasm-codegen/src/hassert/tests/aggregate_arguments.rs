@@ -595,22 +595,51 @@ fn an_instance_method_that_takes_an_aggregate_keeps_its_refusal() {
     );
 }
 
-/// A 128-bit integer still cannot be a call's result, in a term or in a statement,
-/// and an aggregate argument does not change which message says so.
+/// A 128-bit leaf of an argument is two of the callee's words, the low half first
+/// and in its own place among the others, however the aggregate comes about.
 #[test]
-fn a_128_bit_result_is_still_refused() {
-    let extra = "fn scale(h: Head) -> u128 { return 1; }";
-    for body in [
-        "forall { let h: Head = @; assert(scale(h) == 1); }",
-        "forall { let h: Head = @; scale(h); }",
-    ] {
-        let refused = refusals_with(extra, body);
-        assert_eq!(refused.len(), 1, "{body}: {refused:?}");
-        assert!(
-            refused[0].contains("it returns `u128` through a hidden result pointer"),
-            "{refused:?}"
-        );
-    }
+fn a_128_bit_leaf_of_an_argument_is_two_words() {
+    let extra = "struct Entry { seq: u16; amount: i128; ok: bool; }\n\
+                 fn seen(e: Entry, k: i32) -> i32 { return k; }\n\
+                 fn sum(a: [u128; 2]) -> i32 { return 0; }";
+    let obligation = |body: &str| obligation_of(&format!("{PRELUDE}{extra}"), body);
+    let guards = |n: u32| {
+        and(hastype(local(n), HNumType::I64), hastype(local(n + 1), HNumType::I64))
+    };
+    assert_eq!(
+        obligation("forall { let e: Entry = @; assert(seen(e, 9) == 0); }"),
+        imp(
+            and(guard_of("u16", 0), and(guards(1), guard_of("bool", 3))),
+            nz(eqs(
+                app(
+                    "seen$result",
+                    vec![local(0), local(1), local(2), local(3), i32c(9)]
+                ),
+                i32c(0)
+            ))
+        )
+    );
+    assert_eq!(
+        obligation(
+            "forall { let w: i128 = @; \
+             let e: Entry = Entry { seq: 5, amount: w, ok: true }; seen(e, 1); }"
+        ),
+        imp(
+            guards(0),
+            HAssert::AppOk(
+                HFnRef("seen$result".to_string()),
+                vec![i32c(5), local(0), local(1), i32c(1), i32c(1)]
+            )
+        )
+    );
+    // A constant's halves, and an element whose high half is not its sign.
+    assert_eq!(
+        obligation("forall { let a: [u128; 2] = [18446744073709551617, 3]; assert(sum(a) == 0); }"),
+        nz(eqs(
+            app("sum$result", vec![i64c(1), i64c(1), i64c(3), i64c(0)]),
+            i32c(0)
+        ))
+    );
 }
 
 /// A call that returns nothing is a statement and no term. Analysis refuses the

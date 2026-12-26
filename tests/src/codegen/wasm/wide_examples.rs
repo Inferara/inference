@@ -2368,34 +2368,33 @@ mod refused_specifications {
         }
     }
 
-    /// Calling a method, an associated function or a free function that
-    /// returns a `u128`; writing its expression inline is accepted.
+    /// A free function and an associated function that return a `u128` are called
+    /// by name. A method is not, whatever it returns; writing its expression inline
+    /// is accepted.
     #[test]
     fn calls_that_return_a_u128() {
         let vault = "struct Vault { assets: u128; shares: u128; \
                      fn worth(self, amount: u128) -> u128 { return amount * self.assets / self.shares; } \
                      fn scaled(amount: u128) -> u128 { return amount * 10000; } } \
                      fn total(a: u64, b: u64) -> u128 { return a as u128 + b as u128; }";
-        for (refused, offender, rewritten) in [
-            (
-                "fn f(v: Vault, n: u128) forall { assume { assert(v.shares != 0 && n < 4294967296 && v.assets < 4294967296); } assert(v.worth(n) <= n * v.assets); }",
-                "v.worth",
-                "fn f(v: Vault, n: u128) forall { assume { assert(v.shares != 0 && n < 4294967296 && v.assets < 4294967296); } assert(n * v.assets / v.shares <= n * v.assets); }",
-            ),
-            (
-                "fn f(n: u128) forall { assume { assert(n < 4294967296); } assert(Vault::scaled(n) >= n); }",
-                "Vault::scaled",
-                "fn f(n: u128) forall { assume { assert(n < 4294967296); } assert(n * 10000 >= n); }",
-            ),
-            (
-                "fn f(a: u64, b: u64) forall { let sum: u128 = total(a, b); assert(sum >= a as u128); }",
-                "total(a, b)",
-                "fn f(a: u64, b: u64) forall { let sum: u128 = a as u128 + b as u128; assert(sum >= a as u128); }",
-            ),
+        for accepted in [
+            "fn f(n: u128) forall { assume { assert(n < 4294967296); } assert(Vault::scaled(n) >= n); }",
+            "fn f(a: u64, b: u64) forall { let sum: u128 = total(a, b); assert(sum >= a as u128); }",
+            "fn f(a: u64, b: u64) forall { total(a, b); assert(total(a, b) - b as u128 == a as u128); }",
+            "fn f(v: Vault, n: u128) forall { assume { assert(v.shares != 0 && n < 4294967296 && v.assets < 4294967296); } assert(n * v.assets / v.shares <= n * v.assets); }",
         ] {
-            assert_refused(vault, refused, offender, "P005", "#568");
-            assert_accepted(vault, rewritten);
+            assert_accepted(vault, accepted);
         }
+        let source = program(
+            vault,
+            "fn f(v: Vault, n: u128) forall { assert(v.worth(n) <= n * v.assets); }",
+        );
+        let CodegenAttempt::Rejected(message) = attempt(&source) else {
+            panic!("must be refused: {source}");
+        };
+        assert!(message.contains("error[P005]: call to `worth`"), "{message}");
+        assert!(message.contains("instance methods operate on memory"), "{message}");
+        assert_eq!(message.matches("error[").count(), 1, "one diagnostic: {message}");
     }
 
     /// A quorum in basis points assumed directly. The divisor is a nonzero

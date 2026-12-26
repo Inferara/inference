@@ -1,8 +1,8 @@
 // Calls to a function returning a `u128`: nested, compared and discarded in
 // an executable body, and a bare statement call in a specification body. The
 // caller stages each result in its own frame and a discarded one is left
-// there; a proof build refuses the specification's call with P005, since the
-// callee takes a hidden result pointer the call does not write.
+// there; a proof build applies the specification's call through a scalar
+// adapter, a function that returns one half of the result.
 fn widen(x: u32) -> u128 { return x as u128; }
 fn flip(x: u128) -> u128 { return ~x; }
 pub fn main() -> i32 {

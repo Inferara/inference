@@ -7834,7 +7834,7 @@ fn no_reachability_fixture_reaches_an_overflow_guard() {
          failure rather than a narrowing"
     );
     assert_eq!(
-        examined, 57,
+        examined, 58,
         "the corpus this sweep examines is pinned; a fixture added to it belongs in this count"
     );
     assert_eq!(
@@ -8939,16 +8939,6 @@ fn wide_in_reach_refusal(ty: &str, article: &str, kind: &str) -> String {
     )
 }
 
-/// The P005 refusal of a call to `name`, whose result is the 128-bit `ty`.
-fn wide_result_call_refusal(name: &str, ty: &str) -> String {
-    format!(
-        "error[P005]: call to `{name}` cannot be used in a specification (it returns `{ty}` \
-         through a hidden result pointer, so no application can name its result — tracked under \
-         issue #568); write the callee's expression inline, or split the callee into two \
-         functions that return the low and high 64-bit halves and call those"
-    )
-}
-
 /// The P002 refusal of the 128-bit shift `op` at `ty`.
 fn wide_shift_refusal(op: &str, ty: &str) -> String {
     format!(
@@ -8957,7 +8947,7 @@ fn wide_shift_refusal(op: &str, ty: &str) -> String {
          proof vocabulary has no shift for that pair — tracked under issue #568; for a constant \
          count `k`, multiply by the literal 2^k instead of `<< k`, divide an unsigned value by \
          2^k instead of `>> k`, or keep the low bits with `&` and a mask; for a variable count, \
-         move the shift into an executable function that returns a 64-bit result and call it"
+         move the shift into a file-scope function that returns the shifted value and call it"
     )
 }
 
@@ -9041,43 +9031,6 @@ fn p002_refuses_a_128_bit_shift() {
     }
 }
 
-/// A call whose result is 128-bit is refused at the callee's name, in a term
-/// and as a statement alike, by the term rule's own code; the statement form
-/// is counted by its mark, and the same statement at `i64` translates.
-#[test]
-fn p005_refuses_a_call_returning_a_128_bit_integer() {
-    for ty in ["u128", "i128"] {
-        let body = "spec S { fn f() forall { let n: i32 = @; g(n); assert(n == n); } }";
-        let source = format!("fn g(x: i32) -> {ty} {{ return 1; }}\n{body}");
-        let statement = {
-            cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 1);
-            diagnostics_of(&source)
-        };
-        let column = body.find("g(n);").expect("the call") + 1;
-        assert_eq!(statement, [format!("2:{column}: {}", wide_result_call_refusal("g", ty))]);
-
-        let body = "spec S { fn f() forall { let n: i32 = @; assert(g(n) == g(1)); } }";
-        let source = format!("fn g(x: i32) -> {ty} {{ return 1; }}\n{body}");
-        let term = {
-            cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 0);
-            diagnostics_of(&source)
-        };
-        let first = body.find("g(n)").expect("the first call") + 1;
-        let second = body.find("g(1)").expect("the second call") + 1;
-        assert_eq!(
-            term,
-            [
-                format!("2:{first}: {}", wide_result_call_refusal("g", ty)),
-                format!("2:{second}: {}", wide_result_call_refusal("g", ty)),
-            ]
-        );
-    }
-    cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 0);
-    let _ = ok("fn g(x: i32) -> i64 { return 1; }\n\
-                spec S { fn f() forall { let n: i32 = @; g(n); assert(n == n); } }");
-}
-
-
 mod aggregate_arguments;
 mod aggregate_results;
 // Safe code run at the size of the budget: Miri would spend minutes on it and
@@ -9085,3 +9038,4 @@ mod aggregate_results;
 #[cfg(not(miri))]
 mod size_budget;
 mod wide;
+mod wide_results;

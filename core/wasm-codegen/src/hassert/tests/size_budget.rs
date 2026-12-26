@@ -74,9 +74,9 @@ fn p022(line: usize, column: usize, name: &str) -> String {
     format!(
         "{line}:{column}: error[P022]: the obligation of `{name}` is too large: a specification \
          `let` names a term rather than storing a value, so every read of the name repeats the \
-         whole term, a call that returns a struct or an array is one term per scalar leaf and \
-         repeats its arguments in each, and a `let` or a call that reads an earlier one repeats \
-         that too; variables, constants, operators, comparisons, conversions, calls and their \
+         whole term, a call that returns a struct, an array or a 128-bit integer is one term \
+         per scalar leaf or 64-bit half and repeats its arguments in each, and a `let` or a call \
+         that reads an earlier one repeats that too; variables, constants, operators, comparisons, conversions, calls and their \
          arguments all count toward the limit of 65536; bind the repeated value once with a \
          quantified variable, as in `let v: T = @; assume {{ assert(v == (<expr>)); }}`, where \
          the struct or array a call returns needs a `let` of its own first and is compared by \
@@ -688,6 +688,140 @@ fn a_result_is_charged_its_arguments_once_per_leaf() {
         );
         assert_eq!(nodes_counted(&source), copies, "{case}");
     }
+}
+
+/// The functions the 128-bit-result tests call.
+const WIDE_CALLEES: &str = "\
+struct E { k: u64; n: u128; }
+fn widen(n: u64) -> u128 { return n as u128; }
+fn next(n: u128) -> u128 { return n; }
+fn meet(a: i128, b: i128) -> i128 { return a; }
+fn entry(e: E) -> E { return e; }
+fn low(n: u128) -> u64 { return n as u64; }
+";
+
+/// Each half of a 128-bit result spells out all the arguments, and a 128-bit argument
+/// is both halves of the value passed, so a chain of such calls doubles at every step
+/// with each name read once.
+#[test]
+fn a_chain_of_calls_that_return_a_128_bit_integer_is_refused() {
+    let cases = [
+        ("passed on", "u128", 28, "next(V)", "vN > 0"),
+        ("passed on twice", "i128", 28, "meet(V, V)", "vN > 0"),
+        ("through one word", "u64", 28, "widen(V) as u64 ^ widen(V) as u64", "vN > 0"),
+        ("widened and narrowed", "u64", 28, "low(widen(V) & 255)", "vN > 0"),
+        ("in a struct", "E", 20, "entry(V)", "vN.n > 0"),
+    ];
+    for (case, ty, steps, step, claim) in cases {
+        let body = chain(ty, steps, |v| step.replace('V', v));
+        let claim = claim.replace("vN", &format!("v{steps}"));
+        let source = format!(
+            "{WIDE_CALLEES}spec S {{ fn f() forall {{ let v0: {ty} = @;\n{body}\
+             assert({claim}); }} }}"
+        );
+        if case == "widened and narrowed" {
+            // An operator pins its result to variables, which cost a node to read.
+            assert_eq!(translate_as_built(&source).1, Vec::<String>::new(), "{case}");
+        } else {
+            assert_refused_once(case, &source);
+        }
+    }
+    let nested = (0..28).fold("n".to_string(), |inner, _| format!("next({inner})"));
+    assert_refused_once(
+        "a nested call",
+        &format!(
+            "{WIDE_CALLEES}spec S {{ fn f() forall {{ let n: u128 = @; assert({nested} == n); \
+             }} }}"
+        ),
+    );
+}
+
+/// What a 128-bit result costs, to the node: per half, the application and one copy
+/// of every argument.
+#[test]
+fn a_128_bit_result_is_charged_its_arguments_once_per_half() {
+    let big = 99;
+    let cases = [
+        ("over a scalar", "let w: u128 = widen(big);", big + 2 * (1 + big)),
+        ("over a slot", "let w: u128 = widen(x); let t: u64 = big;", 2 * 2 + big),
+        (
+            // The high half of an unsigned extension is a constant.
+            "over a 128-bit extension",
+            "let w: u128 = next(big as u128);",
+            big + 2 * (1 + big + 1),
+        ),
+        (
+            // The value of the first call is moved into the second's arguments.
+            "a call in a call",
+            "let w: u128 = next(widen(big));",
+            big + 2 * (1 + big) + 2 * (1 + 2 * (1 + big)),
+        ),
+        (
+            // The same through a name, which is one more copy of both halves.
+            "a call over a named result",
+            "let v: u128 = widen(big); let w: u128 = next(v);",
+            big + 2 * (1 + big) + 2 * (1 + big) + 2 * (1 + 2 * (1 + big)),
+        ),
+        (
+            "both halves read again",
+            "let w: u128 = widen(big); let t: bool = w == 1;",
+            big + 2 * (1 + big) + 2 * (1 + big),
+        ),
+        (
+            // The constant has no term to copy until it is an argument.
+            "a struct that holds one",
+            "let e: E = E { k: big, n: 1 }; let g: E = entry(e);",
+            big + big + 3 * (1 + big + 2),
+        ),
+        (
+            // One application, over one more copy of the named value.
+            "a statement",
+            "let v: u128 = widen(big); next(v);",
+            big + 2 * (1 + big) + 2 * (1 + big),
+        ),
+    ];
+    for (case, statements, copies) in cases {
+        let source = format!(
+            "{WIDE_CALLEES}spec S {{ fn f() forall {{ let x: u64 = @; let big: u64 = {}; \
+             {statements} assert(x > 0); }} }}",
+            vec!["x"; 50].join(" + ")
+        );
+        assert_eq!(nodes_counted(&source), copies, "{case}");
+    }
+}
+
+/// The rewrite the message offers, for a 128-bit result: the chain that was refused
+/// translates, and grows by the same nodes at every step.
+#[test]
+fn the_remedy_in_the_message_keeps_a_chain_of_128_bit_calls_linear() {
+    let program = |body: &str, steps: usize| {
+        format!(
+            "{WIDE_CALLEES}spec S {{ fn f() forall {{ let v0: u128 = @;\n{body}\
+             assert(v{steps} > 0); }} }}"
+        )
+    };
+    let remedied = |steps: usize| {
+        let body = (1..=steps)
+            .map(|n| {
+                format!(
+                    "let v{n}: u128 = @; assume {{ assert(v{n} == (next(v{p}))); }}\n",
+                    p = n - 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        program(&body, steps)
+    };
+    let nodes = |steps: usize| {
+        let (map, diagnostics) = translate_as_built(&remedied(steps));
+        assert_eq!(diagnostics, Vec::<String>::new());
+        sole_obligation(&map, "S").node_count()
+    };
+    let per_step = nodes(2) - nodes(1);
+    assert_eq!(nodes(20), nodes(1) + 19 * per_step);
+    proof_codegen(remedied(20)).expect("the remedied chain must compile");
+    let chained = chain("u128", 20, |v| format!("next({v})"));
+    assert_refused_once("the chain without the remedy", &program(&chained, 20));
 }
 
 /// A specification that calls such a function, passes its result on and compares

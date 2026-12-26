@@ -449,9 +449,8 @@ A 128-bit comparison over a trapping operand is accepted in an `assume`, since i
 | `unique` block inside a `forall` body | any 128-bit expression | P004 |
 | `assume` | a 128-bit `/` or `%`, or a 128-bit operator over an operand that can trap | P002 |
 | any specification | a 128-bit `<<` or `>>`: multiply or divide by `2^k`, or mask with `&` | P002 |
-| any specification | a call whose result is `u128` or `i128` | P005 |
 
-The P005 row is why `voting_power` takes and returns `u64`. A function returning `u128` hands its result back through a hidden pointer, which no obligation can name; write its expression inline in the specification, or split it into two functions returning the low and high halves. Arguments of 128 bits are fine. The limitations are tracked in issues #567 (`exists` and `unique`) and #568 (the others).
+A function that takes or returns 128 bits can be called from a `forall` specification like any other. Its result appears in the obligation as the two halves the call returns, low half first, each the value of a small function the proof build adds to the module, since WebAssembly returns one word at a time. The limitations are tracked in issues #567 (`exists` and `unique`) and #568 (the others).
 
 ## Comparison with Other Languages
 

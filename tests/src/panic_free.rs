@@ -408,7 +408,7 @@ mod gate {
             why: "a call to a function returning a `u128` passes a staging region in the \
                   caller's frame and loads both words back, nested or compared, and loads \
                   nothing for a discarded call; the proof build, which the sweep runs too, \
-                  refuses the specification's bare call with P005",
+                  applies the specification's bare call through a scalar adapter",
         },
         Shape {
             stem: "wide_integer_local",

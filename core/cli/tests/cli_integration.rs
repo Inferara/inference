@@ -311,6 +311,35 @@ fn a_doubling_specification_is_refused_before_it_is_built() {
     }
 }
 
+/// A specification that passes the `u128` one call returns to the next builds and
+/// writes both artifacts, in both spellings of a proof build, and the `.v` applies a
+/// function per half of the result (#560).
+#[test]
+fn a_proof_build_states_a_call_that_returns_a_u128() {
+    let source = "struct Head { whole: u64; rem: u64; }\n\
+                  fn decode(h: Head) -> u128 { return ((h.whole as u128) << 64) | (h.rem as u128); }\n\
+                  fn encode(n: u128) -> Head {\n  \
+                  return Head { whole: (n >> 64) as u64, rem: wrapping(n as u64) };\n}\n\
+                  pub fn top(n: u128) -> u64 { let h: Head = encode(n); return h.whole; }\n\
+                  spec Heads { fn a_head_survives_its_encoding(h: Head) forall {\n  \
+                  let back: Head = encode(decode(h));\n  assert(back == h);\n} }\n";
+    for spelling in [&["--mode", "proof", "-v"][..], &["-v"][..]] {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let src = temp.child("heads.inf");
+        src.write_str(source).unwrap();
+
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
+        cmd.current_dir(temp.path()).arg(src.path()).args(spelling);
+
+        cmd.assert().success();
+        assert!(temp.child("out").child("heads.wasm").path().exists());
+        let v = std::fs::read_to_string(temp.child("out").child("heads.v").path()).unwrap();
+        for function in ["decode_result_lo", "decode_result_hi", "encode_result_whole"] {
+            assert!(v.contains(&format!("Definition {function} : module_func")), "{v}");
+        }
+    }
+}
+
 /// Regression guard: without `--mode proof` and without `-v`, the default
 /// (compile) mode must not emit a `.v` file. Existing behavior must be
 /// preserved.

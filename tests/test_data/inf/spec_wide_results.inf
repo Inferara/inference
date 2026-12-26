@@ -1,0 +1,73 @@
+// Calls that return a 128-bit integer, made from specifications. WebAssembly
+// returns one word, so the compiled function stores both halves through an
+// address the caller hands it, and each half is the value of a function of its
+// own that the proof build adds to the module: `decode$result.lo` and
+// `decode$result.hi` make the same call and return one half each. A 128-bit
+// field of a struct a call returns is read the same way. No function here can
+// trap, so no claim has to bound its inputs.
+struct Head {
+  whole: u64;
+  rem: u64;
+}
+
+struct Entry {
+  seq: u16;
+  amount: i128;
+}
+
+// 128 bits from their two halves.
+fn decode(h: Head) -> u128 {
+  return ((h.whole as u128) << 64) | (h.rem as u128);
+}
+
+// The two halves of 128 bits.
+fn encode(n: u128) -> Head {
+  return Head { whole: wrapping((n >> 64) as u64), rem: wrapping(n as u64) };
+}
+
+// A signed result, from a signed argument.
+fn mirror(n: i128) -> i128 {
+  return ~n;
+}
+
+// A 128-bit field on the way in and on the way out.
+fn renumber(e: Entry, seq: u16) -> Entry {
+  return Entry { seq: seq, amount: e.amount };
+}
+
+spec Heads {
+  // Struct to 128 bits to struct. A 128-bit result is one value to the program,
+  // so it can be written where it is passed on.
+  fn a_head_survives_its_encoding(h: Head) forall {
+    let back: Head = encode(decode(h));
+    assert(back == h);
+  }
+
+  // The other way round, and each half read back from the whole.
+  fn a_number_survives_its_split(n: u128) forall {
+    let h: Head = encode(n);
+    decode(h);
+    let back: u128 = decode(h);
+    assert(back == n);
+    assert(back as u64 == h.rem);
+  }
+}
+
+spec Entries {
+  // A signed result compared, computed with, and passed to a second call.
+  fn a_mirrored_amount_changes_sides(n: i128) forall {
+    let m: i128 = mirror(n);
+    assert((m < 0) == (n >= 0));
+    assert(m + n == -1);
+    assert(mirror(m) == n);
+  }
+
+  // The 128-bit field of a struct a call returns, and that field as the argument
+  // of another call.
+  fn renumbering_keeps_the_amount(e: Entry, seq: u16) forall {
+    let next: Entry = renumber(e, seq);
+    assert(next.amount == e.amount);
+    assert(next.seq == seq);
+    assert(mirror(next.amount) == mirror(e.amount));
+  }
+}

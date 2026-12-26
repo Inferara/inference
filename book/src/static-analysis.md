@@ -713,9 +713,9 @@ the result. A036 counts those as a frame ahead of the method's, named
 [Compilation Targets](compilation_targets.md#stellar)).
 
 A proof build adds functions of its own for each function a specification calls
-with a struct or an array, or that returns one: an obligation can hand over and
-get back only scalars, so such a function takes them one by one, writes the
-struct or array into its frame, makes the call and returns one scalar. A036
+with a struct or an array, or that returns one or a 128-bit integer: an obligation
+can hand over and get back only scalars, so such a function takes them one by one,
+writes the struct or array into its frame, makes the call and returns one scalar. A036
 counts the frame, named `scalar adapter of <function> for
 <specification function>`, at the start of a chain, and reports a chain that is
 too deep because of it at the specification function. It counts in every build, so

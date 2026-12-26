@@ -1880,33 +1880,6 @@ fn p002_refuses_every_128_bit_shift_in_every_universal_position() {
     assert_eq!(checked, 24);
 }
 
-/// A call returning a 128-bit integer is refused with `P005` wherever its
-/// result would be read: as a 128-bit call argument, under a conversion out
-/// of 128 bits, compared, inside a nested `exists` block — one diagnostic
-/// per call, at the callee.
-#[test]
-fn p005_refuses_a_wide_result_call_in_every_position() {
-    for ty in ["u128", "i128"] {
-        let prelude = format!(
-            "fn g(x: i32) -> {ty} {{ return 1; }}\nfn h(a: {ty}, k: i32) -> i32 {{ return k; }}\n"
-        );
-        for body in [
-            "spec S { fn f() forall { let n: i32 = @; assert(h(g(n), n) == n); } }",
-            "spec S { fn f() forall { let n: i32 = @; assert((g(n) as u64) == 1); } }",
-            "spec S { fn f() forall { let n: i32 = @; assert(g(n) > g(n) - g(n)); } }",
-            "spec S { fn f() forall { exists { let n: i32 = @; assert(g(n) == 1); } } }",
-            "spec S { fn f() forall { exists { let n: i32 = @; g(n); assert(n == 1); } } }",
-        ] {
-            let source = format!("{prelude}{body}");
-            let expected: Vec<String> = body
-                .match_indices("g(n)")
-                .map(|(at, _)| format!("3:{}: {}", at + 1, wide_result_call_refusal("g", ty)))
-                .collect();
-            assert_eq!(diagnostics_of(&source), expected, "{source}");
-        }
-    }
-}
-
 /// A 128-bit value anywhere in an `exists`/`unique` spec function — a
 /// parameter, a draw, a drawn array or struct holding one, a conversion into
 /// 128 bits (located at its parentheses, the outermost expression the scan
@@ -2002,17 +1975,30 @@ fn p004_refuses_any_wide_expression_in_a_unique_block_once() {
 /// The `P002` refusal of a 128-bit `op` whose definition can fail to denote,
 /// inside a universal `assume`.
 fn wide_antecedent_refusal(op: &str, ty: &str, division: bool) -> String {
-    let (what, trap) = if division {
-        ("a 128-bit division", "the division traps")
+    let (what, trap, rewrite) = if division {
+        (
+            "a 128-bit division names its result by a separate definition",
+            "the division traps",
+            format!(
+                "`assume {{ assert(d != 0); }} let q: {ty} = n / d; assume {{ assert(q > 3); }}`"
+            ),
+        )
     } else {
-        ("a 128-bit operation over a value that can trap", "it traps")
+        (
+            "a 128-bit operation over a value that can trap, as a call can, names its result by \
+             a separate definition",
+            "computing that value traps",
+            format!(
+                "`assume {{ assert(x != 0); }} let s: {ty} = f(x) + 1; assume {{ assert(s > 3); \
+                 }}`"
+            ),
+        )
     };
     format!(
-        "error[P002]: `{op}` on `{ty}` has no encoding inside an assumption yet: {what} names \
-         its result by a separate definition, and where {trap} that definition would rule the \
-         input out instead of leaving the assumption undefined — tracked under issue #568; \
-         state the guard first and bind the result outside the assumption, as in `assume {{ \
-         assert(d != 0); }} let q: {ty} = n / d; assume {{ assert(q > 3); }}`"
+        "error[P002]: `{op}` on `{ty}` has no encoding inside an assumption yet: {what}, and \
+         where {trap} that definition would rule the input out instead of leaving the assumption \
+         undefined — tracked under issue #568; state the guard first and bind the result outside \
+         the assumption, as in {rewrite}"
     )
 }
 
@@ -2058,7 +2044,8 @@ fn p002_refuses_a_128_bit_division_inside_an_assumption() {
 /// A total 128-bit operator over an operand that can trap is refused inside
 /// a universal `assume` too: its definition does not denote where the
 /// operand traps. A trapping one-word division under a conversion, and a
-/// call, whose body may trap, are the two ways an operand can.
+/// call, whose body may trap, are the ways an operand can: the call's result
+/// widened, or 128-bit itself.
 #[test]
 fn p002_refuses_a_wide_operation_over_a_partial_operand_inside_an_assumption() {
     for (prelude, assumption, op, offender, ty) in [
@@ -2077,6 +2064,27 @@ fn p002_refuses_a_wide_operation_over_a_partial_operand_inside_an_assumption() {
             "u128",
         ),
         ("", "assert(-((x % y) as i128) < 0);", "-", "-((x % y)", "i128"),
+        (
+            "fn g(x: u64) -> u128 { return x as u128; }\n",
+            "assert(g(x) + 1 > 0);",
+            "+",
+            "g(x) + 1",
+            "u128",
+        ),
+        (
+            "fn g(x: u64) -> u128 { return x as u128; }\n",
+            "assert((7 & g(x)) as u8 == 0);",
+            "&",
+            "7 & g(x)",
+            "u128",
+        ),
+        (
+            "fn g(x: u64) -> i128 { return x as i128; }\n",
+            "let m: i128 = g(y); if x > 1 { assert(~m < 0); }",
+            "~",
+            "~m",
+            "i128",
+        ),
     ] {
         let spec = format!(
             "spec S {{ fn f(x: u64, y: u64) forall {{ assume {{ {assumption} }} \
