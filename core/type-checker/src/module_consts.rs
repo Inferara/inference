@@ -75,6 +75,7 @@
 use inference_ast::ids::{DefId, ExprId, NodeId};
 use inference_ast::nodes::{ArithMode, Def, Expr, Location, OperatorKind, UnaryOperatorKind};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::Arc;
 
 use crate::const_int::ConstInt;
 use crate::errors::{ConstEvalFailure, TypeCheckError};
@@ -87,6 +88,11 @@ use crate::typed_context::TypedContext;
 /// elements or fields. Every integer is within its type's range — evaluation
 /// refuses a value that is not — so a consumer can emit or serialize one
 /// without re-checking it.
+///
+/// A compound's elements are shared, not owned: a constant built from another
+/// constant holds the other's value by reference, so naming a constant costs
+/// the same whatever its size, and a chain of constants each built from two
+/// copies of the last stays linear in the source instead of doubling per link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConstValue {
     /// An integer at the type it was computed at.
@@ -96,12 +102,12 @@ pub enum ConstValue {
     /// An enum variant, as the zero-based tag code generation emits for it.
     Enum { tag: u32 },
     /// An array, one value per element.
-    Array(Vec<ConstValue>),
+    Array(Arc<[ConstValue]>),
     /// `[value; count]`: an array whose every element is `value`, kept as one
     /// value so a large repeated array costs one element rather than `count`.
     Repeat { value: Box<ConstValue>, count: u32 },
     /// A struct, its fields in declaration order.
-    Struct(Vec<(String, ConstValue)>),
+    Struct(Arc<[(String, ConstValue)]>),
 }
 
 impl ConstValue {
@@ -151,20 +157,27 @@ impl ConstValue {
 
     /// The bytes the value occupies, under code generation's layout of its
     /// type. See the module documentation for the rules.
+    ///
+    /// The arithmetic saturates: a value too large to count reports
+    /// `u64::MAX`, which is past every limit a caller compares the size with.
+    /// No value the evaluator returns is that large, since it refuses one
+    /// beyond [`MAX_CONST_BYTES`].
     #[must_use = "returns the size without side effects"]
     pub fn byte_size(&self) -> u64 {
         match self {
             ConstValue::Int { number, .. } => u64::from(number.bits() / 8),
             ConstValue::Bool(_) => 1,
             ConstValue::Enum { .. } => 4,
-            ConstValue::Array(elements) => elements
-                .first()
-                .map_or(0, |first| first.byte_size() * elements.len() as u64),
-            ConstValue::Repeat { value, count } => value.byte_size() * u64::from(*count),
+            ConstValue::Array(elements) => elements.first().map_or(0, |first| {
+                first.byte_size().saturating_mul(elements.len() as u64)
+            }),
+            ConstValue::Repeat { value, count } => {
+                value.byte_size().saturating_mul(u64::from(*count))
+            }
             ConstValue::Struct(fields) => {
                 let mut offset = 0u64;
-                for (_, field) in fields {
-                    offset = align_up(offset, field.alignment()) + field.byte_size();
+                for (_, field) in fields.iter() {
+                    offset = align_up(offset, field.alignment()).saturating_add(field.byte_size());
                 }
                 align_up(offset, self.alignment())
             }
@@ -219,7 +232,7 @@ impl ConstValue {
             }
             ConstValue::Struct(fields) => {
                 let mut offset = 0u64;
-                for (_, field) in fields {
+                for (_, field) in fields.iter() {
                     offset = align_up(offset, field.alignment());
                     field.write_bytes(&mut out[offset as usize..]);
                     offset += field.byte_size();
@@ -229,10 +242,70 @@ impl ConstValue {
     }
 }
 
-/// Rounds `offset` up to the next multiple of `alignment`.
+/// The largest module constant the evaluator gives a value: 4 GiB, the whole of
+/// the largest 32-bit linear memory. A larger one fits no build, and refusing it
+/// here keeps every size the later phases add up far inside `u64`.
+pub const MAX_CONST_BYTES: u64 = 1 << 32;
+
+/// Rounds `offset` up to the next multiple of `alignment`, saturating at
+/// `u64::MAX`.
 fn align_up(offset: u64, alignment: u32) -> u64 {
     let alignment = u64::from(alignment.max(1));
-    offset.div_ceil(alignment) * alignment
+    offset.div_ceil(alignment).saturating_mul(alignment)
+}
+
+/// The size and alignment of values, computed once for each shared struct.
+///
+/// [`ConstValue::byte_size`] and [`ConstValue::alignment`] walk a struct field
+/// by field, and a struct built from two copies of another holds the other's
+/// fields once but is walked through both. Measuring every constant of a chain
+/// of such structs that way doubles per link, which the sharing was meant to
+/// rule out. A struct is therefore measured once by identity and looked up
+/// from then on; an array needs no entry, since its first element speaks for
+/// all of them.
+#[derive(Default)]
+struct Measures {
+    /// Keyed by the address of a struct's shared fields. Each entry holds the
+    /// fields too, so the address stays theirs for as long as it is a key.
+    structs: FxHashMap<*const (String, ConstValue), (StructFields, u64, u32)>,
+}
+
+type StructFields = Arc<[(String, ConstValue)]>;
+
+impl Measures {
+    /// What [`ConstValue::byte_size`] and [`ConstValue::alignment`] answer for
+    /// `value`.
+    fn of(&mut self, value: &ConstValue) -> (u64, u32) {
+        match value {
+            ConstValue::Int { .. } | ConstValue::Bool(_) | ConstValue::Enum { .. } => {
+                (value.byte_size(), value.alignment())
+            }
+            ConstValue::Array(elements) => elements.first().map_or((0, 1), |first| {
+                let (size, alignment) = self.of(first);
+                (size.saturating_mul(elements.len() as u64), alignment)
+            }),
+            ConstValue::Repeat { value, count } => {
+                let (size, alignment) = self.of(value);
+                (size.saturating_mul(u64::from(*count)), alignment)
+            }
+            ConstValue::Struct(fields) => {
+                let key = Arc::as_ptr(fields).cast::<(String, ConstValue)>();
+                if let Some(&(_, size, alignment)) = self.structs.get(&key) {
+                    return (size, alignment);
+                }
+                let (mut offset, mut alignment) = (0u64, 1u32);
+                for (_, field) in fields.iter() {
+                    let (field_size, field_alignment) = self.of(field);
+                    offset = align_up(offset, field_alignment).saturating_add(field_size);
+                    alignment = alignment.max(field_alignment);
+                }
+                let size = align_up(offset, alignment);
+                self.structs
+                    .insert(key, (Arc::clone(fields), size, alignment));
+                (size, alignment)
+            }
+        }
+    }
 }
 
 /// One compound module constant's place in the static data region.
@@ -320,6 +393,7 @@ impl StaticData {
 pub(crate) fn lay_out(ctx: &TypedContext) -> StaticData {
     let mut entries = Vec::new();
     let mut size = 0u64;
+    let mut measures = Measures::default();
     for file in ctx.source_files() {
         for &def_id in &file.defs {
             let def = &ctx.arena()[def_id];
@@ -332,9 +406,9 @@ pub(crate) fn lay_out(ctx: &TypedContext) -> StaticData {
             if !value.is_compound() || !ctx.is_const_named_by_a_body(def_id) {
                 continue;
             }
-            let offset = align_up(size, value.alignment());
-            let bytes = value.byte_size();
-            size = offset + bytes;
+            let (bytes, alignment) = measures.of(value);
+            let offset = align_up(size, alignment);
+            size = offset.saturating_add(bytes);
             entries.push(StaticDataEntry {
                 def_id,
                 name: ctx.arena()[*name].name.clone(),
@@ -361,6 +435,7 @@ pub(crate) fn evaluate(ctx: &TypedContext) -> (FxHashMap<DefId, ConstValue>, Vec
         files: FxHashMap::default(),
         results: FxHashMap::default(),
         in_progress: FxHashSet::default(),
+        measures: Measures::default(),
         errors: Vec::new(),
     };
     for file in ctx.source_files() {
@@ -370,12 +445,24 @@ pub(crate) fn evaluate(ctx: &TypedContext) -> (FxHashMap<DefId, ConstValue>, Vec
             }
         }
     }
-    let def_ids: Vec<DefId> = ctx
-        .source_files()
-        .flat_map(|file| file.defs.iter().copied())
+    // Dependencies first, so that a constant's references are already computed
+    // when its initializer is reached and evaluation never recurses along a
+    // chain of constants, however long and in whatever order it is declared.
+    // The order is absent when a value cycle was reported; the source-order
+    // pass after it computes whatever it left out, and is what keeps the order
+    // of the diagnostics the order of the declarations for independent
+    // constants that the first pass did not reach.
+    let ordered: Vec<DefId> = ctx
+        .definition_order()
+        .iter()
+        .copied()
+        .chain(
+            ctx.source_files()
+                .flat_map(|file| file.defs.iter().copied()),
+        )
         .filter(|def_id| evaluator.files.contains_key(def_id))
         .collect();
-    for def_id in def_ids {
+    for def_id in ordered {
         evaluator.constant(def_id);
     }
     let values = evaluator
@@ -466,6 +553,10 @@ struct Evaluator<'a> {
     /// one stops instead of recursing. The type checker has already reported
     /// the value cycle that makes such a reference possible.
     in_progress: FxHashSet<DefId>,
+    /// The sizes of the struct values computed so far, so that checking each
+    /// constant against [`MAX_CONST_BYTES`] does not re-walk the constants it
+    /// was built from.
+    measures: Measures,
     errors: Vec<LabeledError>,
 }
 
@@ -488,10 +579,23 @@ impl Evaluator<'_> {
             file_label: (!module_path.is_empty()).then(|| module_path.join("::")),
             mode: ArithMode::DEFAULT,
         };
-        let result = if self.refuse_non_constant_constructs(*value, &frame) {
+        let initializer = *value;
+        let result = if self.refuse_non_constant_constructs(initializer, &frame) {
             None
         } else {
-            self.expr(*value, &frame).ok()
+            self.expr(initializer, &frame)
+                .and_then(|value| {
+                    let (bytes, _) = self.measures.of(&value);
+                    if bytes > MAX_CONST_BYTES {
+                        return Err(self.fail(
+                            &frame,
+                            ConstEvalFailure::TooLarge { bytes },
+                            initializer,
+                        ));
+                    }
+                    Ok(value)
+                })
+                .ok()
         };
         self.in_progress.remove(&def_id);
         self.results.insert(def_id, result.clone());
@@ -606,7 +710,7 @@ impl Evaluator<'_> {
                     .into_iter()
                     .map(|element| self.expr(element, frame))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(ConstValue::Array(values))
+                Ok(ConstValue::Array(values.into()))
             }
             Expr::ArrayRepeat { value, .. } => {
                 let TypeInfoKind::Array(_, count) = self.kind_of(expr)? else {
@@ -632,7 +736,7 @@ impl Evaluator<'_> {
                         .ok_or(Stop)?;
                     values.push((declared.name.clone(), self.expr(*field_expr, frame)?));
                 }
-                Ok(ConstValue::Struct(values))
+                Ok(ConstValue::Struct(values.into()))
             }
             Expr::MemberAccess { expr: base, name } => {
                 let field = self.ctx.arena()[*name].name.clone();
@@ -814,6 +918,17 @@ impl Evaluator<'_> {
             (ConstValue::Enum { tag: a }, ConstValue::Enum { tag: b }) => {
                 return comparison(a.cmp(&b)).map(ConstValue::Bool).ok_or(Stop);
             }
+            // The type checker accepts `==` and `!=` between two arrays or two
+            // structs of one type, so nothing has been reported for this
+            // operator yet, and stopping quietly would leave the constant
+            // without a value and without a reason.
+            (lhs, rhs) if lhs.is_compound() || rhs.is_compound() => {
+                return Err(self.refuse(
+                    frame,
+                    "an operator applied to an array or a struct",
+                    expr,
+                ));
+            }
             _ => return Err(Stop),
         };
         if let Some(result) = comparison(a.cmp(&b)) {
@@ -929,12 +1044,49 @@ mod tests {
                     number: NumberType::U16,
                 },
             ),
-        ]);
+        ].into());
         assert_eq!(value.byte_size(), 12);
         assert_eq!(value.alignment(), 4);
         let mut bytes = vec![0u8; 12];
         value.write_bytes(&mut bytes);
         assert_eq!(bytes, [1, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 3, 0, 0, 0]);
+    }
+
+    /// The memoized measure is the public one: it answers what `byte_size`
+    /// and `alignment` do, for a value that shares a struct between fields.
+    #[test]
+    fn measures_agree_with_byte_size_and_alignment() {
+        let int = |value: i128, number| ConstValue::Int {
+            value: ConstInt::from(value),
+            number,
+        };
+        let inner = ConstValue::Struct(
+            vec![
+                ("a".to_string(), int(1, NumberType::U8)),
+                ("b".to_string(), int(2, NumberType::I64)),
+                ("c".to_string(), ConstValue::Bool(true)),
+            ]
+            .into(),
+        );
+        let outer = ConstValue::Struct(
+            vec![
+                ("tag".to_string(), ConstValue::Enum { tag: 1 }),
+                ("first".to_string(), inner.clone()),
+                ("flag".to_string(), ConstValue::Bool(false)),
+                ("second".to_string(), inner.clone()),
+                ("pair".to_string(), ConstValue::Array(vec![inner.clone(), inner.clone()].into())),
+                (
+                    "run".to_string(),
+                    ConstValue::Repeat { value: Box::new(int(3, NumberType::I16)), count: 5 },
+                ),
+                ("none".to_string(), ConstValue::Array(Vec::new().into())),
+            ]
+            .into(),
+        );
+        let mut measures = Measures::default();
+        for value in [&inner, &outer, &inner] {
+            assert_eq!(measures.of(value), (value.byte_size(), value.alignment()));
+        }
     }
 
     #[test]
@@ -972,8 +1124,8 @@ mod tests {
                 },
             ),
             ("ok".into(), ConstValue::Bool(true)),
-        ]);
-        let value = ConstValue::Array(vec![element.clone(), element]);
+        ].into());
+        let value = ConstValue::Array(vec![element.clone(), element].into());
         // Each element is 9 bytes of fields rounded up to 16 by the i64.
         assert_eq!(value.byte_size(), 32);
         assert_eq!(value.alignment(), 8);
