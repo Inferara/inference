@@ -478,11 +478,12 @@ pub enum HConst {
 /// A symbolic reference to a function defined in the *emitted* module: the WASM
 /// name-section symbol that function carries there.
 ///
-/// Two producers write those names, and a reference may name either:
+/// Two producers write those names, and a reference may name either's:
 ///
 /// * code generation, for a function compiled from Inference source (the
 ///   mangled name it records alongside the function index — `is_prime`,
-///   `Point.new`);
+///   `Point.new`) and for a scalar adapter it generates for an obligation
+///   (`advance$result.rem`);
 /// * the static-merge linker, for the body of a linked `external fn`, whose
 ///   merged name is `inference_fn_key::merged_name::root`.
 ///

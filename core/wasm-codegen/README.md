@@ -450,7 +450,8 @@ Detailed design documents live in `docs/`:
 - [docs/specification-obligations.md](docs/specification-obligations.md) - What a `spec`
   function becomes in proof mode: aggregates as ordered scalar leaves, the slot-allocation
   rule that fixes every `T_local` index in an emitted goal, one fully expanded obligation,
-  the definedness rule for `a[i]` (and the both-bounds requirement a signed index carries),
+  calls that take or return an aggregate, the definedness rule for `a[i]` (and the
+  both-bounds requirement a signed index carries),
   no-overflow as a realization claim (what the guard adds to an `HA_app_ok` and why an
   envelope alone adds nothing), quantifier alternation, the caps, and the table of kept
   rejections.

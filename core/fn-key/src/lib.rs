@@ -32,9 +32,9 @@
 //! may keep its bare name, and [`RESERVED_ROUTINE_PREFIX`] says why that name
 //! meets neither half. The scalar adapters a proof build adds for its obligations
 //! are named by a third scheme, [`adapter_name`]: its `$` keeps them out of the
-//! program half, and having no `::` out of the merged one. Every scheme and the prefix live here so the one namespace they
-//! write into — and the argument that they cannot meet in it — can be read in one
-//! place.
+//! program half, and having no `::` out of the merged one. Every scheme and the
+//! prefix live here so the one namespace they write into — and the argument that
+//! they cannot meet in it — can be read in one place.
 
 #![warn(clippy::pedantic)]
 
@@ -129,7 +129,8 @@ pub const RESERVED_ROUTINE_PREFIX: &str = "__inf_";
 ///   `$` that decides here, since a foreign module may give a function a debug
 ///   name with a `$` in it.
 ///
-/// Crate-private because a finished name is only ever compared whole.
+/// Crate-private because a finished name is compared whole, and
+/// [`adapter_name::callee`] is the one reader that takes it apart.
 const ADAPTER_SEPARATOR: &str = "$";
 
 /// Marks a merged body that is *internal* to its external module: reachable
@@ -347,6 +348,18 @@ pub mod adapter_name {
     #[must_use = "returns the adapter's name-section symbol"]
     pub fn call(callee_symbol: &str) -> String {
         format!("{callee_symbol}{}call", super::ADAPTER_SEPARATOR)
+    }
+
+    /// The symbol of the function the adapter `symbol` calls, or `None` when
+    /// `symbol` is not spelled as an adapter's name.
+    ///
+    /// `encode$result.whole` → `encode`. For a message that has to name the function
+    /// a reader wrote; what an obligation applies is found by the whole symbol.
+    #[must_use = "returns the callee's name-section symbol"]
+    pub fn callee(symbol: &str) -> Option<&str> {
+        let (callee, word) = symbol.split_once(super::ADAPTER_SEPARATOR)?;
+        let is_adapter = word == "call" || word == "result" || word.starts_with("result.");
+        (is_adapter && !callee.is_empty()).then_some(callee)
     }
 }
 
@@ -994,6 +1007,25 @@ mod tests {
         assert_eq!(first, format!("{callee}$result.{field}a"));
         assert_eq!(first.len(), 300 + "$result.".len() + 301);
         assert_eq!(adapter_name::call(&callee), format!("{callee}$call"));
+    }
+
+    /// The callee is read back out of every name built, and out of nothing that only
+    /// has a `$` in it.
+    #[test]
+    fn an_adapter_name_gives_its_callee_back() {
+        for callee in ["log", "result", "lib.geo.Point.encode"] {
+            for name in [
+                adapter_name::call(callee),
+                adapter_name::result(callee, ""),
+                adapter_name::result(callee, "call"),
+                adapter_name::result(callee, "a.0.lo"),
+            ] {
+                assert_eq!(adapter_name::callee(&name), Some(callee), "{name}");
+            }
+        }
+        for other in ["log", "a.result", "$call", "a$", "a$b", "a$results", "a$calls", "a$call.x"] {
+            assert_eq!(adapter_name::callee(other), None, "{other}");
+        }
     }
 
     /// An adapter shares the name section with compiled functions, merged bodies
