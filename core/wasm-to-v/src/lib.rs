@@ -5692,3 +5692,161 @@ mod section_consistency {
         }
     }
 }
+
+/// A data segment is spelled as chains of at most
+/// [`translator::DATA_CHUNK_BYTES`] bytes.
+///
+/// `coqc` on OCaml 4 recurses once per element of a `::` chain, on the system
+/// stack, so a `moddata_init` written as one chain per segment overflowed the
+/// default 8 MB stack from 32 KiB of data on (#557). The rows below pin the
+/// shape: no chain longer than the limit, the bytes and their order unchanged,
+/// and a segment within the limit spelled exactly as before.
+#[cfg(test)]
+mod data_segment_chunking {
+    use super::translator::{DATA_CHUNK_BYTES, data_bytes_literal};
+    use super::wasm_parser::translate_bytes;
+    use rustc_hash::FxHashMap;
+
+    /// `len` bytes that visit every value and are not periodic in the chunk
+    /// length, so a dropped, repeated or reordered chunk changes the readback.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| u8::try_from((i * 37 + i / 251) % 256).expect("reduced modulo 256"))
+            .collect()
+    }
+
+    /// The bytes a literal spells, read back in order, and the length of its
+    /// longest `::` chain. A chain is one line.
+    fn read_back(literal: &str) -> (Vec<u8>, usize) {
+        let mut bytes = Vec::new();
+        let mut longest = 0;
+        for line in literal.lines() {
+            let in_line: Vec<u8> = line
+                .split("(encode ")
+                .skip(1)
+                .map(|rest| {
+                    let (value, _) = rest.split_once("%Zst)").expect("a byte literal closes");
+                    value.parse().expect("a byte literal holds a byte")
+                })
+                .collect();
+            assert_eq!(
+                line.matches(" :: ").count(),
+                in_line.len(),
+                "every element of a chain is one byte literal: {line}"
+            );
+            longest = longest.max(in_line.len());
+            bytes.extend(in_line);
+        }
+        (bytes, longest)
+    }
+
+    #[test]
+    fn a_segment_within_the_limit_is_one_chain_as_before() {
+        assert_eq!(data_bytes_literal(&[]), "nil");
+        assert_eq!(
+            data_bytes_literal(&[18, 255]),
+            "(encode 18%Zst) :: (encode 255%Zst) :: nil"
+        );
+        let at_limit = data_bytes_literal(&pattern(DATA_CHUNK_BYTES));
+        assert!(
+            !at_limit.contains("Datatypes.app") && !at_limit.contains('\n'),
+            "a segment of exactly the limit is still one chain"
+        );
+        assert_eq!(
+            read_back(&at_limit),
+            (pattern(DATA_CHUNK_BYTES), DATA_CHUNK_BYTES)
+        );
+    }
+
+    #[test]
+    fn a_longer_segment_is_split_and_keeps_its_bytes_in_order() {
+        for len in [
+            DATA_CHUNK_BYTES + 1,
+            2 * DATA_CHUNK_BYTES,
+            2 * DATA_CHUNK_BYTES + 1,
+            32_768,
+            65_536,
+            65_537,
+        ] {
+            let bytes = pattern(len);
+            let literal = data_bytes_literal(&bytes);
+            let (spelled, longest) = read_back(&literal);
+            assert_eq!(
+                spelled, bytes,
+                "{len} bytes: the bytes or their order changed"
+            );
+            assert!(
+                longest <= DATA_CHUNK_BYTES,
+                "{len} bytes: a chain of {longest} elements exceeds the limit"
+            );
+            let chains = len.div_ceil(DATA_CHUNK_BYTES);
+            assert_eq!(
+                literal.matches("Init.Datatypes.app (").count(),
+                chains - 1,
+                "{len} bytes: {chains} chains are joined by one append fewer"
+            );
+            assert_eq!(
+                literal.lines().count(),
+                chains,
+                "{len} bytes: one chain per line"
+            );
+            assert_eq!(
+                literal.matches('(').count(),
+                literal.matches(')').count(),
+                "{len} bytes: the parentheses balance"
+            );
+        }
+    }
+
+    #[test]
+    fn three_chains_nest_to_the_right() {
+        let bytes = pattern(2 * DATA_CHUNK_BYTES + 2);
+        let literal = data_bytes_literal(&bytes);
+        let lines: Vec<&str> = literal.lines().collect();
+        assert!(
+            lines[0].starts_with("Init.Datatypes.app ((encode ") && lines[0].ends_with(" :: nil)")
+        );
+        assert!(
+            lines[1].starts_with("      (Init.Datatypes.app ((encode ")
+                && lines[1].ends_with(" :: nil)")
+        );
+        assert!(lines[2].starts_with("      ((encode ") && lines[2].ends_with(" :: nil))"));
+    }
+
+    /// End to end: the 64 KiB segment of the issue, through `translate_bytes`.
+    #[test]
+    fn a_64_kib_segment_is_emitted_without_a_long_chain() {
+        let bytes = pattern(65_536);
+        let mut data = String::new();
+        for byte in &bytes {
+            data.push_str(&format!("\\{byte:02x}"));
+        }
+        let wasm = wat::parse_str(format!(
+            "(module (memory 2) (data (i32.const 0) \"{data}\") \
+             (func (export \"f\") (result i32) i32.const 1))"
+        ))
+        .expect("the fixture assembles");
+        let v = translate_bytes(
+            "Big",
+            &wasm,
+            &FxHashMap::default(),
+            &inference_hassert::HSpecMap::default(),
+        )
+        .expect("a large data segment translates");
+        let longest = v
+            .lines()
+            .map(|line| line.matches("(encode ").count())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            longest <= DATA_CHUNK_BYTES,
+            "the longest `::` chain holds {longest} bytes, past the {DATA_CHUNK_BYTES} a default \
+             `coqc` stack is known to take"
+        );
+        assert_eq!(
+            v.matches("(encode ").count(),
+            65_536,
+            "every byte is emitted once"
+        );
+    }
+}
