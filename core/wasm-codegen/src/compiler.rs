@@ -5175,6 +5175,9 @@ impl Compiler {
                 return;
             };
             cov_mark::hit!(wasm_codegen_module_const_compound_read);
+            // The read is an address into linear memory, so the module declares
+            // one even if the region it points into holds no bytes.
+            self.has_memory = true;
             // The layout placed the region below the end of a 32-bit memory, so
             // every address in it fits an `i32.const`.
             let address = u64::from(self.memory_layout.data_base()) + entry.offset;
