@@ -814,6 +814,27 @@ impl Plan {
                     field: import.field.clone(),
                 });
             };
+            // The provider's body replaces the import under the provider's
+            // own type, so the two types must be the same one. A mismatch the
+            // main module calls through is caught when the output is
+            // validated; one it only re-exports is not, and would change the
+            // signature the output exports the function at.
+            let declared = match main.types.get(import.type_idx as usize) {
+                Some(TypeEntry::Func(sig)) => Some(sig),
+                _ => None,
+            };
+            let provided = externals[ext_idx].func_sig(root);
+            if declared != provided {
+                let render = |sig: Option<&FuncSig>| {
+                    sig.map_or_else(|| "a non-function type".to_string(), ToString::to_string)
+                };
+                return Err(LinkError::ImportSignatureMismatch {
+                    module: import.module.clone(),
+                    field: import.field.clone(),
+                    expected: render(declared),
+                    found: render(provided),
+                });
+            }
             satisfied.push((ext_idx, root));
         }
         // The root of every import, so whether a function is one does not depend
