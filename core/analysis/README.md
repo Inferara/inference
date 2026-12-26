@@ -94,6 +94,7 @@ These rules cover constructs that are valid in the type system but cannot yet be
 | A015 | `CompoundLiteralPosition` | error | compound literal (array or struct) in an unsupported expression position |
 | A016 | `CompoundReturnCallPosition` | error | compound-returning function call in a general expression position |
 | A017 | `CompoundReturnCallAssignment` | error | compound-returning function call on the RHS of an assignment statement |
+| A061 | `CallInCompoundComparison` | error | a call in the right operand of a struct or array `==` or `!=`, which runs between naming the left operand and comparing it |
 | A018 | `MethodCallChainCompound` | error | method call chained on the result of a compound-returning function |
 | A019 | `ArrayIndex64Bit` | error | 64-bit or 128-bit integer used as an array index |
 | A022 | `LiteralOutOfRange` | error | numeric literal is outside the valid range for the type its position gave it |
@@ -452,6 +453,7 @@ Test files are organized by rule group:
 | `rules_a058.rs` | A058 (static data that does not fit the memory), A036 against a stack constant data shrank, and following each finding's help |
 | `rules_a059.rs` | A059 (checked conversion of a constant its target cannot hold) |
 | `rules_a060.rs` | A060 (unary operator applied to an uzumaki) |
+| `rules_a061.rs` | A061 (call in the right operand of a struct or array comparison) |
 | `walker_tests.rs` | `walk_function_bodies`, `WalkContext` depth tracking |
 
 ## Dependencies
