@@ -287,6 +287,17 @@ pub(crate) enum PCode {
     /// block is stated twice — once for its own value and once for every rival
     /// — so each level of nesting doubles the obligation.
     P021,
+    /// A specification function whose obligation passes its size budget
+    /// (`SPEC_FN_MAX_OBLIGATION_NODES`). A pure `let` is inlined as a term, so
+    /// every read of the name repeats the term, and a chain of `let`s that each
+    /// read the one before twice doubles at every step: thirty lines of source
+    /// would exhaust memory with nothing else wrong in them.
+    ///
+    /// Reported once, at the function's name rather than at the read that
+    /// crossed the limit: that read is no more at fault than the ones before
+    /// it. It ends the translation of its function, whose later statements are
+    /// not judged.
+    P022,
 }
 
 impl fmt::Display for PCode {
@@ -313,6 +324,7 @@ impl fmt::Display for PCode {
             PCode::P019 => "P019",
             PCode::P020 => "P020",
             PCode::P021 => "P021",
+            PCode::P022 => "P022",
         };
         f.write_str(code)
     }

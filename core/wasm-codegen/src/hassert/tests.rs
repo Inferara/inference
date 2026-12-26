@@ -78,10 +78,54 @@ fn translate(ctx: &TypedContext) -> (HSpecMap, Vec<String>) {
     translate_under(ctx, ArithMode::DEFAULT)
 }
 
+/// How far above every ordinary specification the obligation size budget has to
+/// stay.
+const NODE_BUDGET_MARGIN: usize = 16;
+
+/// What to do about a specification that eats into [`NODE_BUDGET_MARGIN`].
+const NODE_BUDGET_MARGIN_ADVICE: &str = "a specification in the test suite now takes more than a \
+     sixteenth of `SPEC_FN_MAX_OBLIGATION_NODES`. If it is that large on purpose, raise the \
+     constant to at least sixteen times what the specification takes and update the measurement \
+     beside it; if not, find what repeats a term it did not repeat before";
+
 /// [`translate`] with the language's default arithmetic mode set to `default`,
 /// for the diagnostics whose text depends on what an unmarked operator means.
+///
+/// Every source is translated under a sixteenth of the size budget a build
+/// uses, so that each of them is also evidence that the budget is nowhere near
+/// what a specification takes. A test about the budget itself passes its own to
+/// [`translate_within`].
 fn translate_under(ctx: &TypedContext, default: ArithMode) -> (HSpecMap, Vec<String>) {
-    let translation = translation_of(ctx, default);
+    rendered(translation_of(ctx, default))
+}
+
+/// Everything the pass produces for a type-checked program, under the budget
+/// [`translate_under`] describes.
+fn translation_of(ctx: &TypedContext, default: ArithMode) -> SpecTranslation {
+    let budget = super::SPEC_FN_MAX_OBLIGATION_NODES / NODE_BUDGET_MARGIN;
+    let translation = translation_within(ctx, default, budget);
+    let refused: Vec<String> = translation
+        .diagnostics
+        .iter()
+        .map(ToString::to_string)
+        .filter(|d| d.contains("error[P022]"))
+        .collect();
+    assert!(refused.is_empty(), "{NODE_BUDGET_MARGIN_ADVICE}: {refused:?}");
+    translation
+}
+
+/// [`translate_under`] with the size of one obligation capped at `node_budget`.
+fn translate_within(
+    ctx: &TypedContext,
+    default: ArithMode,
+    node_budget: usize,
+) -> (HSpecMap, Vec<String>) {
+    rendered(translation_within(ctx, default, node_budget))
+}
+
+/// The obligations and the rendered diagnostics of a translation, whose every
+/// applied adapter must have been asked of code generation.
+fn rendered(translation: SpecTranslation) -> (HSpecMap, Vec<String>) {
     let applied = crate::applied_obligation_symbols(&translation.hspecs);
     let requested: Vec<&str> = translation
         .adapters
@@ -94,21 +138,25 @@ fn translate_under(ctx: &TypedContext, default: ArithMode) -> (HSpecMap, Vec<Str
             "an obligation applies `{symbol}`, which was never asked of code generation"
         );
     }
-    let rendered = translation
+    let diagnostics = translation
         .diagnostics
         .iter()
         .map(ToString::to_string)
         .collect();
-    (translation.hspecs, rendered)
+    (translation.hspecs, diagnostics)
 }
 
-/// Everything the pass produces for a type-checked program.
-fn translation_of(ctx: &TypedContext, default: ArithMode) -> SpecTranslation {
+/// [`translation_of`] with the size of one obligation capped at `node_budget`.
+fn translation_within(
+    ctx: &TypedContext,
+    default: ArithMode,
+    node_budget: usize,
+) -> SpecTranslation {
     let buckets = buckets_of(ctx);
     let choice_plans = crate::choice::plan_choice_lowering(ctx, &buckets);
     let reach_plans = super::reach::reachability_plans(ctx, &buckets, &choice_plans)
         .expect("the reachability view should accept every translation-test body");
-    super::translate_spec_fns(ctx, &buckets, &reach_plans, default)
+    super::translate_spec_fns(ctx, &buckets, &reach_plans, default, node_budget)
 }
 
 /// Translates single-file source expected to raise no diagnostics.
@@ -7746,8 +7794,13 @@ fn no_reachability_fixture_reaches_an_overflow_guard() {
         };
 
         examined += 1;
-        let translation =
-            super::translate_spec_fns(&ctx, &buckets, &reach_plans, ArithMode::Checked);
+        let translation = super::translate_spec_fns(
+            &ctx,
+            &buckets,
+            &reach_plans,
+            ArithMode::Checked,
+            super::SPEC_FN_MAX_OBLIGATION_NODES,
+        );
         retained_bodies += translation
             .hspecs
             .values()
@@ -9026,4 +9079,8 @@ fn p005_refuses_a_call_returning_a_128_bit_integer() {
 
 
 mod aggregate_arguments;
+// Safe code run at the size of the budget: Miri would spend minutes on it and
+// has nothing to find there.
+#[cfg(not(miri))]
+mod size_budget;
 mod wide;
