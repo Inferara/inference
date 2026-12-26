@@ -380,6 +380,16 @@ pub(crate) fn wasm_codegen(source_code: &str) -> Vec<u8> {
     codegen_output(source_code).wasm().to_vec()
 }
 
+/// [`codegen_with_options`] without the analysis pass, for the refusals of code
+/// generation that analysis gets to first.
+#[cfg(test)]
+pub(crate) fn codegen_with_options_no_analysis(
+    source_code: &str,
+    options: inference_wasm_codegen::CodegenOptions,
+) -> anyhow::Result<inference_wasm_codegen::CodegenOutput> {
+    codegen_impl_with_options(source_code, AnalysisMode::Skip, options)
+}
+
 /// Generates WebAssembly bytes from source code, skipping analysis.
 ///
 /// Use for codegen tests that exercise patterns the analysis pass would reject.

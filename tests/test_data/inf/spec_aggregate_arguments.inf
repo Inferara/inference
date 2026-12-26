@@ -1,0 +1,133 @@
+// Calls that take a struct or an array, made from specifications. The compiled
+// function takes such an argument by address, which no obligation can name, so
+// each of these obligations applies a function the proof build adds to the
+// module: it takes one parameter per scalar leaf, writes the struct or array
+// into its own stack frame, calls the real function and returns its result.
+struct Head {
+  whole: u64;
+  rem: u32;
+
+  fn same(a: Head, b: Head) -> bool {
+    return a.whole == b.whole && a.rem == b.rem;
+  }
+}
+
+struct Reading {
+  channel: u8;
+  offset: i16;
+  live: bool;
+}
+
+struct Panel {
+  id: u8;
+  levels: [i32; 3];
+}
+
+const START: Head = Head { whole: 10, rem: 3 };
+const LEVELS: [[i32; 3]; 2] = [[1, 2, 3], [4, 9, 5]];
+
+// A struct before a scalar.
+fn older(h: Head, now: u64) -> bool {
+  return h.whole < now;
+}
+
+// A scalar before a struct whose fields are all narrower than a machine word.
+fn usable(limit: i16, r: Reading) -> bool {
+  return r.live && r.offset < limit && r.channel != 0;
+}
+
+// Nothing to return: a specification can say only that the call finishes.
+fn note(r: Reading) {
+  if r.live {
+    return;
+  }
+}
+
+fn largest(a: [i32; 3]) -> i32 {
+  let mut m: i32 = a[0];
+  if a[1] > m {
+    m = a[1];
+  }
+  if a[2] > m {
+    m = a[2];
+  }
+  return m;
+}
+
+// The subtraction traps on overflow, so a specification has to bound the ends.
+fn width(ends: [i32; 2]) -> i32 {
+  return ends[1] - ends[0];
+}
+
+spec Heads {
+  // A drawn struct, and one of its fields beside it.
+  fn a_head_is_not_older_than_its_own_second() forall {
+    let h: Head = @;
+    assert(!older(h, h.whole));
+  }
+
+  // One struct in two parameters of an associated function; the struct is a
+  // parameter of the specification function itself.
+  fn a_head_is_the_same_as_itself(h: Head) forall {
+    assert(Head::same(h, h));
+  }
+
+  // A module constant.
+  fn the_start_is_older_than_anything_after_it() forall {
+    let now: u64 = @;
+    assume { assert(now > 10); }
+    assert(older(START, now));
+  }
+}
+
+spec Readings {
+  fn a_dead_reading_is_not_usable() forall {
+    let r: Reading = @;
+    let limit: i16 = @;
+    assume { assert(!r.live); }
+    assert(!usable(limit, r));
+  }
+
+  // A literal, with a negative narrow field.
+  fn a_live_reading_below_the_limit_is_usable() forall {
+    let r: Reading = Reading { channel: 200, offset: -7, live: true };
+    assert(usable(0, r));
+  }
+
+  fn noting_a_reading_finishes() forall {
+    let r: Reading = @;
+    note(r);
+  }
+
+  // The function `Heads` applies, from a second specification.
+  fn a_literal_head_is_older() forall {
+    let h: Head = Head { whole: 1, rem: 0 };
+    assert(older(h, 2));
+  }
+}
+
+spec Levels {
+  fn the_largest_level_is_no_smaller_than_any() forall {
+    let a: [i32; 3] = @;
+    assert(largest(a) >= a[0]);
+    assert(largest(a) >= a[1]);
+    assert(largest(a) >= a[2]);
+  }
+
+  // An array read out of a struct.
+  fn the_largest_level_of_a_panel_is_no_smaller_than_its_last() forall {
+    let p: Panel = @;
+    assert(largest(p.levels) >= p.levels[2]);
+  }
+
+  // An array read out of a constant array of them.
+  fn the_largest_of_the_second_row_is_nine() forall {
+    assert(largest(LEVELS[1]) == 9);
+  }
+
+  fn ordered_ends_have_a_width() forall {
+    let ends: [i32; 2] = @;
+    assume { assert(ends[0] >= 0 && ends[0] <= ends[1]); }
+    assert(width(ends) >= 0);
+  }
+}

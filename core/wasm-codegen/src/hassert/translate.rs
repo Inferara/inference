@@ -190,6 +190,30 @@
 //! because the levels of every introduction — guards here, `All` and `Ex`
 //! binders elsewhere — nest into one chain.
 //!
+//! ## A call that takes an aggregate applies the callee's scalar adapter
+//!
+//! The compiled function takes a struct or an array by address, and an address is
+//! not something an obligation can name. So a callee with such a parameter is not
+//! applied itself: the obligation applies a function code generation adds to the
+//! module for it, a *scalar adapter*, which takes every leaf as a parameter of its
+//! own, writes the aggregates into its frame and calls the real function. With
+//! `struct Head { whole: u64; rem: u32; }`, the call `age(h, n)` is
+//!
+//! ```text
+//! T_app "age$result" [h.whole; h.rem; n]
+//! ```
+//!
+//! and `log(h);` is `HA_app_ok "log$call" [h.whole; h.rem]`. The leaves come in
+//! enumeration order, which is the order the adapter takes them in. A narrow leaf
+//! is stored through its declared width, so the callee sees what the source would
+//! have stored whatever term stands for it.
+//!
+//! Which form a call takes depends on the callee's declared parameters alone. A
+//! function of scalars is applied directly, 128-bit parameters included, since two
+//! `i64` terms are exactly what it is compiled to take. The adapters asked for are
+//! collected on the side ([`AdapterDemand`]); the ones the finished obligations
+//! still apply are what code generation emits.
+//!
 //! ## Short-circuit `&&`/`||` become pinned witnesses
 //!
 //! The term language is strict: every constructor demands each operand denote,
@@ -310,7 +334,7 @@ use inference_ast::nodes::{
     ArgKind, ArithMode, BlockKind, Def, Expr, Location, OperatorKind, Stmt, UnaryOperatorKind,
     file_label,
 };
-use inference_fn_key::{FnKey, merged_name};
+use inference_fn_key::{FnKey, adapter_name, merged_name};
 use inference_hassert::{
     HAssert, HBinop, HConst, HCvt, HFnRef, HNumType, HRelop, HTerm, HWideBits, HWideDiv, HWideOp,
     HWideOperand, HWidePair, HWideRel,
@@ -321,10 +345,12 @@ use inference_type_checker::type_info::{CastKind, NumberType, TypeInfo, TypeInfo
 use inference_type_checker::typed_context::TypedContext;
 use rustc_hash::FxHashMap;
 
-use crate::compiler::{CalleeScope, Compiler};
+use crate::compiler::{CalleeScope, Compiler, MAX_WASM_PARAMS};
 use crate::overflow_guard::ModeSource;
+use crate::spec_adapter;
 
 use super::CalleeIndex;
+use super::adapter::{AdapterDemand, AdapterRequest, AdapterWord};
 use super::diag::{HassertDiagnostic, PCode};
 use super::overflow_reach::{GuardReach, GuardReason};
 use super::reach::ReachPlan;
@@ -611,6 +637,17 @@ impl AggShape {
         }
     }
 
+    /// Appends the class of every scalar leaf, in the order
+    /// [`AggValue::collect_leaves`] lists the leaves of a value of this shape.
+    fn leaf_classes(&self, out: &mut Vec<HNumType>) {
+        match self {
+            AggShape::Scalar(class, _) => out.push(*class),
+            AggShape::Wide => out.extend([HNumType::I64; 2]),
+            AggShape::Array(elem, len) => (0..*len).for_each(|_| elem.leaf_classes(out)),
+            AggShape::Struct(fields) => fields.iter().for_each(|(_, f)| f.leaf_classes(out)),
+        }
+    }
+
     /// Whether any leaf is a 128-bit integer, which the leaf budget counts
     /// twice.
     fn holds_wide(&self) -> bool {
@@ -654,10 +691,10 @@ impl Callee {
     /// carried by an unrelated program function of the same name, which the
     /// translator — dropping spec carriers from an applied symbol's candidates —
     /// would then apply in its place.
-    fn symbol(self) -> String {
+    fn symbol(&self) -> String {
         match self {
             Callee::Defined { key, .. } => key.to_string(),
-            Callee::External { symbol, .. } => symbol,
+            Callee::External { symbol, .. } => symbol.clone(),
         }
     }
 
@@ -844,6 +881,8 @@ pub(super) struct SpecFnTranslator<'a> {
     /// unsound unless its definition is total (see
     /// [`Self::refuse_partial_wide_in_antecedent`]).
     antecedent: u32,
+    /// The scalar adapters the obligation applies.
+    adapters: AdapterDemand,
 }
 
 impl<'a> SpecFnTranslator<'a> {
@@ -878,12 +917,18 @@ impl<'a> SpecFnTranslator<'a> {
             prebound: FxHashMap::default(),
             unique_nesting: 0,
             antecedent: 0,
+            adapters: AdapterDemand::default(),
         }
     }
 
     /// Removes and returns the diagnostics gathered so far.
     pub(super) fn take_diagnostics(&mut self) -> Vec<HassertDiagnostic> {
         std::mem::take(&mut self.diags)
+    }
+
+    /// Removes and returns the adapters asked for so far.
+    pub(super) fn take_adapters(&mut self) -> AdapterDemand {
+        std::mem::take(&mut self.adapters)
     }
 
     /// Translates one specification free function into its obligation.
@@ -3136,8 +3181,9 @@ impl<'a> SpecFnTranslator<'a> {
         );
     }
 
-    /// A call in term position: a single scalar result becomes a `T_app` term,
-    /// anything else is [`PCode::P005`].
+    /// A call in term position: a single scalar result becomes a `T_app` term of
+    /// what [`Self::application`] says stands for the callee, anything else is
+    /// [`PCode::P005`].
     fn call_term(&mut self, call_expr: ExprId, mode: Mode) -> HTerm {
         if let Some(number) = self.number_type_of(call_expr).and_then(wide_number) {
             self.refuse_wide_result_call(call_expr, number);
@@ -3147,11 +3193,15 @@ impl<'a> SpecFnTranslator<'a> {
         match self.resolve_callee(function) {
             Ok(callee) => match self.result_class(call_expr, callee.def_id()) {
                 ResultClass::Scalar => {
-                    let symbol = callee.symbol();
-                    let arg_terms = self.arg_terms(&args, mode);
-                    HTerm::App(HFnRef(symbol), arg_terms)
+                    let result = Some(self.expr_class(call_expr));
+                    self.application(function, &callee, &args, result, mode)
+                        .map_or_else(zero_sentinel, |(symbol, terms)| HTerm::App(symbol, terms))
                 }
-                ResultClass::Void | ResultClass::Compound => {
+                ResultClass::Void => {
+                    self.error_call(function, "it returns no value");
+                    zero_sentinel()
+                }
+                ResultClass::Compound => {
                     self.error_call(function, "its result is not a single scalar");
                     zero_sentinel()
                 }
@@ -3163,10 +3213,13 @@ impl<'a> SpecFnTranslator<'a> {
         }
     }
 
-    /// A bare statement call, realized as `HA_app_ok` at any result arity.
+    /// A bare statement call, realized as `HA_app_ok` whether the callee returns
+    /// a scalar or nothing.
     ///
     /// A call returning a 128-bit integer is refused, as it is in a term: see
-    /// [`Self::refuse_wide_result_call`].
+    /// [`Self::refuse_wide_result_call`]. So is one returning a struct or an
+    /// array, whose compiled callee takes a result pointer the call does not
+    /// write: an application over the written arguments would be one short.
     fn app_ok(&mut self, call_expr: ExprId, mode: Mode) -> HAssert {
         if let Some(number) = self.number_type_of(call_expr).and_then(wide_number) {
             cov_mark::hit!(wasm_codegen_hassert_wide_result_call_rejected);
@@ -3176,9 +3229,16 @@ impl<'a> SpecFnTranslator<'a> {
         let (function, args) = self.call_parts(call_expr);
         match self.resolve_callee(function) {
             Ok(callee) => {
-                let symbol = callee.symbol();
-                let arg_terms = self.arg_terms(&args, mode);
-                HAssert::AppOk(HFnRef(symbol), arg_terms)
+                let result = match self.result_class(call_expr, callee.def_id()) {
+                    ResultClass::Void => None,
+                    ResultClass::Scalar => Some(self.expr_class(call_expr)),
+                    ResultClass::Compound => {
+                        self.error_call(function, "its result is not a single scalar");
+                        return HAssert::True;
+                    }
+                };
+                self.application(function, &callee, &args, result, mode)
+                    .map_or(HAssert::True, |(symbol, terms)| HAssert::AppOk(symbol, terms))
             }
             Err(error) => {
                 self.emit_callee_error(function, &error);
@@ -3187,33 +3247,252 @@ impl<'a> SpecFnTranslator<'a> {
         }
     }
 
-    /// Translates a call's arguments, with `@` in argument position taking a
-    /// fresh slot (universal) or an existential binder (existential).
+    /// What an obligation applies for a call of `callee`, whose result is one
+    /// word of class `result` or nothing: the symbol and the argument terms. `None`
+    /// when the call is refused, with the diagnostic recorded.
+    ///
+    /// A callee whose compiled parameters are the scalars the call writes — a
+    /// 128-bit integer being two — is applied directly. One that takes an
+    /// aggregate takes its address, which no term names, so the obligation
+    /// applies the callee's scalar adapter to the leaves instead, and the adapter
+    /// is asked of code generation (see [`super::adapter`]). The callee's declared
+    /// parameters decide, so every call of one function goes the same way.
+    fn application(
+        &mut self,
+        function: ExprId,
+        callee: &Callee,
+        args: &[(Option<IdentId>, ExprId)],
+        result: Option<HNumType>,
+        mode: Mode,
+    ) -> Option<(HFnRef, Vec<HTerm>)> {
+        let params = self.aggregate_params(callee);
+        let Some(aggregate) = params.iter().flatten().next() else {
+            return Some((HFnRef(callee.symbol()), self.arg_terms(args, mode)));
+        };
+        if args.iter().any(|&(_, arg)| self.reads_refused_value(arg)) {
+            return None;
+        }
+        let name = self.call_display_name(function);
+        if self.reach.is_some() {
+            // A choice over an aggregate is refused for what it draws, in a call
+            // as in a `let`.
+            let mut passed = args.iter().zip(&params);
+            if let Some((&(_, draw), _)) =
+                passed.find(|&(&(_, arg), param)| param.is_some() && self.is_uzumaki(arg))
+            {
+                self.emit_unplanned_reach_argument(draw);
+                return None;
+            }
+            let kind = self.reach_kind();
+            let article = quantifier_article(kind);
+            self.error(
+                PCode::P004,
+                self.arena[function].location,
+                format!(
+                    "`{name}` takes a `{aggregate}`, and such a call cannot appear in {article} \
+                     `{kind}`-quantified spec function: its obligation is checked against the \
+                     frame an actual run reaches, where a `{aggregate}` value lives in linear \
+                     memory rather than in one scalar; state the property in a `forall`-bodied \
+                     spec function, or call a file-scope function that takes and returns single \
+                     scalars"
+                ),
+            );
+            return None;
+        }
+        let Callee::Defined { key, def_id } = callee else {
+            self.error(
+                PCode::P005,
+                self.arena[function].location,
+                format!(
+                    "call to `{name}` cannot be used in a specification: it is an external \
+                     function that takes a `{aggregate}`, and a linked library passes such a \
+                     value through memory by its own convention, which an obligation cannot \
+                     state; declare a file-scope function that calls `{name}` with the same \
+                     parameters and result, and use that function here"
+                ),
+            );
+            return None;
+        };
+
+        let (terms, classes) = self.flat_arg_terms(&name, args, &params, mode)?;
+        if terms.len() > MAX_WASM_PARAMS {
+            self.error(
+                PCode::P005,
+                self.arena[function].location,
+                format!(
+                    "call to `{name}` cannot be used in a specification: an obligation passes a \
+                     struct or array one scalar at a time and a 128-bit integer as two, which \
+                     makes {} arguments here, and a function takes at most {MAX_WASM_PARAMS}; \
+                     pass fewer or smaller aggregates",
+                    terms.len()
+                ),
+            );
+            return None;
+        }
+        let (symbol, word) = match result {
+            Some(_) => (adapter_name::result(&callee.symbol(), ""), AdapterWord::Result),
+            None => (adapter_name::call(&callee.symbol()), AdapterWord::Call),
+        };
+        self.adapters.request(
+            key.clone(),
+            word,
+            AdapterRequest {
+                callee_def: *def_id,
+                symbol: symbol.clone(),
+                params: classes,
+                result,
+            },
+        );
+        Some((HFnRef(symbol), terms))
+    }
+
+    /// Per declared parameter of `callee`, its type when that is a struct or an
+    /// array and `None` when it is a scalar. A type is read in the file the callee
+    /// is written in.
+    fn aggregate_params(&self, callee: &Callee) -> Vec<Option<TypeInfo>> {
+        let module_path = match callee {
+            Callee::Defined { key, .. } => key.module_path(),
+            // A bare name finds an `external fn` of its own file only.
+            Callee::External { .. } => self.module_path,
+        };
+        let (Def::Function { args, .. } | Def::ExternFunction { args, .. }) =
+            &self.arena[callee.def_id()].kind
+        else {
+            unreachable!("a callee is a function");
+        };
+        args.iter()
+            .map(|arg| match &arg.kind {
+                ArgKind::Named { ty, .. } | ArgKind::Ignored { ty } | ArgKind::TypeOnly(ty) => {
+                    let ty = TypeInfo::from_type_id(self.arena, *ty);
+                    spec_adapter::is_aggregate(&ty.kind, self.ctx, module_path).then_some(ty)
+                }
+                ArgKind::SelfRef { .. } => unreachable!(
+                    "an instance method is no callee, and the type checker refuses one called \
+                     as an associated function"
+                ),
+            })
+            .collect()
+    }
+
+    /// Whether `expr` reads a value whose introduction was refused, directly or
+    /// through an access chain. The message is already there, and a call that
+    /// takes the value has nothing to add to it.
+    fn reads_refused_value(&self, expr: ExprId) -> bool {
+        let (base, _) = self.split_access_chain(expr);
+        let Expr::Identifier(ident_id) = &self.arena[base].kind else {
+            return false;
+        };
+        matches!(
+            self.env.get(&self.arena[*ident_id].name),
+            Some(Binding::Aggregate(AggValue::Sentinel))
+        )
+    }
+
+    /// Whether `expr` is an `@`, parenthesized or not.
+    fn is_uzumaki(&self, expr: ExprId) -> bool {
+        matches!(self.arena[self.arena.peel_transparent(expr)].kind, Expr::Uzumaki)
+    }
+
+    /// The arguments of a call as an adapter of its callee takes them: a struct or
+    /// an array leaf by leaf, any other argument as [`Self::arg_terms`] passes it,
+    /// each term with its class. `None` when an argument is refused; every one is
+    /// translated first, so each reports its own mistake.
+    ///
+    /// The leaves are not counted against the leaf budget: they become arguments
+    /// side by side, not levels of the obligation, and the value they are read
+    /// from was counted where it was introduced.
+    fn flat_arg_terms(
+        &mut self,
+        name: &str,
+        args: &[(Option<IdentId>, ExprId)],
+        params: &[Option<TypeInfo>],
+        mode: Mode,
+    ) -> Option<(Vec<HTerm>, Vec<HNumType>)> {
+        debug_assert_eq!(args.len(), params.len(), "the type checker matches arguments");
+        let mut terms = Vec::new();
+        let mut classes = Vec::new();
+        let mut complete = true;
+        for (&(_, arg), param) in args.iter().zip(params) {
+            let Some(ty) = param else {
+                self.push_arg_terms(arg, mode, &mut terms);
+                if self.expr_is_wide(arg) {
+                    classes.extend([HNumType::I64; 2]);
+                } else {
+                    classes.push(self.expr_class(arg));
+                }
+                continue;
+            };
+            let location = self.arena[arg].location;
+            let shape = self
+                .ctx
+                .get_node_typeinfo(node_expr(arg))
+                .and_then(|info| self.agg_shape_of_kind(&info.kind));
+            let Some(shape) = shape else {
+                self.error(
+                    PCode::P004,
+                    location,
+                    format!(
+                        "`{name}` takes `{ty}`, a shape a specification cannot take apart: an \
+                         aggregate becomes one term per scalar leaf, which reaches through \
+                         arrays of scalars at any rank and structs whose fields are scalars or \
+                         one-dimensional arrays of those, and no deeper; call a file-scope \
+                         function that takes the components the property reads"
+                    ),
+                );
+                complete = false;
+                continue;
+            };
+            if self.is_uzumaki(arg) {
+                self.error(
+                    PCode::P006,
+                    location,
+                    format!(
+                        "a struct or array uzumaki (@) cannot be passed directly to a call: the \
+                         obligation reads its leaves by name, so it needs one; bind it first, as \
+                         in `let v: {ty} = @;`, and pass `v`"
+                    ),
+                );
+                complete = false;
+                continue;
+            }
+            complete &= self.agg_value(arg, mode).collect_leaves(&mut terms);
+            shape.leaf_classes(&mut classes);
+        }
+        complete.then_some((terms, classes))
+    }
+
+    /// Translates the arguments of a call that applies its callee directly.
+    fn arg_terms(&mut self, args: &[(Option<IdentId>, ExprId)], mode: Mode) -> Vec<HTerm> {
+        let mut terms = Vec::with_capacity(args.len());
+        for &(_, arg) in args {
+            self.push_arg_terms(arg, mode, &mut terms);
+        }
+        terms
+    }
+
+    /// Appends the terms of one scalar argument, with `@` in argument position
+    /// taking a fresh slot (universal) or an existential binder (existential).
     ///
     /// A 128-bit argument is passed as its two `i64` terms, low half first —
     /// the two parameters the compiled callee declares for it — so the
     /// application's arity is the callee's WebAssembly arity. A constant or an
     /// extension is spelled out as two closed terms ([`wide_halves`]) rather
     /// than pinned to a witness: nothing about it needs one.
-    fn arg_terms(&mut self, args: &[(Option<IdentId>, ExprId)], mode: Mode) -> Vec<HTerm> {
-        let mut terms = Vec::with_capacity(args.len());
-        for &(_, arg) in args {
-            let uzumaki = matches!(self.arena[arg].kind, Expr::Uzumaki);
-            if self.expr_is_wide(arg) {
-                let operand = if uzumaki {
-                    self.wide_uzumaki_argument(mode)
-                } else {
-                    self.wide(arg, mode)
-                };
-                let (lo, hi) = wide_halves(&operand);
-                terms.extend([lo, hi]);
-            } else if uzumaki {
-                terms.push(self.uzumaki_argument(arg, mode));
+    fn push_arg_terms(&mut self, arg: ExprId, mode: Mode, terms: &mut Vec<HTerm>) {
+        let uzumaki = matches!(self.arena[arg].kind, Expr::Uzumaki);
+        if self.expr_is_wide(arg) {
+            let operand = if uzumaki {
+                self.wide_uzumaki_argument(mode)
             } else {
-                terms.push(self.term(arg, mode));
-            }
+                self.wide(arg, mode)
+            };
+            let (lo, hi) = wide_halves(&operand);
+            terms.extend([lo, hi]);
+        } else if uzumaki {
+            terms.push(self.uzumaki_argument(arg, mode));
+        } else {
+            terms.push(self.term(arg, mode));
         }
-        terms
     }
 
     /// A `@` passed for a 128-bit parameter: two fresh slots under one
@@ -5260,9 +5539,9 @@ impl<'a> SpecFnTranslator<'a> {
             // Its own call site rather than the shared no-encoding template:
             // a literal of a supported shape encodes now, so the template's
             // "has no encoding" would name a rule the language dropped, and
-            // its "move the logic into an executable helper" remedy dead-ends
-            // — a compound call result is `P005` and a compound argument
-            // `P004`.
+            // its "move the logic into an executable helper" remedy dead-ends:
+            // a helper cannot take a value of this shape (`P004`) or return a
+            // compound one (`P005`).
             self.error(
                 PCode::P002,
                 self.arena[expr].location,
@@ -5540,8 +5819,8 @@ impl<'a> SpecFnTranslator<'a> {
     /// perfectly nameable in a specification — it just is not a *term*, and the
     /// shared wording, which ends by listing the aggregates a specification
     /// names, would reject `[i32; 2]` while saying arrays of integers are
-    /// nameable. The commonest way to arrive is passing an aggregate to a call,
-    /// which stays rejected because the callee's real signature takes a pointer.
+    /// nameable. An aggregate passed to a call does not arrive here: its leaves
+    /// are the arguments ([`Self::application`]).
     /// The untyped fallback keeps the shared wording: nothing is known there,
     /// least of all that the value is an aggregate — and it is defensive, since
     /// the type checker records a type for every expression it accepts.
@@ -6372,9 +6651,8 @@ fn unknown_type_term_message() -> String {
     format!("type of this value cannot appear in a specification term; {TERM_SURFACE}")
 }
 
-/// The diagnostic for an aggregate read whole where a scalar term is required —
-/// most often an aggregate passed to a call, whose compiled callee takes a
-/// pointer. Distinct from [`non_scalar_term_message`] because the type is not
+/// The diagnostic for an aggregate read whole where a scalar term is required.
+/// Distinct from [`non_scalar_term_message`] because the type is not
 /// the problem: a specification names this very type, just never as one value.
 fn aggregate_not_a_term_message(ty: &impl std::fmt::Display) -> String {
     format!(

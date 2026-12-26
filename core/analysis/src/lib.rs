@@ -346,7 +346,7 @@ use errors::{AnalysisErrors, AnalysisResult, Severity};
 
 pub use rules::array_index_not_proven::ProvenInBounds;
 pub use rules::param_words_exceeded::param_words;
-pub use rules::stack_depth::estimate_frame_sizes;
+pub use rules::stack_depth::{adapter_frame_sizes, estimate_frame_sizes};
 
 /// Re-exported because [`errors::AnalysisDiagnostic::LiteralOutOfRange`] carries
 /// one: a consumer that destructures that diagnostic would otherwise need a

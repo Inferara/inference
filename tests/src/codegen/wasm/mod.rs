@@ -59,6 +59,7 @@ mod self_extern_escape;
 mod short_circuit;
 mod spacewasm_conformance;
 mod spacewasm_gate;
+mod spec_aggregate_arguments;
 mod stellar_gate;
 mod target_identity;
 mod u128_arith;

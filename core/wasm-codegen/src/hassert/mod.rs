@@ -9,9 +9,13 @@
 //! reachability obligation whose entry carries its [`inference_hassert::SpecKind`]
 //! and [`inference_hassert::ReachMeta`]. The obligations are grouped by folded
 //! specification name into an [`inference_hassert::HSpecMap`], which code
-//! generation attaches to its [`CodegenOutput`](crate::CodegenOutput). Because
-//! the pass is read-only over the AST and type information, proof-mode WASM
-//! bytes are unchanged by construction.
+//! generation attaches to its [`CodegenOutput`](crate::CodegenOutput).
+//!
+//! The pass is read-only over the AST and type information and changes nothing
+//! that was compiled. It can ask for more: an obligation is applied to scalars, so
+//! where a specification calls a function that takes a struct or an array, the
+//! obligation applies a *scalar adapter* of it ([`adapter`]), and code generation
+//! appends that function to the module once this pass is done.
 //!
 //! The translation scheme lives in [`translate`]; the diagnostics registry in
 //! [`diag`].
@@ -24,11 +28,7 @@
 //! diagnostics are collected here but surfaced by the caller
 //! ([`crate::codegen`]) as a hard code-generation error: the obligation is a
 //! required proof-mode deliverable, so a module whose specifications are
-//! silently unverifiable must not be emitted. The pass itself is still read-only
-//! over the AST and type information — it computes obligations without touching
-//! the compiler's byte output — so a proof-mode `.wasm` that *does* codegen is
-//! byte-identical to before; the flip only decides whether codegen succeeds at
-//! all. Every diagnostic is gathered before failing so a spec with several
+//! silently unverifiable must not be emitted. Every diagnostic is gathered before failing so a spec with several
 //! mistakes surfaces them all at once.
 //!
 //! ## A vacuous obligation is fatal
@@ -247,9 +247,11 @@ impl CalleeIndex {
 /// Translates every specification free function into its obligation.
 ///
 /// Returns the obligations grouped by folded specification name in source order,
-/// every `P0xx` diagnostic raised, and the scalar adapters the obligations need,
-/// which are none while a call that would need one is refused. A specification function that
-/// raised any diagnostic contributes no obligation (its partial tree would be
+/// every `P0xx` diagnostic raised, and the scalar adapters the obligations apply
+/// where a callee takes a struct or an array. The pass reads the program and not
+/// the code generated for it; it adds to that code only through those adapters,
+/// which [`crate::codegen`] appends to the module after it. A specification
+/// function that raised any diagnostic contributes no obligation (its partial tree would be
 /// unsound), and one that translated cleanly to the vacuous `HA_true`
 /// contributes none either (it raises `P010` instead). The pass itself keeps
 /// going so it can collect every diagnostic in one pass, and the caller
@@ -279,6 +281,7 @@ pub(crate) fn translate_spec_fns<'a>(
         overflow_reach::GuardReach::build(ctx, &callee, externs, default_arith_mode, reach_plans);
     let mut map = HSpecMap::default();
     let mut diagnostics = Vec::new();
+    let mut adapters = AdapterDemand::default();
 
     for entry in &buckets.spec_funcs {
         let plan = reach_plans.get(entry.def_id);
@@ -306,6 +309,8 @@ pub(crate) fn translate_spec_fns<'a>(
             continue;
         }
 
+        adapters.merge(translator.take_adapters());
+
         let symbol = FnKey::spec_free_folded(
             &entry.module_path,
             &entry.spec_name,
@@ -332,7 +337,7 @@ pub(crate) fn translate_spec_fns<'a>(
     SpecTranslation {
         hspecs: map,
         diagnostics,
-        adapters: AdapterDemand::default(),
+        adapters,
     }
 }
 

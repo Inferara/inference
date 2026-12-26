@@ -70,7 +70,9 @@
 
 use crate::choice::{ChoiceClass, ChoiceCursor, ChoicePlan, ChoiceRun, FrameContract};
 use crate::errors::{CodegenError, WideIntegerSite};
+use crate::hassert::adapter::AdapterDemand;
 use crate::output::{AbiParam, AbiReturn, AbiType, ExportSignature};
+use crate::spec_adapter;
 use crate::wide::{self, WideScratch};
 use crate::wide_runtime::{WideRoutine, WideRoutines};
 use crate::overflow_guard::{
@@ -1911,6 +1913,83 @@ impl Compiler {
             // A routine stores through its address parameter.
             self.has_memory = true;
         }
+    }
+
+    /// Appends the scalar adapters of `demand` whose symbols are in `applied`,
+    /// after every other function of the module: their types, their bodies, and the
+    /// names of the functions and of their locals. An adapter has a frame but no
+    /// source identity, no export and no obligation of its own, so, as with a
+    /// 128-bit routine, the maps keyed by any of those leave it out.
+    ///
+    /// They come in the order of their callees' indices, and by result word within
+    /// one callee, so the module does not depend on the order in which the
+    /// specifications ask.
+    ///
+    /// # Errors
+    ///
+    /// [`CodegenError::SpecAdapterMismatch`] when an adapter's signature is not the
+    /// one the obligations apply it at, and whatever [`spec_adapter::build`]
+    /// refuses.
+    pub(crate) fn append_spec_adapters(
+        &mut self,
+        ctx: &TypedContext,
+        demand: &AdapterDemand,
+        applied: &FxHashSet<String>,
+    ) -> Result<(), CodegenError> {
+        let arena = ctx.arena();
+        let mut needed: Vec<_> = demand
+            .applied(applied)
+            .map(|(callee, word, request)| {
+                let index = *self.func_name_to_idx.get(callee).unwrap_or_else(|| {
+                    panic!("`{callee}` is applied by an obligation but was never registered")
+                });
+                (index, word, callee, request)
+            })
+            .collect();
+        needed.sort_unstable_by_key(|&(index, word, ..)| (index, word));
+
+        for (callee_index, word, callee, request) in needed {
+            let Def::Function { returns, .. } = &arena[request.callee_def].kind else {
+                unreachable!("an adapter calls a function");
+            };
+            let mismatch = || CodegenError::SpecAdapterMismatch {
+                symbol: request.symbol.clone(),
+            };
+            let module_path = callee.module_path();
+            let class = self.result_class(callee, *returns, arena, ctx, module_path)?;
+            if !word.is_of(class) {
+                return Err(mismatch());
+            }
+            let adapter = spec_adapter::build(
+                ctx,
+                request.callee_def,
+                module_path,
+                callee_index,
+                class,
+                word,
+                self.memory_layout.stack_size(),
+            )?;
+            if !request.describes(&adapter.params, &adapter.results) {
+                return Err(mismatch());
+            }
+
+            cov_mark::hit!(wasm_codegen_spec_adapter_appended);
+            #[allow(clippy::cast_possible_truncation)]
+            let frame_ptr = adapter.params.len() as u32;
+            let mut local_names: Vec<_> = (0..).zip(adapter.param_names).collect();
+            local_names.push((frame_ptr, "__frame_ptr".to_string()));
+            self.local_names.push((self.func_idx, local_names));
+            self.func_names.push((self.func_idx, request.symbol.clone()));
+            let type_idx = self.intern_type(adapter.params, adapter.results);
+            self.functions.push(type_idx);
+            self.bodies.push(adapter.body);
+            self.func_idx += 1;
+            // The adapter's frame is in linear memory. A specification that has an
+            // aggregate to pass has brought the memory already; this says it for
+            // the adapter itself.
+            self.has_memory = true;
+        }
+        Ok(())
     }
 
     /// Builds the function name-to-WASM-index map from the source file's function definitions.

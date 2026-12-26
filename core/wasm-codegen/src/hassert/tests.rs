@@ -22,6 +22,8 @@ use crate::errors::CodegenError;
 use crate::target::CompilationMode;
 use crate::{EmittableFunctions, collect_emittable_functions};
 
+use super::adapter::SpecTranslation;
+
 // ----- harness ----------------------------------------------------------
 
 fn type_check(source: &str) -> TypedContext {
@@ -79,23 +81,34 @@ fn translate(ctx: &TypedContext) -> (HSpecMap, Vec<String>) {
 /// [`translate`] with the language's default arithmetic mode set to `default`,
 /// for the diagnostics whose text depends on what an unmarked operator means.
 fn translate_under(ctx: &TypedContext, default: ArithMode) -> (HSpecMap, Vec<String>) {
-    let buckets = buckets_of(ctx);
-    let choice_plans = crate::choice::plan_choice_lowering(ctx, &buckets);
-    let reach_plans = super::reach::reachability_plans(ctx, &buckets, &choice_plans)
-        .expect("the reachability view should accept every translation-test body");
-    let translation = super::translate_spec_fns(ctx, &buckets, &reach_plans, default);
-    assert!(
-        translation.adapters.is_empty(),
-        "every call a specification can make today applies its callee directly, so no obligation \
-         needs an adapter: {:?}",
-        translation.adapters
-    );
+    let translation = translation_of(ctx, default);
+    let applied = crate::applied_obligation_symbols(&translation.hspecs);
+    let requested: Vec<&str> = translation
+        .adapters
+        .applied(&applied)
+        .map(|(_, _, request)| request.symbol.as_str())
+        .collect();
+    for symbol in applied.iter().filter(|symbol| symbol.contains('$')) {
+        assert!(
+            requested.contains(&symbol.as_str()),
+            "an obligation applies `{symbol}`, which was never asked of code generation"
+        );
+    }
     let rendered = translation
         .diagnostics
         .iter()
         .map(ToString::to_string)
         .collect();
     (translation.hspecs, rendered)
+}
+
+/// Everything the pass produces for a type-checked program.
+fn translation_of(ctx: &TypedContext, default: ArithMode) -> SpecTranslation {
+    let buckets = buckets_of(ctx);
+    let choice_plans = crate::choice::plan_choice_lowering(ctx, &buckets);
+    let reach_plans = super::reach::reachability_plans(ctx, &buckets, &choice_plans)
+        .expect("the reachability view should accept every translation-test body");
+    super::translate_spec_fns(ctx, &buckets, &reach_plans, default)
 }
 
 /// Translates single-file source expected to raise no diagnostics.
@@ -2304,8 +2317,7 @@ spec S { fn f(d: Deep) forall { let n: i32 = @; assert(n > 0); } }
 #[test]
 fn an_aggregate_in_term_position_is_told_it_is_not_a_term() {
     let e = err("\
-fn head(v: [i32; 2]) -> i32 { return v[0]; }
-spec S { fn f() forall { let a: [i32; 2] = @; assert(head(a) == a[0]); } }
+spec S { fn f() forall { let a: [i32; 2] = @; let same: bool = a == a; assert(same); } }
 ");
     assert!(e.contains("error[P004]"), "{e}");
     assert!(
@@ -5267,8 +5279,7 @@ fn a_constant_compared_whole_counts_its_leaves() {
 
 /// Every shape of constant reads as its computed value: a `bool` as 0 or 1, an
 /// enum as its tag, and a struct compared whole as one equality per field. An
-/// array named where a term is required is the aggregate-is-not-a-term `P004`
-/// an aggregate binding gets, raised without building the array.
+/// array passed to a call as one argument per element.
 #[test]
 fn constants_of_every_shape_read_as_their_values() {
     assert_eq!(
@@ -5294,13 +5305,12 @@ fn constants_of_every_shape_read_as_their_values() {
         )
     );
 
-    let e = err("fn g(a: [i32; 2]) -> i32 { return a[0]; }\n\
-                 const W: [i32; 2] = [1, 2];\n\
-                 spec S { fn f() forall { assert(g(W) > 0); } }");
-    assert!(e.contains("error[P004]"), "{e}");
-    assert!(
-        e.contains("type `[i32; 2]` is an aggregate, and a term is one scalar value"),
-        "{e}"
+    assert_eq!(
+        obligation_of(
+            "fn g(a: [i32; 2]) -> i32 { return a[0]; }\nconst W: [i32; 2] = [1, 2];",
+            "forall { assert(g(W) > 0); }"
+        ),
+        nz(gts(app("g$result", vec![i32c(1), i32c(2)]), i32c(0)))
     );
 }
 
@@ -7771,7 +7781,7 @@ fn no_reachability_fixture_reaches_an_overflow_guard() {
          failure rather than a narrowing"
     );
     assert_eq!(
-        examined, 55,
+        examined, 56,
         "the corpus this sweep examines is pinned; a fixture added to it belongs in this count"
     );
     assert_eq!(
@@ -9015,4 +9025,5 @@ fn p005_refuses_a_call_returning_a_128_bit_integer() {
 }
 
 
+mod aggregate_arguments;
 mod wide;

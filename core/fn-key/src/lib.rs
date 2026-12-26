@@ -419,6 +419,18 @@ pub enum FnKey {
 }
 
 impl FnKey {
+    /// The file the function is defined in, as its source-root-relative segments;
+    /// empty for the entry file.
+    #[must_use = "returns the path without modifying the key"]
+    pub fn module_path(&self) -> &[String] {
+        match self {
+            Self::Free { module_path, .. }
+            | Self::Method { module_path, .. }
+            | Self::SpecFree { module_path, .. }
+            | Self::SpecMethod { module_path, .. } => module_path,
+        }
+    }
+
     /// A free function defined in the file named by `module_path`.
     #[must_use = "constructs a key"]
     pub fn free_in(module_path: Vec<String>, name: impl Into<String>) -> Self {
