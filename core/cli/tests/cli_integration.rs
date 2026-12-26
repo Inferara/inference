@@ -7402,6 +7402,43 @@ fn a_non_constant_initializer_is_refused_with_the_constant_named() {
     );
 }
 
+/// A proof build refused for its target leaves what an earlier build wrote.
+/// The mode and the target decide the refusal before anything is compiled, so
+/// it must come ahead of the step that clears the output directory: it used to
+/// come from code generation, after the contract in `out/` (or the proof in
+/// `--out-dir proofs`) had been deleted (#502).
+#[test]
+fn a_proof_build_refused_for_its_target_keeps_earlier_artifacts() {
+    for target in ["stellar", "spacewasm"] {
+        for spelling in [&["--mode", "proof"][..], &["-v"][..]] {
+            let temp = assert_fs::TempDir::new().unwrap();
+            let dest = temp.child("prog.inf");
+            std::fs::write(dest.path(), STELLAR_CONTRACT_SOURCE).unwrap();
+            seed_stale_artifacts(temp.path(), "prog");
+
+            let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
+            cmd.current_dir(temp.path())
+                .arg(dest.path())
+                .arg("--target")
+                .arg(target)
+                .args(spelling);
+
+            let assert = cmd.assert().failure();
+            let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+            assert!(
+                stderr.contains("Proof mode requires the `wasm32` target"),
+                "{target} {spelling:?}: expected the proof-target refusal, got: {stderr}"
+            );
+            for artifact in ["prog.wasm", "prog.v"] {
+                assert!(
+                    temp.child("out").child(artifact).path().exists(),
+                    "{target} {spelling:?}: the refusal must leave out/{artifact} in place"
+                );
+            }
+        }
+    }
+}
+
 /// A source file that carries the name of one of its own artifacts in the
 /// output directory is refused before anything is removed. The build clears
 /// `<stem>.wasm` and `<stem>.v` before it reads the source, so `infc
