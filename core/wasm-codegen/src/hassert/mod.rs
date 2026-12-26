@@ -14,8 +14,9 @@
 //! The pass is read-only over the AST and type information and changes nothing
 //! that was compiled. It can ask for more: an obligation is applied to scalars, so
 //! where a specification calls a function that takes a struct or an array, the
-//! obligation applies a *scalar adapter* of it ([`adapter`]), and code generation
-//! appends that function to the module once this pass is done.
+//! obligation applies a *scalar adapter* of it ([`adapter`]), and where the
+//! function returns one, an adapter for each scalar leaf that is read. Code
+//! generation appends those functions to the module once this pass is done.
 //!
 //! The translation scheme lives in [`translate`]; the diagnostics registry in
 //! [`diag`].
@@ -23,7 +24,7 @@
 //! ## Untranslatable specifications are fatal
 //!
 //! A specification function that cannot be encoded as an obligation (an
-//! `assume` body modifier, a struct or method value, an `external` call, …)
+//! `assume` body modifier, a reassignment, a method call, …)
 //! contributes *no* obligation and records `P0xx` diagnostics. Those
 //! diagnostics are collected here but surfaced by the caller
 //! ([`crate::codegen`]) as a hard code-generation error: the obligation is a
@@ -103,9 +104,9 @@
 //! on where it comes from: a universal `@` or parameter leaf costs one
 //! hypothesis level; a leaf bound under a nested `forall` costs a hypothesis
 //! level *and* an `All` level; an existential leaf costs one `Ex` level, plus a
-//! second for the `And` a narrow one's bound rides in; and a literal's leaves
-//! bind nothing and guard nothing, nesting only one conjunct apiece through a
-//! leafwise comparison. All of them accumulate across every aggregate introduction in
+//! second for the `And` a narrow one's bound rides in; and the leaves of a
+//! literal or of a call's result bind nothing and guard nothing, nesting only one
+//! conjunct apiece through a leafwise comparison. All of them accumulate across every aggregate introduction in
 //! the function, which is why the leaf budget
 //! (`SPEC_FN_MAX_QUANTIFIED_LEAVES`, `P013`) is a per-function running total
 //! rather than a per-introduction cap — a cap that let each of four parameters
@@ -124,7 +125,8 @@
 //! Depth does not bound size. A pure `let` is inlined as the term it names, so
 //! each read of a name is one more copy of its term, and a chain of `let`s that
 //! each read the one before twice doubles at every step while growing only one
-//! level deeper. [`SPEC_FN_MAX_OBLIGATION_NODES`] bounds the nodes of one
+//! level deeper. A call that returns an aggregate multiplies by itself: each leaf
+//! of the result is an application that spells out all the arguments. [`SPEC_FN_MAX_OBLIGATION_NODES`] bounds the nodes of one
 //! function's obligation (`P022`), counting a copy before it is made: by the
 //! time such a term could be measured, building it would have used the memory
 //! the limit is there to protect.

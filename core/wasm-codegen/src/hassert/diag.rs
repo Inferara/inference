@@ -42,8 +42,8 @@ pub(crate) enum PCode {
     /// element — is precisely what quantifying an index and constraining it
     /// says directly, so its message names that idiom. The out-of-surface
     /// literal: literals encode now, so the restriction is the *shape*, and
-    /// the helper remedy dead-ends (a compound result is [`PCode::P005`], and an
-    /// argument of such a shape [`PCode::P004`]). And each access-chain case, which
+    /// the helper remedy dead-ends (a call can neither take nor return a value of
+    /// such a shape, [`PCode::P004`]). And each access-chain case, which
     /// states what the encoding can pin and how to get there.
     P002,
     /// Reassignment (`Stmt::Assign`) in a specification body — a permanent
@@ -53,8 +53,8 @@ pub(crate) enum PCode {
     /// Supporting mutation would mean per-branch value versioning across
     /// quantifier scopes for no expressive gain over a fresh `let`.
     P003,
-    /// A type with no place in a specification term. Three wordings live under
-    /// this code, because three different facts land here:
+    /// A type with no place in a specification term. Several wordings live under
+    /// this code, because several different facts land here:
     ///
     /// - the type is not representable at all — `()`, a function type, or an
     ///   aggregate outside the representable surface (arrays of scalars at any
@@ -65,8 +65,8 @@ pub(crate) enum PCode {
     ///   required — an `==` of two arrays bound to a `let`, say. The surface
     ///   enumeration above would contradict this rejection, so the message
     ///   states the real fact instead: an aggregate is not a term;
-    /// - a call takes an aggregate that cannot be passed leaf by leaf: one of a
-    ///   shape outside the surface above, or any at all from an
+    /// - a call takes or returns an aggregate that cannot be taken apart leaf by
+    ///   leaf: one of a shape outside the surface above, or any at all from an
     ///   `exists`/`unique` body, where a call is part of an actual run;
     /// - the declaration is an *aggregate* parameter of an `exists`/`unique`
     ///   body, which the identical declaration in a `forall` body would
@@ -80,10 +80,11 @@ pub(crate) enum PCode {
     /// is a callee declared inside a `spec` block: such a function is not part
     /// of the module the obligations are about, so an application of one would
     /// name a function the verified module does not have. Two more come with a
-    /// callee that takes a struct or an array, which is applied through a scalar
-    /// adapter: an `external fn` has none, since a linked body follows its own
-    /// convention for such a value, and one with more scalar leaves than a
-    /// function has parameters cannot have any.
+    /// callee that takes or returns a struct or an array, which is applied through
+    /// scalar adapters: an `external fn` has none, since a linked body follows its
+    /// own convention for such a value, and one with more scalar leaves among its
+    /// arguments than a function has parameters cannot have any. And a 128-bit
+    /// integer is refused in a result, alone or as a component.
     P005,
     /// `@` at a struct or array type outside a `let` right-hand side, a call
     /// argument included. A scalar `@` is a draw wherever a value is read.
@@ -122,19 +123,19 @@ pub(crate) enum PCode {
     /// which would silently weaken the claim; binding it first
     /// (`let c: i32 = @;`) makes it count.
     P012,
-    /// An aggregate introduction (a compound `@`, a compound parameter, or an
-    /// array/struct literal) whose scalar leaves would push the specification
-    /// function past its cumulative quantified-leaf budget
+    /// An aggregate introduction (a compound `@`, a compound parameter, an
+    /// array/struct literal, or the struct or array a call returns) whose scalar
+    /// leaves would push the specification function past its cumulative leaf budget
     /// (`SPEC_FN_MAX_QUANTIFIED_LEAVES`). A quantified leaf brings a hypothesis
     /// or a binder, and what that costs depends on where it sits: one
     /// assertion-tree level as a universal slot's hypothesis, where a narrow
     /// leaf's declared value domain is grouped into that one level rather than
     /// added beside it, and one as an existential binder — two where a narrow
     /// leaf's bound rides in a conjunct inside it. A literal's leaves are
-    /// constants and still nest one level apiece through a leafwise
-    /// comparison. Either way the levels accumulate across every introduction
-    /// in the function, so the budget is a per-function total, not a
-    /// per-introduction cap.
+    /// constants and a call result's are applications, and both still nest one
+    /// level apiece through a leafwise comparison. Either way the levels
+    /// accumulate across every introduction in the function, so the budget is a
+    /// per-function total, not a per-introduction cap.
     P013,
     /// A constant-folded array index that is out of bounds for the accessed
     /// array — `const K: i32 = 5; a[K]`, or `a[1 + 4]`, on `[i32; 3]`. States
@@ -291,7 +292,10 @@ pub(crate) enum PCode {
     /// (`SPEC_FN_MAX_OBLIGATION_NODES`). A pure `let` is inlined as a term, so
     /// every read of the name repeats the term, and a chain of `let`s that each
     /// read the one before twice doubles at every step: thirty lines of source
-    /// would exhaust memory with nothing else wrong in them.
+    /// would exhaust memory with nothing else wrong in them. A call that returns
+    /// a struct or an array gets there without a second read in the source, since
+    /// every component of its result is an application that spells out all the
+    /// arguments.
     ///
     /// Reported once, at the function's name rather than at the read that
     /// crossed the limit: that read is no more at fault than the ones before

@@ -2214,19 +2214,19 @@ fn p013_counts_a_128_bit_leaf_as_two() {
     for (source, opening) in [
         (
             "spec S { fn f(a: [u128; 33]) forall { assert(a[0] == a[1]); } }",
-            format!("parameter `a` of type `[u128; 33]` contributes 66 scalar leaves{note}, and this specification already quantifies 0 of the 64"),
+            format!("parameter `a` of type `[u128; 33]` contributes 66 scalar leaves{note}, and this specification already holds 0 of the 64"),
         ),
         (
             "spec S { fn f(a: [i32; 63], b: [u128; 1]) forall { assert(a[0] == 1); } }",
-            format!("parameter `b` of type `[u128; 1]` contributes 2 scalar leaves{note}, and this specification already quantifies 63 of the 64"),
+            format!("parameter `b` of type `[u128; 1]` contributes 2 scalar leaves{note}, and this specification already holds 63 of the 64"),
         ),
         (
             "spec S { fn f(a: [u128; 31], b: [i32; 3]) forall { assert(a[0] == a[1]); } }",
-            "parameter `b` of type `[i32; 3]` contributes 3 scalar leaves, and this specification already quantifies 62 of the 64".to_string(),
+            "parameter `b` of type `[i32; 3]` contributes 3 scalar leaves, and this specification already holds 62 of the 64".to_string(),
         ),
         (
             "spec S { fn f() forall { let a: [u128; 33] = @; assert(a[0] == a[1]); } }",
-            format!("uzumaki (@) over compound type `[u128; 33]` quantifies 66 scalar leaves{note}, and this specification already quantifies 0 of the 64"),
+            format!("uzumaki (@) over compound type `[u128; 33]` quantifies 66 scalar leaves{note}, and this specification already holds 0 of the 64"),
         ),
     ] {
         let diagnostic = single_diagnostic(source);

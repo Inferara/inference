@@ -74,11 +74,13 @@ fn p022(line: usize, column: usize, name: &str) -> String {
     format!(
         "{line}:{column}: error[P022]: the obligation of `{name}` is too large: a specification \
          `let` names a term rather than storing a value, so every read of the name repeats the \
-         whole term, and a `let` that reads an earlier one repeats that too; variables, \
-         constants, operators, comparisons, conversions, calls and their arguments all count \
-         toward the limit of 65536; bind the repeated value once with a quantified variable, as \
-         in `let v: T = @; assume {{ assert(v == (<expr>)); }}`, or state the property in several \
-         spec functions"
+         whole term, a call that returns a struct or an array is one term per scalar leaf and \
+         repeats its arguments in each, and a `let` or a call that reads an earlier one repeats \
+         that too; variables, constants, operators, comparisons, conversions, calls and their \
+         arguments all count toward the limit of 65536; bind the repeated value once with a \
+         quantified variable, as in `let v: T = @; assume {{ assert(v == (<expr>)); }}`, where \
+         the struct or array a call returns needs a `let` of its own first and is compared by \
+         that name, or state the property in several spec functions"
     )
 }
 
@@ -556,6 +558,186 @@ fn a_refused_chain_of_aggregate_calls_asks_for_no_adapter() {
         Err(CodegenError::UntranslatableSpec(details)) => assert_eq!(details, p022(line, 4, "f")),
         other => panic!("expected UntranslatableSpec carrying P022, got: {other:?}"),
     }
+}
+
+/// The functions the aggregate-result tests call.
+const COMPOUND_CALLEES: &str = "\
+struct P { a: u64; b: u64; }
+fn next(p: P) -> P { return p; }
+fn meet(p: P, q: P) -> P { return p; }
+fn split(n: u64) -> P { return P { a: n, b: n }; }
+fn turn(xs: [u64; 3]) -> [u64; 3] { return xs; }
+fn sum(p: P) -> u64 { return p.a ^ p.b; }
+";
+
+/// Every leaf of a call's result spells out all the arguments, so a chain in which
+/// each call takes the result of the one before multiplies by the number of leaves
+/// at every step, though the source reads each name once (#560). The chains are as
+/// long as the leaf budget lets them be; the last value of the shortest would be
+/// some 2^30 nodes.
+#[test]
+fn a_chain_of_calls_that_return_an_aggregate_is_refused() {
+    let cases = [
+        ("a struct passed on", "P", 28, "next(V)", "vN.a > 0"),
+        ("a struct passed on twice", "P", 28, "meet(V, V)", "vN.a > 0"),
+        ("a scalar taken from the last", "P", 28, "split(V.a ^ V.b)", "vN.a > 0"),
+        ("an array passed on", "[u64; 3]", 19, "turn(V)", "vN[2] > 0"),
+        ("compared whole", "P", 28, "next(V)", "vN == v0"),
+        ("passed to one more call", "P", 28, "next(V)", "sum(vN) > 0"),
+    ];
+    for (case, ty, steps, step, claim) in cases {
+        let body = chain(ty, steps, |v| step.replace('V', v));
+        let claim = claim.replace("vN", &format!("v{steps}"));
+        assert_refused_once(
+            case,
+            &format!(
+                "{COMPOUND_CALLEES}spec S {{ fn f() forall {{ let v0: {ty} = @;\n{body}\
+                 assert({claim}); }} }}"
+            ),
+        );
+    }
+    // Written as one expression. Analysis asks for the `let`s; the budget does not
+    // depend on them.
+    let nested = (0..28).fold("p".to_string(), |inner, _| format!("next({inner})"));
+    assert_refused_once(
+        "a nested call",
+        &format!(
+            "{COMPOUND_CALLEES}spec S {{ fn f() forall {{ let p: P = @; \
+             assert({nested} == p); }} }}"
+        ),
+    );
+}
+
+/// The refusal is the budget's own message, at the function's name, and the end of
+/// the function: a mistake that comes later, one of the leaf budget included, is
+/// not judged.
+#[test]
+fn a_refused_chain_of_compound_calls_says_so_and_nothing_else() {
+    let line = COMPOUND_CALLEES.lines().count() + 1;
+    let body = chain("P", 28, |v| format!("next({v})"));
+    for rest in ["assert(v28.a > 0);", "let xs: [u64; 64] = @; assert(xs[64] > 0);"] {
+        let source = format!(
+            "{COMPOUND_CALLEES}spec S {{ fn f() forall {{ let v0: P = @;\n{body}{rest} }} }}"
+        );
+        let (map, diagnostics) = translate_as_built(&source);
+        assert_eq!(diagnostics, [p022(line, 13, "f")], "{rest}");
+        assert!(map.is_empty());
+    }
+    match proof_codegen(format!(
+        "{COMPOUND_CALLEES}spec S {{ fn f() forall {{ let v0: P = @;\n{body}\
+         assert(v28.a > 0); }} }}"
+    )) {
+        Err(CodegenError::UntranslatableSpec(details)) => assert_eq!(details, p022(line, 13, "f")),
+        other => panic!("expected UntranslatableSpec carrying P022, got: {other:?}"),
+    }
+}
+
+/// What a result costs, to the node: per leaf, the application and one copy of
+/// every argument.
+#[test]
+fn a_result_is_charged_its_arguments_once_per_leaf() {
+    let big = 99;
+    let drawn = "let p: P = P { a: big, b: x };";
+    let cases = [
+        ("over a scalar", "let q: P = split(big);".to_string(), big + 2 * (1 + big)),
+        ("over a slot", "let q: P = split(x); let t: u64 = big;".to_string(), 2 * 2 + big),
+        (
+            "over a struct",
+            format!("{drawn} let q: P = next(p);"),
+            big + (big + 1) + 2 * (1 + big + 1),
+        ),
+        (
+            "over one struct twice",
+            format!("{drawn} let q: P = meet(p, p);"),
+            big + 2 * (big + 1) + 2 * (1 + 2 * (big + 1)),
+        ),
+        (
+            "an array",
+            "let xs: [u64; 3] = [big, x, x]; let ys: [u64; 3] = turn(xs);".to_string(),
+            big + (big + 2) + 3 * (1 + big + 2),
+        ),
+        (
+            // The value of the first call is moved into the second's arguments.
+            "a call in a call",
+            "let q: P = next(split(big));".to_string(),
+            big + 2 * (1 + big) + 2 * (1 + 2 * (1 + big)),
+        ),
+        (
+            // The same through a name, which is one more copy.
+            "a call over a named result",
+            "let q: P = split(big); let r: P = next(q);".to_string(),
+            big + 2 * (1 + big) + 2 * (1 + big) + 2 * (1 + 2 * (1 + big)),
+        ),
+        (
+            "one component read",
+            "let q: P = split(big); let t: u64 = q.a;".to_string(),
+            big + 2 * (1 + big) + (1 + big),
+        ),
+        (
+            // One application, whatever the callee returns.
+            "a statement",
+            format!("{drawn} next(p);"),
+            big + (big + 1),
+        ),
+    ];
+    for (case, statements, copies) in cases {
+        let source = format!(
+            "{COMPOUND_CALLEES}spec S {{ fn f() forall {{ let x: u64 = @; let big: u64 = {}; \
+             {statements} assert(x > 0); }} }}",
+            vec!["x"; 50].join(" + ")
+        );
+        assert_eq!(nodes_counted(&source), copies, "{case}");
+    }
+}
+
+/// A specification that calls such a function, passes its result on and compares
+/// two of them is nowhere near the budget.
+#[test]
+fn an_ordinary_use_of_a_result_stays_far_from_the_budget() {
+    let source = format!(
+        "{COMPOUND_CALLEES}spec S {{ fn f() forall {{ let p: P = @; let q: P = next(p); \
+         let r: P = meet(p, q); let s: P = next(r); assert(s == p); assert(sum(s) == s.a); }} }}"
+    );
+    let nodes = nodes_counted(&source);
+    assert!(nodes < SPEC_FN_MAX_OBLIGATION_NODES / 256, "{nodes}");
+}
+
+/// The rewrite the message offers for a struct or an array a call returns: the
+/// chain that was refused translates, and grows by the same nodes at every step.
+#[test]
+fn the_remedy_in_the_message_keeps_a_chain_of_calls_linear() {
+    let remedied = |steps: usize| {
+        let body = (1..=steps)
+            .map(|n| {
+                format!(
+                    "let e{n}: P = next(v{p}); let v{n}: P = @; assume {{ assert(v{n} == (e{n})); }}\n",
+                    p = n - 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        format!(
+            "{COMPOUND_CALLEES}spec S {{ fn f() forall {{ let v0: P = @;\n{body}\
+             assert(v{steps}.a > 0); }} }}"
+        )
+    };
+    let nodes = |steps: usize| {
+        let (map, diagnostics) = translate_as_built(&remedied(steps));
+        assert_eq!(diagnostics, Vec::<String>::new());
+        sole_obligation(&map, "S").node_count()
+    };
+    let per_step = nodes(2) - nodes(1);
+    assert_eq!(nodes(15), nodes(1) + 14 * per_step);
+    proof_codegen(remedied(15)).expect("the remedied chain must compile");
+
+    let refused = chain("P", 15, |v| format!("next({v})"));
+    assert_refused_once(
+        "the chain without the remedy",
+        &format!(
+            "{COMPOUND_CALLEES}spec S {{ fn f() forall {{ let v0: P = @;\n{refused}\
+             assert(v15.a > 0); }} }}"
+        ),
+    );
 }
 
 /// A non-constant index is spelled once in the element's range bound and once

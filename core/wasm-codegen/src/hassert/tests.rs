@@ -4235,7 +4235,7 @@ fn p013_rejects_a_single_oversized_uzumaki() {
     assert!(
         e.contains(
             "uzumaki (@) over compound type `[i32; 65]` quantifies 65 scalar leaves, and this \
-             specification already quantifies 0 of the 64 one function may hold"
+             specification already holds 0 of the 64 one function may hold"
         ),
         "{e}"
     );
@@ -4258,7 +4258,7 @@ fn p013_reports_the_crossing_introduction_cumulatively() {
     assert!(
         diagnostics[0].contains(
             "parameter `b` of type `[i32; 40]` contributes 40 scalar leaves, and this \
-             specification already quantifies 40 of the 64 one function may hold"
+             specification already holds 40 of the 64 one function may hold"
         ),
         "{diagnostics:?}"
     );
@@ -4280,7 +4280,7 @@ spec S { fn f() forall { let a: [i32; 60] = @; let v: [i32; 8] = [1, 2, 3, 4, 5,
     assert!(
         diagnostics[0].contains(
             "this `[i32; 8]` literal has 8 scalar leaves, and this specification already \
-             quantifies 60 of the 64 one function may hold: each leaf becomes a term of its \
+             holds 60 of the 64 one function may hold: each leaf becomes a term of its \
              own, a comparison against the value nests one conjunct per leaf, and the \
              assertion encoding caps how deeply one obligation may nest; build a smaller \
              value, or state the property over the elements it reads"
@@ -5284,7 +5284,7 @@ fn a_non_constant_index_into_a_constant_counts_its_leaves() {
     assert!(
         diagnostics[0].contains(
             "this `[i32; 65]` constant value has 65 scalar leaves, and this specification \
-             already quantifies 0 of the 64 one function may hold: each leaf becomes a term \
+             already holds 0 of the 64 one function may hold: each leaf becomes a term \
              of its own, a comparison against the value or a non-constant index into it nests \
              one conjunct per leaf, and the assertion encoding caps how deeply one obligation \
              may nest; read the elements you need at constant indices, or state the property \
@@ -5319,7 +5319,7 @@ fn a_constant_compared_whole_counts_its_leaves() {
     assert!(
         diagnostics[0].contains(
             "this `[i32; 40]` constant value has 40 scalar leaves, and this specification \
-             already quantifies 40 of the 64 one function may hold"
+             already holds 40 of the 64 one function may hold"
         ),
         "{diagnostics:?}"
     );
@@ -7834,7 +7834,7 @@ fn no_reachability_fixture_reaches_an_overflow_guard() {
          failure rather than a narrowing"
     );
     assert_eq!(
-        examined, 56,
+        examined, 57,
         "the corpus this sweep examines is pinned; a fixture added to it belongs in this count"
     );
     assert_eq!(
@@ -9079,6 +9079,7 @@ fn p005_refuses_a_call_returning_a_128_bit_integer() {
 
 
 mod aggregate_arguments;
+mod aggregate_results;
 // Safe code run at the size of the budget: Miri would spend minutes on it and
 // has nothing to find there.
 #[cfg(not(miri))]

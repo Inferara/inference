@@ -130,9 +130,9 @@
 //! ## An aggregate is its ordered scalar leaves
 //!
 //! There is no aggregate *term*. An aggregate introduction — a compound `@`, a
-//! compound parameter, an array or struct literal, a copy of one — is
-//! translated to a shape-preserving tree ([`AggValue`]) whose leaves are
-//! ordinary scalar terms, and every field or constant-index read selects a
+//! compound parameter, an array or struct literal, a call's result, a copy of
+//! one — is translated to a shape-preserving tree ([`AggValue`]) whose leaves
+//! are ordinary scalar terms, and every field or constant-index read selects a
 //! child of that tree at translation time. Nothing about the aggregate survives
 //! into the obligation except the leaves the claim actually mentions, and the
 //! guards over all of them.
@@ -190,27 +190,42 @@
 //! because the levels of every introduction — guards here, `All` and `Ex`
 //! binders elsewhere — nest into one chain.
 //!
-//! ## A call that takes an aggregate applies the callee's scalar adapter
+//! ## A call that takes or returns an aggregate applies the callee's scalar adapters
 //!
-//! The compiled function takes a struct or an array by address, and an address is
-//! not something an obligation can name. So a callee with such a parameter is not
-//! applied itself: the obligation applies a function code generation adds to the
-//! module for it, a *scalar adapter*, which takes every leaf as a parameter of its
-//! own, writes the aggregates into its frame and calls the real function. With
+//! The compiled function takes a struct or an array by address, and stores one it
+//! returns through an address the caller hands it. An address is not something an
+//! obligation can name. So such a callee is not applied itself: the obligation
+//! applies a function code generation adds to the module for it, a *scalar
+//! adapter*, which takes every leaf as a parameter of its own, writes the
+//! aggregates into its frame, calls the real function and returns one word. With
 //! `struct Head { whole: u64; rem: u32; }`, the call `age(h, n)` is
 //!
 //! ```text
 //! T_app "age$result" [h.whole; h.rem; n]
 //! ```
 //!
-//! and `log(h);` is `HA_app_ok "log$call" [h.whole; h.rem]`. The leaves come in
-//! enumeration order, which is the order the adapter takes them in. A narrow leaf
-//! is stored through its declared width, so the callee sees what the source would
-//! have stored whatever term stands for it.
+//! and `log(h);` is `HA_app_ok "log$call" [h.whole; h.rem]`. A result of several
+//! words takes one adapter per word, so `let next: Head = advance(h, n);` binds
+//! `next` to the tree
 //!
-//! Which form a call takes depends on the callee's declared parameters alone. A
-//! function of scalars is applied directly, 128-bit parameters included, since two
-//! `i64` terms are exactly what it is compiled to take. The adapters asked for are
+//! ```text
+//! next.whole = T_app "advance$result.whole" [h.whole; h.rem; n]
+//! next.rem   = T_app "advance$result.rem"   [h.whole; h.rem; n]
+//! ```
+//!
+//! which is read, compared and passed on like any other. Nothing says that the two
+//! come from one call, and nothing has to: the function is deterministic, and the
+//! adapters of one callee trap on the same arguments, so the components are all
+//! defined or all undefined.
+//!
+//! The leaves come in enumeration order, which is the order the adapter takes them
+//! in. A narrow leaf is stored through its declared width, so the callee sees what
+//! the source would have stored whatever term stands for it, and one of a result is
+//! loaded through its declared width and signedness.
+//!
+//! Which form a call takes depends on the callee's declaration alone. A function
+//! from scalars to a scalar is applied directly, 128-bit parameters included, since
+//! two `i64` terms are exactly what it is compiled to take. The adapters asked for are
 //! collected on the side ([`AdapterDemand`]); the ones the finished obligations
 //! still apply are what code generation emits.
 //!
@@ -319,8 +334,9 @@
 //! universal `assume`, or a 128-bit operator there over an operand that can
 //! trap ([`PCode::P002`]: the pinned definition would sit in a negative
 //! position, where its failure to denote refutes the assumption instead of
-//! leaving it undefined); a call whose result is 128-bit ([`PCode::P005`]:
-//! the callee returns it through a result pointer no application names); any
+//! leaving it undefined); a call whose result is 128-bit, or a struct or an
+//! array that holds a 128-bit integer ([`PCode::P005`]: the callee returns it
+//! through a result pointer, and no application names either half); any
 //! 128-bit value in an `exists`/`unique` body ([`PCode::P004`], once per body:
 //! the frame a real run reaches holds the value as two locals reachability
 //! translation does not represent); a 128-bit value where a term takes one
@@ -501,7 +517,8 @@ pub(crate) const SPEC_FN_MAX_OBLIGATION_NODES: usize = 1 << 16;
 
 /// Cumulative cap on the quantified scalar leaves one specification function
 /// may introduce, shared by every aggregate introduction (compound `@`s,
-/// compound parameters, and array/struct literals) — [`PCode::P013`] past it.
+/// compound parameters, array/struct literals, and the struct or array results
+/// of calls) — [`PCode::P013`] past it.
 ///
 /// The resource the cap protects is the assertion-tree depth budget
 /// (`inference_hassert::MAX_TREE_DEPTH`, 256 levels, all of them usable — the
@@ -695,6 +712,70 @@ impl AggShape {
         }
     }
 
+    /// Appends the path of every scalar leaf from the value itself, in the order of
+    /// [`Self::leaf_classes`]: field names and decimal indices joined by `.`, the
+    /// halves of a 128-bit leaf as `lo` and `hi`. `path` is the path to this shape,
+    /// empty for the whole value.
+    fn leaf_paths(&self, path: &str, out: &mut Vec<String>) {
+        let step = |name: &str| {
+            if path.is_empty() {
+                name.to_string()
+            } else {
+                format!("{path}.{name}")
+            }
+        };
+        match self {
+            AggShape::Scalar(..) => out.push(path.to_string()),
+            AggShape::Wide => out.extend([step("lo"), step("hi")]),
+            AggShape::Array(elem, len) => {
+                for index in 0..*len {
+                    elem.leaf_paths(&step(&index.to_string()), out);
+                }
+            }
+            AggShape::Struct(fields) => {
+                for (name, field) in fields {
+                    field.leaf_paths(&step(name), out);
+                }
+            }
+        }
+    }
+
+    /// The words an adapter returns for a call's result of this shape, in the order
+    /// of [`Self::leaf_classes`]: which one it is, its path and its class.
+    fn result_words(&self) -> Vec<(AdapterWord, String, HNumType)> {
+        let (mut paths, mut classes) = (Vec::new(), Vec::new());
+        self.leaf_paths("", &mut paths);
+        self.leaf_classes(&mut classes);
+        (0..)
+            .map(AdapterWord::ResultWord)
+            .zip(paths)
+            .zip(classes)
+            .map(|((word, path), class)| (word, path, class))
+            .collect()
+    }
+
+    /// The value of this shape whose leaves are the next terms of `leaves`, in the
+    /// order of [`Self::leaf_classes`].
+    fn value_of(&self, leaves: &mut impl Iterator<Item = HTerm>) -> AggValue {
+        let mut next = || leaves.next().expect("one term per leaf of the shape");
+        match self {
+            AggShape::Scalar(..) => AggValue::Scalar(next()),
+            AggShape::Wide => {
+                let (lo, hi) = (next(), next());
+                AggValue::Wide(HWideOperand::pair(lo, hi))
+            }
+            AggShape::Array(elem, len) => {
+                AggValue::Array((0..*len).map(|_| elem.value_of(leaves)).collect())
+            }
+            AggShape::Struct(fields) => AggValue::Struct(
+                fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), field.value_of(leaves)))
+                    .collect(),
+            ),
+        }
+    }
+
     /// Whether any leaf is a 128-bit integer, which the leaf budget counts
     /// twice.
     fn holds_wide(&self) -> bool {
@@ -783,13 +864,25 @@ enum CalleeError {
     },
 }
 
+/// A call that goes through its callee's scalar adapters: the function they call
+/// and the arguments every one of them takes.
+struct AdaptedCall {
+    callee: FnKey,
+    callee_def: DefId,
+    /// The arguments leaf by leaf, in the adapters' parameter order.
+    terms: Vec<HTerm>,
+    /// The class of each of `terms`.
+    classes: Vec<HNumType>,
+}
+
 /// The classification of a call's result, deciding whether it can be a term.
 enum ResultClass {
     /// A single scalar (bool, integer, or enum) — a valid `T_app` term.
     Scalar,
     /// No result (`()`) — only realizable as an `HA_app_ok` statement.
     Void,
-    /// A compound result (array or struct) — memory-backed, not a term.
+    /// A compound result (array or struct) — memory-backed, so a tree of one term
+    /// per scalar leaf and never a term itself.
     Compound,
 }
 
@@ -891,7 +984,7 @@ pub(super) struct SpecFnTranslator<'a> {
     /// keeps the drain's fold one level deep per introduction; the drain reads
     /// this vector as a flat list and would spend a level on each entry.
     univ_guards: Vec<HAssert>,
-    /// Running total of quantified scalar leaves this function's aggregate
+    /// Running total of the scalar leaves this function's aggregate
     /// introductions have materialized, checked against
     /// [`SPEC_FN_MAX_QUANTIFIED_LEAVES`] *before* each introduction
     /// materializes anything. Scalar introductions are deliberately uncounted:
@@ -900,8 +993,8 @@ pub(super) struct SpecFnTranslator<'a> {
     leaves_introduced: u32,
     /// The aggregate child of a literal being resolved, whose leaves the
     /// literal's introduction has already counted with its own. A module
-    /// constant read whole as that child is not counted a second time; one
-    /// read anywhere else is counted as its value tree is built.
+    /// constant read whole as that child, or a call's result, is not counted a
+    /// second time; one read anywhere else is counted as its value tree is built.
     counted_child: Option<ExprId>,
     /// The reachability context, `Some` exactly while an `exists`/`unique`
     /// body translates in [`Mode::Reach`].
@@ -1190,7 +1283,7 @@ impl<'a> SpecFnTranslator<'a> {
                     location,
                     format!(
                         "parameter `{name}` of type `{}` contributes {count} scalar leaves{}, and \
-                         this specification already quantifies {} of the \
+                         this specification already holds {} of the \
                          {SPEC_FN_MAX_QUANTIFIED_LEAVES} one function may hold: every leaf \
                          becomes its own quantified variable with its own typing guard, and the \
                          assertion encoding caps how deeply one obligation may nest; take the \
@@ -1697,7 +1790,7 @@ impl<'a> SpecFnTranslator<'a> {
                     self.arena[value_expr].location,
                     format!(
                         "uzumaki (@) over compound type `{}` quantifies {count} scalar \
-                         leaves{}, and this specification already quantifies {} of the \
+                         leaves{}, and this specification already holds {} of the \
                          {SPEC_FN_MAX_QUANTIFIED_LEAVES} one function may hold: every leaf \
                          becomes its own quantified variable with its own typing guard, and the \
                          assertion encoding caps how deeply one obligation may nest; quantify a \
@@ -2610,7 +2703,7 @@ impl<'a> SpecFnTranslator<'a> {
                     self.arena[at].location,
                     format!(
                         "this `{rendered}` constant value has {count} scalar leaves{}, and this \
-                         specification already quantifies {} of the \
+                         specification already holds {} of the \
                          {SPEC_FN_MAX_QUANTIFIED_LEAVES} one function may hold: each leaf \
                          becomes a term of its own, a comparison against the value or a \
                          non-constant index into it nests one conjunct per leaf, and the \
@@ -3275,8 +3368,10 @@ impl<'a> SpecFnTranslator<'a> {
     }
 
     /// A call in term position: a single scalar result becomes a `T_app` term of
-    /// what [`Self::application`] says stands for the callee, anything else is
-    /// [`PCode::P005`].
+    /// what [`Self::application`] says stands for the callee. A struct or an array
+    /// is a value and no term ([`Self::compound_call`] reports what else is wrong
+    /// with the call first), and a call that returns nothing is neither
+    /// ([`PCode::P005`]).
     fn call_term(&mut self, call_expr: ExprId, mode: Mode) -> HTerm {
         if let Some(number) = self.number_type_of(call_expr).and_then(wide_number) {
             self.refuse_wide_result_call(call_expr, number);
@@ -3295,7 +3390,9 @@ impl<'a> SpecFnTranslator<'a> {
                     zero_sentinel()
                 }
                 ResultClass::Compound => {
-                    self.error_call(function, "its result is not a single scalar");
+                    if !matches!(self.compound_call(call_expr, mode), AggValue::Sentinel) {
+                        self.error_non_scalar_expr(call_expr);
+                    }
                     zero_sentinel()
                 }
             },
@@ -3306,13 +3403,10 @@ impl<'a> SpecFnTranslator<'a> {
         }
     }
 
-    /// A bare statement call, realized as `HA_app_ok` whether the callee returns
-    /// a scalar or nothing.
+    /// A bare statement call, realized as `HA_app_ok` whatever the callee returns.
     ///
     /// A call returning a 128-bit integer is refused, as it is in a term: see
-    /// [`Self::refuse_wide_result_call`]. So is one returning a struct or an
-    /// array, whose compiled callee takes a result pointer the call does not
-    /// write: an application over the written arguments would be one short.
+    /// [`Self::refuse_wide_result_call`].
     fn app_ok(&mut self, call_expr: ExprId, mode: Mode) -> HAssert {
         if let Some(number) = self.number_type_of(call_expr).and_then(wide_number) {
             cov_mark::hit!(wasm_codegen_hassert_wide_result_call_rejected);
@@ -3326,8 +3420,9 @@ impl<'a> SpecFnTranslator<'a> {
                     ResultClass::Void => None,
                     ResultClass::Scalar => Some(self.expr_class(call_expr)),
                     ResultClass::Compound => {
-                        self.error_call(function, "its result is not a single scalar");
-                        return HAssert::True;
+                        return self
+                            .compound_app_ok(call_expr, &callee, &args, mode)
+                            .unwrap_or(HAssert::True);
                     }
                 };
                 self.application(function, &callee, &args, result, mode)
@@ -3359,17 +3454,183 @@ impl<'a> SpecFnTranslator<'a> {
         mode: Mode,
     ) -> Option<(HFnRef, Vec<HTerm>)> {
         let params = self.aggregate_params(callee);
-        let Some(aggregate) = params.iter().flatten().next() else {
+        if params.iter().all(Option::is_none) {
             return Some((HFnRef(callee.symbol()), self.arg_terms(args, mode)));
+        }
+        let adapted = self.adapted_callee(function, callee, args, &params, None)?;
+        let call = self.adapted_call(function, adapted, args, &params, mode)?;
+        let applied = match result {
+            Some(_) => self.request_adapter(&call, AdapterWord::Result, "", result),
+            None => self.request_adapter(&call, AdapterWord::Call, "", None),
         };
+        Some((applied, call.terms))
+    }
+
+    /// The value of a call that returns a struct or an array: per scalar leaf of
+    /// the result, an application of the adapter that returns that leaf, all of
+    /// them to the same arguments. [`AggValue::Sentinel`] when the call is refused,
+    /// with the diagnostic recorded.
+    ///
+    /// The arguments are translated once and copied into every leaf, so a variable
+    /// one of them introduces is one variable however many leaves are read. The
+    /// copies are charged before they are made: a call that is itself given such a
+    /// value repeats all of it in every leaf, so a chain of them multiplies at each
+    /// step.
+    ///
+    /// The leaves count against the leaf budget as a literal's do and for the same
+    /// reason: a leafwise comparison nests one conjunct per leaf whichever side the
+    /// leaf came from. Like a literal's they are counted first, before anything of
+    /// the call is translated.
+    fn compound_call(&mut self, call_expr: ExprId, mode: Mode) -> AggValue {
+        let (function, args) = self.call_parts(call_expr);
+        let callee = match self.resolve_callee(function) {
+            Ok(callee) => callee,
+            Err(error) => {
+                self.emit_callee_error(function, &error);
+                return AggValue::Sentinel;
+            }
+        };
+        let params = self.aggregate_params(&callee);
+        let Some((adapted, shape)) = self.compound_callee(call_expr, &callee, &args, &params)
+        else {
+            return AggValue::Sentinel;
+        };
+        let count = shape.leaf_count();
+        // The leaves of a literal's child are the literal's own, already counted.
+        if self.counted_child != Some(call_expr) {
+            if self.leaf_budget_exceeded(count) {
+                let message = format!(
+                    "the result of `{}` has type `{}`, which has {count} scalar leaves, and this \
+                     specification already holds {} of the {SPEC_FN_MAX_QUANTIFIED_LEAVES} one \
+                     function may hold: each leaf becomes a term of its own, a comparison \
+                     against the value nests one conjunct per leaf, and the assertion encoding \
+                     caps how deeply one obligation may nest; split the property across several \
+                     spec functions, or call a function that returns only the components the \
+                     property reads",
+                    self.call_display_name(function),
+                    self.declared_result(&callee),
+                    self.leaves_introduced,
+                );
+                self.error(PCode::P013, self.arena[call_expr].location, message);
+                return AggValue::Sentinel;
+            }
+            self.leaves_introduced += count;
+        }
+        let Some(call) = self.adapted_call(function, adapted, &args, &params, mode) else {
+            return AggValue::Sentinel;
+        };
+        let application = 1 + call.terms.iter().map(HTerm::node_count).sum::<usize>();
+        if !self.charge_nodes(application.saturating_mul(count as usize)) {
+            return AggValue::Sentinel;
+        }
+        let leaves: Vec<HTerm> = shape
+            .result_words()
+            .into_iter()
+            .map(|(word, path, class)| {
+                let applied = self.request_adapter(&call, word, &path, Some(class));
+                HTerm::App(applied, call.terms.clone())
+            })
+            .collect();
+        shape.value_of(&mut leaves.into_iter())
+    }
+
+    /// The claim that a call returning a struct or an array finishes, made over the
+    /// adapter of the result's first word. Any word would do: the adapters of one
+    /// callee differ in what they load after the callee has returned. `None` when
+    /// the call is refused.
+    ///
+    /// The result is read nowhere, so its leaves do not count against the leaf
+    /// budget.
+    fn compound_app_ok(
+        &mut self,
+        call_expr: ExprId,
+        callee: &Callee,
+        args: &[(Option<IdentId>, ExprId)],
+        mode: Mode,
+    ) -> Option<HAssert> {
+        let (function, _) = self.call_parts(call_expr);
+        let params = self.aggregate_params(callee);
+        let (adapted, shape) = self.compound_callee(call_expr, callee, args, &params)?;
+        let call = self.adapted_call(function, adapted, args, &params, mode)?;
+        let first = shape.result_words().into_iter().next();
+        let (word, path, class) = first.expect("a supported shape has a leaf");
+        let applied = self.request_adapter(&call, word, &path, Some(class));
+        Some(HAssert::AppOk(applied, call.terms))
+    }
+
+    /// The callee of a call that returns a struct or an array, and the shape of
+    /// that result. `None` when the call is refused, with the diagnostic recorded:
+    /// for what [`Self::adapted_callee`] refuses, or for a result that cannot be
+    /// taken apart into words an obligation names.
+    fn compound_callee(
+        &mut self,
+        call_expr: ExprId,
+        callee: &Callee,
+        args: &[(Option<IdentId>, ExprId)],
+        params: &[Option<TypeInfo>],
+    ) -> Option<((FnKey, DefId), AggShape)> {
+        let (function, _) = self.call_parts(call_expr);
+        let ty = self.declared_result(callee);
+        let adapted = self.adapted_callee(function, callee, args, params, Some(&ty))?;
+        let recorded = self.ctx.get_node_typeinfo(node_expr(call_expr));
+        let Some(shape) = recorded.as_ref().and_then(|ty| self.agg_shape_of_kind(&ty.kind)) else {
+            let name = self.call_display_name(function);
+            self.error(
+                PCode::P004,
+                self.arena[function].location,
+                format!(
+                    "`{name}` returns `{ty}`, a shape a specification cannot take apart: an \
+                     aggregate becomes one term per scalar leaf, which reaches through arrays of \
+                     scalars at any rank and structs whose fields are scalars or one-dimensional \
+                     arrays of those, and no deeper; call a file-scope function that returns the \
+                     components the property reads"
+                ),
+            );
+            return None;
+        };
+        if let Some(number) = recorded.and_then(|ty| self.wide_leaf(&ty.kind)) {
+            let number = number.as_str();
+            self.error_call(
+                function,
+                &format!(
+                    "its result `{ty}` holds a `{number}`, which no application can name yet — \
+                     tracked under issue #568; return the 128-bit value as its low and high \
+                     64-bit halves"
+                ),
+            );
+            return None;
+        }
+        Some((adapted, shape))
+    }
+
+    /// The function to wrap when a call goes through a scalar adapter: its key and
+    /// its declaration. `result` is the struct or array the call returns, `None`
+    /// when only its arguments call for the adapter.
+    ///
+    /// `None` when no adapter can stand for the call, with the diagnostic recorded:
+    /// in an `exists`/`unique` function, whose obligation is about an actual run,
+    /// and for an `external fn`, whose body passes such a value its own way.
+    fn adapted_callee(
+        &mut self,
+        function: ExprId,
+        callee: &Callee,
+        args: &[(Option<IdentId>, ExprId)],
+        params: &[Option<TypeInfo>],
+        result: Option<&TypeInfo>,
+    ) -> Option<(FnKey, DefId)> {
         if args.iter().any(|&(_, arg)| self.reads_refused_value(arg)) {
             return None;
         }
+        let (crosses, aggregate) = match (params.iter().flatten().next(), result) {
+            (Some(taken), _) => ("takes", taken),
+            (None, Some(returned)) => ("returns", returned),
+            (None, None) => unreachable!("a call over scalars alone needs no adapter"),
+        };
         let name = self.call_display_name(function);
         if self.reach.is_some() {
             // A choice over an aggregate is refused for what it draws, in a call
             // as in a `let`.
-            let mut passed = args.iter().zip(&params);
+            let mut passed = args.iter().zip(params);
             if let Some((&(_, draw), _)) =
                 passed.find(|&(&(_, arg), param)| param.is_some() && self.is_uzumaki(arg))
             {
@@ -3382,32 +3643,48 @@ impl<'a> SpecFnTranslator<'a> {
                 PCode::P004,
                 self.arena[function].location,
                 format!(
-                    "`{name}` takes a `{aggregate}`, and such a call cannot appear in {article} \
-                     `{kind}`-quantified spec function: its obligation is checked against the \
-                     frame an actual run reaches, where a `{aggregate}` value lives in linear \
-                     memory rather than in one scalar; state the property in a `forall`-bodied \
-                     spec function, or call a file-scope function that takes and returns single \
-                     scalars"
+                    "`{name}` {crosses} a `{aggregate}`, and such a call cannot appear in \
+                     {article} `{kind}`-quantified spec function: its obligation is checked \
+                     against the frame an actual run reaches, where a `{aggregate}` value lives \
+                     in linear memory rather than in one scalar; state the property in a \
+                     `forall`-bodied spec function, or call a file-scope function that takes and \
+                     returns single scalars"
                 ),
             );
             return None;
         }
-        let Callee::Defined { key, def_id } = callee else {
-            self.error(
-                PCode::P005,
-                self.arena[function].location,
-                format!(
-                    "call to `{name}` cannot be used in a specification: it is an external \
-                     function that takes a `{aggregate}`, and a linked library passes such a \
-                     value through memory by its own convention, which an obligation cannot \
-                     state; declare a file-scope function that calls `{name}` with the same \
-                     parameters and result, and use that function here"
-                ),
-            );
-            return None;
-        };
+        match callee {
+            Callee::Defined { key, def_id } => Some((key.clone(), *def_id)),
+            Callee::External { .. } => {
+                self.error(
+                    PCode::P005,
+                    self.arena[function].location,
+                    format!(
+                        "call to `{name}` cannot be used in a specification: it is an external \
+                         function that {crosses} a `{aggregate}`, and a linked library passes \
+                         such a value through memory by its own convention, which an obligation \
+                         cannot state; declare a file-scope function that calls `{name}` with \
+                         the same parameters and result, and use that function here"
+                    ),
+                );
+                None
+            }
+        }
+    }
 
-        let (terms, classes) = self.flat_arg_terms(&name, args, &params, mode)?;
+    /// The arguments every adapter of `callee` takes for this call. `None` when one
+    /// is refused or there are more than a function can take, with the diagnostic
+    /// recorded.
+    fn adapted_call(
+        &mut self,
+        function: ExprId,
+        (callee, callee_def): (FnKey, DefId),
+        args: &[(Option<IdentId>, ExprId)],
+        params: &[Option<TypeInfo>],
+        mode: Mode,
+    ) -> Option<AdaptedCall> {
+        let name = self.call_display_name(function);
+        let (terms, classes) = self.flat_arg_terms(&name, args, params, mode)?;
         if terms.len() > MAX_WASM_PARAMS {
             self.error(
                 PCode::P005,
@@ -3422,21 +3699,51 @@ impl<'a> SpecFnTranslator<'a> {
             );
             return None;
         }
-        let (symbol, word) = match result {
-            Some(_) => (adapter_name::result(&callee.symbol(), ""), AdapterWord::Result),
-            None => (adapter_name::call(&callee.symbol()), AdapterWord::Call),
+        Some(AdaptedCall {
+            callee,
+            callee_def,
+            terms,
+            classes,
+        })
+    }
+
+    /// Asks code generation for the adapter of `call`'s callee that returns `word`,
+    /// of class `result` and at `path` in the callee's result, and names it.
+    fn request_adapter(
+        &mut self,
+        call: &AdaptedCall,
+        word: AdapterWord,
+        path: &str,
+        result: Option<HNumType>,
+    ) -> HFnRef {
+        let callee = call.callee.to_string();
+        let symbol = match word {
+            AdapterWord::Call => adapter_name::call(&callee),
+            AdapterWord::Result | AdapterWord::ResultWord(_) => {
+                adapter_name::result(&callee, path)
+            }
         };
         self.adapters.request(
-            key.clone(),
+            call.callee.clone(),
             word,
             AdapterRequest {
-                callee_def: *def_id,
+                callee_def: call.callee_def,
                 symbol: symbol.clone(),
-                params: classes,
+                params: call.classes.clone(),
                 result,
             },
         );
-        Some((HFnRef(symbol), terms))
+        HFnRef(symbol)
+    }
+
+    /// The declared result type of `callee`, as its file spells it.
+    fn declared_result(&self, callee: &Callee) -> TypeInfo {
+        let (Def::Function { returns, .. } | Def::ExternFunction { returns, .. }) =
+            &self.arena[callee.def_id()].kind
+        else {
+            unreachable!("a callee is a function");
+        };
+        returns.map_or_else(TypeInfo::default, |ty| TypeInfo::from_type_id(self.arena, ty))
     }
 
     /// Per declared parameter of `callee`, its type when that is a struct or an
@@ -4908,10 +5215,10 @@ impl<'a> SpecFnTranslator<'a> {
     }
 
     /// Resolves an aggregate-position expression to its value tree: a bound
-    /// aggregate, a field or constant-index read of one, or a literal. Any
-    /// other expression keeps the diagnostics its scalar-position translation
-    /// raises (a compound call result stays [`PCode::P005`], a string literal
-    /// [`PCode::P002`], …) and resolves to the sentinel.
+    /// aggregate, a field or constant-index read of one, a literal, or the result
+    /// of a call. Any other expression keeps the diagnostics its scalar-position
+    /// translation raises (a string literal's [`PCode::P002`], …) and resolves to
+    /// the sentinel.
     fn agg_value(&mut self, expr: ExprId, mode: Mode) -> AggValue {
         if let Some(inner) = self.arena.transparent_inner(expr) {
             return self.agg_value(inner, mode);
@@ -4935,6 +5242,7 @@ impl<'a> SpecFnTranslator<'a> {
             Expr::ArrayLiteral { .. } | Expr::ArrayRepeat { .. } | Expr::StructLiteral { .. } => {
                 self.literal_introduction(expr, mode)
             }
+            Expr::FunctionCall { .. } => self.compound_call(expr, mode),
             _ => {
                 let _ = self.term(expr, mode);
                 AggValue::Sentinel
@@ -5655,8 +5963,8 @@ impl<'a> SpecFnTranslator<'a> {
             // a literal of a supported shape encodes now, so the template's
             // "has no encoding" would name a rule the language dropped, and
             // its "move the logic into an executable helper" remedy dead-ends:
-            // a helper cannot take a value of this shape (`P004`) or return a
-            // compound one (`P005`).
+            // a call can neither take nor return a value of this shape
+            // (`P004`).
             self.error(
                 PCode::P002,
                 self.arena[expr].location,
@@ -5680,7 +5988,7 @@ impl<'a> SpecFnTranslator<'a> {
                 self.arena[expr].location,
                 format!(
                     "this `{rendered}` literal has {count} scalar leaves{}, and this \
-                     specification already quantifies {} of the \
+                     specification already holds {} of the \
                      {SPEC_FN_MAX_QUANTIFIED_LEAVES} one function may hold: each leaf becomes a \
                      term of its own, a comparison against the value nests one conjunct per \
                      leaf, and the assertion encoding caps how deeply one obligation may nest; \
@@ -6787,11 +7095,14 @@ fn operand_may_fail(operand: &HWideOperand) -> bool {
 fn oversized_obligation_message(name: &str, budget: usize) -> String {
     format!(
         "the obligation of `{name}` is too large: a specification `let` names a term rather than \
-         storing a value, so every read of the name repeats the whole term, and a `let` that \
-         reads an earlier one repeats that too; variables, constants, operators, comparisons, \
-         conversions, calls and their arguments all count toward the limit of {budget}; bind the \
-         repeated value once with a quantified variable, as in `let v: T = @; assume {{ \
-         assert(v == (<expr>)); }}`, or state the property in several spec functions"
+         storing a value, so every read of the name repeats the whole term, a call that returns \
+         a struct or an array is one term per scalar leaf and repeats its arguments in each, and \
+         a `let` or a call that reads an earlier one repeats that too; variables, constants, \
+         operators, comparisons, conversions, calls and their arguments all count toward the \
+         limit of {budget}; bind the repeated value once with a quantified variable, as in `let \
+         v: T = @; assume {{ assert(v == (<expr>)); }}`, where the struct or array a call returns \
+         needs a `let` of its own first and is compared by that name, or state the property in \
+         several spec functions"
     )
 }
 
@@ -8203,12 +8514,32 @@ mod tests {
         }
     }
 
+    /// A call's result of `shape` is built from its words in the order of `named`,
+    /// the leaves of a value called `v`, over paths that start at the value itself.
+    fn assert_a_result_is_built_in_this_order(
+        shape: &AggShape,
+        named: &[(String, HNumType, HTerm)],
+    ) {
+        let mut terms = named.iter().map(|(_, _, term)| term.clone());
+        let mut built = Vec::new();
+        named_leaves(shape, &shape.value_of(&mut terms), "v", &mut built);
+        assert_eq!(built, named, "`value_of` takes the leaves in that order");
+        assert_eq!(terms.next(), None, "and takes every one of them");
+        let words = shape.result_words();
+        assert_eq!(words.len(), shape.leaf_count() as usize);
+        for (((word, path, class), named), ordinal) in words.iter().zip(named).zip(0..) {
+            assert_eq!(*word, AdapterWord::ResultWord(ordinal));
+            assert_eq!((&format!("v.{path}"), class), (&named.0, &named.1));
+        }
+    }
+
     /// An adapter takes an aggregate argument as one parameter per leaf, and an
     /// obligation applies it to the leaves [`SpecFnTranslator::collect_leaves`] lists. The
     /// two enumerations are written independently, and one that disagreed would
     /// pass a field in another field's place without a diagnostic, so they are
     /// held together leaf by leaf over every kind of shape a specification can
-    /// name.
+    /// name. A result's words are asked for by position and named by path, so the
+    /// same comparison covers them.
     #[test]
     fn an_adapter_takes_leaves_in_the_order_an_obligation_passes_them() {
         const TYPES: &str = "enum Color { Red, Green } \
@@ -8274,6 +8605,8 @@ mod tests {
                 assert!(translator.collect_leaves(value, &mut collected));
                 let terms: Vec<HTerm> = named.iter().map(|(_, _, term)| term.clone()).collect();
                 assert_eq!(terms, collected, "the named walk follows `collect_leaves`");
+
+                assert_a_result_is_built_in_this_order(&shape, &named);
                 named.into_iter().map(|(name, class, _)| (name, class)).collect::<Vec<_>>()
             });
             (adapter, obligation)

@@ -2152,18 +2152,17 @@ pub fn build() -> Outer {
 // dispatch *from inside a spec body* by inspecting the translated `.v`. Under the
 // wasm-verifier contract a spec function is OMITTED from the module record and,
 // more fundamentally, its obligation cannot mention an instance-method call
-// (`P005`, "instance methods operate on memory") or a struct value (`P005`, "its
-// result is not a single scalar") — such a spec has no `hassert` encoding, so
-// proof-mode codegen now rejects it. The executable-path dispatch soundness these
+// (`P005`, "instance methods operate on memory") — such a spec has no `hassert`
+// encoding, so proof-mode codegen now rejects it. The executable-path dispatch soundness these
 // scenarios protect lives on in `cross_file_method_dispatches_by_receiver_canonical_identity`
 // and `cross_file_method_misdispatch_does_not_read_past_receiver` (which drive the
 // same dispatch through `main`); these become negative tests pinning the rejection.
 
 #[test]
 fn spec_inner_cross_file_method_call_is_rejected() {
-    // A spec body calling `o.inner.get()` on a cross-file receiver: the call to
-    // the compound-returning `build()` and the instance method `get()` both lack
-    // an assertion encoding, so codegen rejects the spec with `P005`.
+    // A spec body calling `o.inner.get()` on a cross-file receiver: `build()`
+    // returns a struct of structs, which no obligation takes apart (`P004`), and
+    // the instance method `get()` has no assertion encoding (`P005`).
     let main = "\
 struct Inner { a: i32; b: i32; pub fn get(self) -> i32 { return 11111; } }
 use lib::geo::{Outer, build};
@@ -2199,8 +2198,8 @@ pub fn build() -> Outer {
 #[test]
 fn spec_with_own_same_named_struct_cross_file_call_is_rejected() {
     // A spec defining its own `Helper` and calling `e.tag()` on a cross-file
-    // `lib::ext::Helper`: both the compound-returning `mk()` and the instance
-    // method `tag()` are `P005` in an obligation, so the spec is rejected.
+    // `lib::ext::Helper`: `mk()` returns a struct an obligation can name, and the
+    // instance method `tag()` is `P005`, so the spec is rejected.
     let main = "\
 use lib::ext;
 spec GSpec {
@@ -2233,8 +2232,8 @@ pub fn mk() -> Helper { return Helper { v: 7 }; }
 
 #[test]
 fn spec_own_inner_struct_method_call_is_rejected() {
-    // A spec calling `Helper::make()` (compound result) then `h.tag()` (instance
-    // method) on its own inner struct: still `P005`, no assertion encoding.
+    // A spec calling `Helper::make()`, a function of the specification rather than
+    // of the module it is about, then the instance method `h.tag()`: both `P005`.
     let main = "\
 spec GSpec {
     struct Helper {

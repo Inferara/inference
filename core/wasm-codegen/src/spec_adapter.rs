@@ -827,28 +827,70 @@ mod tests {
         );
     }
 
-    /// Adapters of one callee differ in the last load and nowhere else, so they
-    /// trap on the same arguments.
+    /// Adapters of one callee are one function up to the last load, and give the
+    /// frame back the same way after it, so they trap on the same arguments: what
+    /// lets an obligation read the words of one result one by one.
     #[test]
     fn adapters_of_one_callee_differ_in_the_word_they_load() {
-        let loads = [
-            "i32.load8_u",
-            "i32.load16_s offset=2",
-            "i32.load8_u offset=4",
-            "i64.load offset=8",
-            "i64.load offset=16",
-        ];
-        let without_load = |ordinal: u32| {
-            let mut wat = adapter(MIX, "turn", AdapterWord::ResultWord(ordinal)).wat();
-            let load = wat.remove(wat.len() - 5);
-            // The first line spells the result's type.
-            (load, wat.split_off(1))
-        };
-        let (_, common) = without_load(0);
-        for (ordinal, expected) in (0..).zip(loads) {
-            let (load, rest) = without_load(ordinal);
-            assert_eq!(load, expected, "word {ordinal}");
-            assert_eq!(rest, common, "word {ordinal}");
+        for (source, symbol, loads) in [
+            (
+                MIX,
+                "turn",
+                vec![
+                    "i32.load8_u",
+                    "i32.load16_s offset=2",
+                    "i32.load8_u offset=4",
+                    "i64.load offset=8",
+                    "i64.load offset=16",
+                ],
+            ),
+            (ADVANCE, "advance", vec!["i64.load", "i32.load offset=8"]),
+            // From scalars alone, so with no store.
+            (
+                "struct Row { ok: bool; cells: [i16; 2]; n: i64; } \
+                 pub fn row(w: u128, k: u8) -> Row { \
+                   let r: Row = Row { ok: true, cells: [1, 2], n: 3 }; return r; }",
+                "row",
+                vec![
+                    "i32.load8_u",
+                    "i32.load16_s offset=2",
+                    "i32.load16_s offset=4",
+                    "i64.load offset=8",
+                ],
+            ),
+            (
+                "pub fn turned(m: [[u16; 2]; 2]) -> [[u16; 2]; 2] { return m; }",
+                "turned",
+                vec![
+                    "i32.load16_u",
+                    "i32.load16_u offset=2",
+                    "i32.load16_u offset=4",
+                    "i32.load16_u offset=6",
+                ],
+            ),
+            (
+                "pub fn sum(a: [i64; 2], n: i32) -> i128 { return 1; }",
+                "sum",
+                vec!["i64.load", "i64.load offset=8"],
+            ),
+        ] {
+            let without_load = |ordinal: u32| {
+                let mut wat = adapter(source, symbol, AdapterWord::ResultWord(ordinal)).wat();
+                let load = wat.remove(wat.len() - 5);
+                // The first line spells the result's type.
+                (load, wat.split_off(1))
+            };
+            let (_, common) = without_load(0);
+            assert_eq!(
+                common[common.len() - 6],
+                "call 1",
+                "`{symbol}`: nothing but the word's address follows the call"
+            );
+            for (ordinal, expected) in (0..).zip(loads) {
+                let (load, rest) = without_load(ordinal);
+                assert_eq!(load, expected, "word {ordinal} of `{symbol}`");
+                assert_eq!(rest, common, "word {ordinal} of `{symbol}`");
+            }
         }
     }
 

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod adapter_runtime;
 mod algo_array;
 mod algo_bitwise;
 mod algo_converge;
@@ -60,6 +62,7 @@ mod short_circuit;
 mod spacewasm_conformance;
 mod spacewasm_gate;
 mod spec_aggregate_arguments;
+mod spec_aggregate_results;
 mod stellar_gate;
 mod target_identity;
 mod u128_arith;
