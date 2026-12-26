@@ -120,6 +120,33 @@ pub enum WasmToVError {
         embedded: rustc_hash::FxHashMap<String, Vec<u32>>,
     },
 
+    /// A spec names a function index that is not one of the module's defined
+    /// functions: it falls among the imports, or past the last body.
+    ///
+    /// A spec function is omitted from, or retained in, the emitted module
+    /// record by its body, and every later call target is renumbered by how
+    /// many omitted functions precede it. An index with no body skips nothing
+    /// yet would still shift those targets, so the `.v` would name a different
+    /// callee than the binary calls. Raised for the caller's explicit map and
+    /// for the embedded `inference.spec_funcs` section alike, after the two
+    /// are reconciled, so [`Self::EmbeddedSpecMismatch`] still wins where they
+    /// disagree.
+    #[error(
+        "spec `{spec}` names function index {index}, which is not a defined function of the \
+         module: defined functions are {}",
+        defined_range(*.imports, *.defined)
+    )]
+    SpecFuncIndexOutOfRange {
+        /// The spec whose index list carries the index.
+        spec: String,
+        /// The offending absolute function index.
+        index: u32,
+        /// How many functions the module imports; defined indices start here.
+        imports: u32,
+        /// How many function bodies the module carries.
+        defined: u32,
+    },
+
     /// `translate_bytes` was called with an explicit non-empty hspec map and
     /// the WASM binary also embeds an `inference.hspecs` section, but the two
     /// disagree. The sibling of [`Self::EmbeddedSpecMismatch`] for the
@@ -221,4 +248,15 @@ fn module_name_reserved_message(name: &str, owner: &ReservedNameOwner, fix_hint:
              module record; rename it to `{fix_hint}`"
         ),
     }
+}
+
+/// How [`WasmToVError::SpecFuncIndexOutOfRange`] states the defined-function
+/// index range of a module with `imports` imported functions and `defined`
+/// bodies.
+fn defined_range(imports: u32, defined: u32) -> String {
+    if defined == 0 {
+        return "none (the module has no function bodies)".to_string();
+    }
+    let last = u64::from(imports) + u64::from(defined) - 1;
+    format!("{imports}..={last}")
 }

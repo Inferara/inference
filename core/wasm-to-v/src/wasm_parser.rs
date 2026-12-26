@@ -445,10 +445,24 @@ fn parse(
                         )));
                     }
                     seen_name_section = true;
+                    // Each subsection may appear once: a second one would
+                    // replace the first, so two encodings of different names
+                    // would be accepted as the same module.
+                    let mut seen_subsections: Vec<&'static str> = Vec::new();
+                    let mut once = |kind: &'static str| -> anyhow::Result<()> {
+                        if seen_subsections.contains(&kind) {
+                            return Err(anyhow::anyhow!(WasmToVError::WasmParse(format!(
+                                "name section: duplicate {kind}-name subsection"
+                            ))));
+                        }
+                        seen_subsections.push(kind);
+                        Ok(())
+                    };
                     for name in name_section {
                         let name = name?;
                         match name {
                             inf_wasmparser::Name::Module { name, .. } => {
+                                once("module")?;
                                 wasm_parse_data.mod_name = name.to_string();
                                 // The embedded `name` section bypasses the
                                 // CLI-side validation. Re-run validation so
@@ -460,6 +474,7 @@ fn parse(
                                 validate_module_name_available(&wasm_parse_data.mod_name)?;
                             }
                             inf_wasmparser::Name::Function(func_names) => {
+                                once("function")?;
                                 let mut func_names_map = HashMap::new();
                                 let mut raw_func_names_map = HashMap::new();
                                 for func_name in func_names {
@@ -472,10 +487,20 @@ fn parse(
                                     // keyword). Sanitize at the decode boundary
                                     // so no illegal identifier reaches Gallina;
                                     // the translator de-duplicates the result.
-                                    func_names_map.insert(
-                                        func_name.index,
-                                        sanitize_rocq_identifier(func_name.name),
-                                    );
+                                    if func_names_map
+                                        .insert(
+                                            func_name.index,
+                                            sanitize_rocq_identifier(func_name.name),
+                                        )
+                                        .is_some()
+                                    {
+                                        return Err(anyhow::anyhow!(WasmToVError::WasmParse(
+                                            format!(
+                                                "name section: function index {} is named twice",
+                                                func_name.index
+                                            )
+                                        )));
+                                    }
                                     // Retain the RAW, unsanitized name-section
                                     // string too: an `inference.hspecs`
                                     // obligation references a callee by exactly
@@ -497,11 +522,20 @@ fn parse(
                                 }
                             }
                             inf_wasmparser::Name::Local(locals) => {
+                                once("local")?;
                                 let mut func_locals_name_map: HashMap<u32, HashMap<u32, String>> =
                                     HashMap::new();
                                 for local in locals {
                                     let local = local?;
                                     let index = local.index;
+                                    if func_locals_name_map.contains_key(&index) {
+                                        return Err(anyhow::anyhow!(WasmToVError::WasmParse(
+                                            format!(
+                                                "name section: the locals of function index \
+                                                 {index} are named twice"
+                                            )
+                                        )));
+                                    }
                                     func_locals_name_map.entry(index).or_default();
                                     // Neutralized here rather than at the three
                                     // emission sites: a local name is only ever
@@ -513,10 +547,22 @@ fn parse(
                                     // frame; see `neutralize_comment_delimiters`.
                                     for naming in local.names {
                                         let naming = naming?;
-                                        func_locals_name_map.get_mut(&index).unwrap().insert(
-                                            naming.index,
-                                            neutralize_comment_delimiters(naming.name),
-                                        );
+                                        let replaced = func_locals_name_map
+                                            .get_mut(&index)
+                                            .unwrap()
+                                            .insert(
+                                                naming.index,
+                                                neutralize_comment_delimiters(naming.name),
+                                            );
+                                        if replaced.is_some() {
+                                            return Err(anyhow::anyhow!(WasmToVError::WasmParse(
+                                                format!(
+                                                    "name section: local {} of function index \
+                                                     {index} is named twice",
+                                                    naming.index
+                                                )
+                                            )));
+                                        }
                                     }
                                 }
                                 if !func_locals_name_map.is_empty() {
@@ -590,6 +636,15 @@ fn parse(
         }
     }
 
+    // Every spec index must name a defined function. Checked after the
+    // reconciliation above so a disagreement between the explicit map and the
+    // embedded section is still reported as that disagreement, and on the
+    // reconciled map so both sources are held to it. An index among the
+    // imports, or past the last body, omits no body but would still shift
+    // every later call target in `FuncRemap`.
+    check_spec_func_indices(&wasm_parse_data)?;
+    check_name_section_indices(&wasm_parse_data)?;
+
     // Same explicit-vs-embedded reconciliation for `inference.hspecs` as for
     // `inference.spec_funcs` above: an explicit non-empty map must match the
     // embedded section exactly; an empty explicit map adopts the embedded one
@@ -624,6 +679,88 @@ fn parse(
     }
 
     Ok(wasm_parse_data)
+}
+
+/// Refuses a spec that names a function index outside the module's defined
+/// functions, `[imports, imports + bodies)`.
+///
+/// Specs are visited in name order and each one's indices as written, so the
+/// index reported for a given binary is always the same one.
+fn check_spec_func_indices(data: &WasmParseData<'_>) -> anyhow::Result<()> {
+    let imports = data.func_import_count();
+    let defined = data.function_bodies.len();
+    let mut specs: Vec<(&String, &Vec<u32>)> = data.spec_funcs_by_spec.iter().collect();
+    specs.sort_by(|a, b| a.0.cmp(b.0));
+    for (spec, indices) in specs {
+        for &index in indices {
+            let is_defined = (index as usize)
+                .checked_sub(imports)
+                .is_some_and(|body| body < defined);
+            if !is_defined {
+                return Err(anyhow::anyhow!(WasmToVError::SpecFuncIndexOutOfRange {
+                    spec: spec.clone(),
+                    index,
+                    imports: u32::try_from(imports).unwrap_or(u32::MAX),
+                    defined: u32::try_from(defined).unwrap_or(u32::MAX),
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a `name` section entry for an index the module does not have: a
+/// function name or a locals entry for a function outside the function index
+/// space, or a local name past a defined function's parameters and locals.
+///
+/// Such an entry matches no lookup, so it changes nothing emitted; it is
+/// refused because it is a second encoding of the same module, and because the
+/// function names are the symbols obligations resolve against. An imported
+/// function's local names are held to the function index only. The lowest
+/// offending index is reported, so the message does not depend on map order.
+fn check_name_section_indices(data: &WasmParseData<'_>) -> anyhow::Result<()> {
+    let functions = data.func_import_count() + data.function_bodies.len();
+    let refuse = |message: String| Err(anyhow::anyhow!(WasmToVError::WasmParse(message)));
+    if let Some(names) = &data.raw_func_names_map
+        && let Some(index) = names.keys().copied().filter(|&i| i as usize >= functions).min()
+    {
+        return refuse(format!(
+            "name section: function index {index} is out of range for a module with \
+             {functions} function(s)"
+        ));
+    }
+    let Some(locals) = &data.func_locals_name_map else {
+        return Ok(());
+    };
+    let mut function_indices: Vec<u32> = locals.keys().copied().collect();
+    function_indices.sort_unstable();
+    for function in function_indices {
+        if function as usize >= functions {
+            return refuse(format!(
+                "name section: local names are given for function index {function}, which is \
+                 out of range for a module with {functions} function(s)"
+            ));
+        }
+        let (Some(params), Some(declared)) = (
+            data.defined_func_param_count(function),
+            data.defined_func_local_count(function),
+        ) else {
+            continue;
+        };
+        let count = u64::from(params) + u64::from(declared);
+        if let Some(local) = locals[&function]
+            .keys()
+            .copied()
+            .filter(|&i| u64::from(i) >= count)
+            .min()
+        {
+            return refuse(format!(
+                "name section: local index {local} of function index {function} is out of \
+                 range for its {count} parameter(s) and local(s)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Position of a section id in the order the WebAssembly binary format fixes.
@@ -757,6 +894,14 @@ fn decode_spec_funcs_section(data: &[u8]) -> anyhow::Result<FxHashMap<String, Ve
                         "spec_funcs section: truncated LEB128 in func index: {e}"
                     ))))?,
             );
+        }
+        // A name written twice would keep only its last index list, dropping
+        // the first from the omitted set. The `inference.hspecs` decoder
+        // refuses a repeated spec name too, so the two sections agree.
+        if out.contains_key(&name) {
+            return Err(anyhow::anyhow!(WasmToVError::WasmParse(format!(
+                "spec_funcs section: duplicate spec name `{name}`"
+            ))));
         }
         out.insert(name, indices);
     }
