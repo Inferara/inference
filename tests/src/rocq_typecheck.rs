@@ -38,7 +38,7 @@ pub(crate) mod gate {
     use inference_wasm_codegen::CompilationMode;
     use inference_wasm_to_v_translator::rocq_names::ROCQ_CONTRACT_NAMES;
     use rustc_hash::{FxHashMap, FxHashSet};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -276,6 +276,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
         (
@@ -289,6 +290,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
         (
@@ -304,6 +306,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Adopt,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
         (
@@ -319,6 +322,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
         (
@@ -334,6 +338,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
         (
@@ -349,6 +354,7 @@ pub(crate) mod gate {
             }],
             LinkOptions {
                 external_specs: ExternalSpecPolicy::Warn,
+                entry_stack_reserves: BTreeMap::new(),
             },
         ),
     ];
@@ -700,10 +706,10 @@ pub(crate) mod gate {
             .chain(
                 LINKED_CORPUS
                     .iter()
-                    .map(|&(source, module, externals, options)| GatedModule {
+                    .map(|&(source, module, externals, ref options)| GatedModule {
                         source,
                         module,
-                        v: generate_linked_v(source, module, externals, &options),
+                        v: generate_linked_v(source, module, externals, options),
                     }),
             )
             .collect()
@@ -1116,8 +1122,8 @@ pub(crate) mod gate {
             "the linked corpus is the only place an obligation names a body the \
              compiler did not emit; an empty list silently drops that coverage"
         );
-        for &(source, module, externals, options) in LINKED_CORPUS {
-            let v = generate_linked_v(source, module, externals, &options);
+        for &(source, module, externals, ref options) in LINKED_CORPUS {
+            let v = generate_linked_v(source, module, externals, options);
             let defined = module_func_names(&v);
             for external in externals {
                 // The linker names a merged body `<logical module>::<field>`,
@@ -1856,6 +1862,155 @@ pub(crate) mod gate {
                 work.display()
             );
         }
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    // ------------------------------------------------- large data segments (#557)
+
+    /// A module whose one active data segment holds `len` bytes of a pattern
+    /// that visits every byte value.
+    fn data_segment_wat(len: usize) -> String {
+        let mut data = String::with_capacity(len * 3);
+        for i in 0..len {
+            data.push_str(&format!("\\{:02x}", (i * 37) % 256));
+        }
+        format!(
+            "(module\n  (memory 2)\n  (data (i32.const 0) \"{data}\")\n  \
+             (func (export \"f\") (result i32) i32.const 1))"
+        )
+    }
+
+    /// The stack `coqc` gets by default on Linux and macOS, in KiB. A proof
+    /// artifact has to load under it: a downstream prover does not raise it.
+    const DEFAULT_STACK_KIB: u32 = 8192;
+
+    /// The most bytes one `::` chain of a `moddata_init` may hold, restated
+    /// from the translator's crate-private `DATA_CHUNK_BYTES`.
+    const DATA_CHUNK_BYTES: usize = 4096;
+
+    /// A 64 KiB data segment is split into short chains, and the split form
+    /// type-checks under the default stack.
+    ///
+    /// `moddata_init` used to be one right-nested chain, a `(encode k%Zst) ::`
+    /// per byte on a single line. A `coqc` built on OCaml 4 recurses once per
+    /// element of such a chain on the system stack, so a segment of 32 KiB or
+    /// more ended in `Error: Stack overflow.` under the default 8 MB stack,
+    /// and the `.v` could be loaded by nobody who had not raised the limit.
+    ///
+    /// The chain-length assertion is the part that fails without the fix on
+    /// every machine. A `coqc` built on OCaml 5 keeps its own stack and
+    /// accepts the long chain, so on such a machine the compile below checks
+    /// that the split form elaborates to a `list byte`, not the overflow.
+    #[cfg(unix)]
+    #[test]
+    fn a_large_data_segment_type_checks_under_the_default_stack() {
+        let module_name = "large_data_segment";
+        let v = translate_wat(module_name, &data_segment_wat(65_536));
+        // For measuring the artifact under another `coqc`: keeps the `.v`.
+        if let Ok(dir) = std::env::var("INFERENCE_KEEP_LARGE_DATA_V") {
+            std::fs::write(Path::new(&dir).join(format!("{module_name}.v")), &v)
+                .expect("write the kept .v");
+        }
+        let longest = v
+            .lines()
+            .map(|line| line.matches("(encode ").count())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            longest <= DATA_CHUNK_BYTES,
+            "the longest `::` chain holds {longest} bytes; more than {DATA_CHUNK_BYTES} is \
+             not known to fit a default `coqc` stack"
+        );
+        assert_eq!(
+            v.matches("(encode ").count(),
+            65_536,
+            "every byte of the segment is emitted once"
+        );
+
+        let Some(coqc) = find_coqc() else {
+            eprintln!(
+                "skipped: coqc not found (set COQC or put coqc on PATH). \
+                 A 64 KiB data segment was translated; type-checking it under \
+                 the default stack was not run."
+            );
+            return;
+        };
+        let work = compile_stub(&coqc, module_name);
+        let v_path = work.join(format!("{module_name}.v"));
+        std::fs::write(&v_path, &v).expect("write the .v");
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "ulimit -s {DEFAULT_STACK_KIB} && exec \"$0\" -Q \"$1/wasm\" Wasm \
+                 -Q \"$1/wasm_verifier\" WasmVerifier \"$2\""
+            ))
+            .arg(&coqc)
+            .arg(&work)
+            .arg(&v_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn sh for {coqc}: {e}"));
+        assert!(
+            output.status.success(),
+            "coqc rejected a 64 KiB data segment under a {DEFAULT_STACK_KIB} KiB stack:\n{}{}\n\
+             work dir kept for inspection: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            work.display()
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A module named `List` with a function named `app` keeps its long data
+    /// segment readable.
+    ///
+    /// Inside `List.v` the emitted `Definition app : module_func` is itself
+    /// `List.app`, and it comes before the module record. Joining the chains
+    /// with `List.app` therefore applied a `module_func` to two lists, and
+    /// `coqc` refused the file. The chains are joined by a name no emitted
+    /// definition can take.
+    #[test]
+    fn a_split_data_segment_is_not_captured_by_a_function_named_app() {
+        let module_name = "List";
+        let wat = data_segment_wat(2 * DATA_CHUNK_BYTES)
+            .replace("(func (export \"f\")", "(func $app (export \"app\")");
+        let v = translate_wat(module_name, &wat);
+        assert!(
+            v.contains("Definition app : module_func"),
+            "the fixture's function is emitted as `app`"
+        );
+        assert!(
+            v.contains("Init.Datatypes.app (") && !v.contains("List.app"),
+            "the chains are joined by a name this file's own `app` cannot capture"
+        );
+        let Some(coqc) = find_coqc() else {
+            eprintln!(
+                "skipped: coqc not found (set COQC or put coqc on PATH). \
+                 A module `List` with a function `app` and a split data segment was \
+                 translated; type-checking it was not run."
+            );
+            return;
+        };
+        let work = compile_stub(&coqc, module_name);
+        let v_path = work.join(format!("{module_name}.v"));
+        std::fs::write(&v_path, &v).expect("write the .v");
+        let output = Command::new(&coqc)
+            .arg("-Q")
+            .arg(work.join("wasm"))
+            .arg("Wasm")
+            .arg("-Q")
+            .arg(work.join("wasm_verifier"))
+            .arg("WasmVerifier")
+            .arg(&v_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn {coqc}: {e}"));
+        assert!(
+            output.status.success(),
+            "coqc rejected module `List` with a function `app` and a split data segment:\n{}{}\n\
+             work dir kept for inspection: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            work.display()
+        );
         let _ = std::fs::remove_dir_all(&work);
     }
 
