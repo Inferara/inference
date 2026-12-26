@@ -27,7 +27,9 @@
 //! adding a spec never renames a function. Only the curated prelude list is
 //! escaped: the other names `List`, `String`, `BinNat` and `ZArith` bring in
 //! (`length`, `app`, `N`) are not, since nothing the emitter writes after a
-//! function spells one.
+//! function spells one bare: the one it does use, the list append that joins
+//! the chains of a long data segment, is written `Init.Datatypes.app`, which
+//! neither a function named `app` nor a module named `List` can capture.
 //!
 //! A module name is the artifact's identity, so it is rejected rather than
 //! renamed: when it is a keyword or a curated prelude name
