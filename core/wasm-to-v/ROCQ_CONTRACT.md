@@ -9,7 +9,7 @@ that consumes the generated `.v` files.
 
 The consumer is wasm-verifier (a private Inferara repository; this
 document is the authoritative, in-repo statement of the contract —
-verified against wasm-verifier commit `ba405bf`, and the vendored
+verified against wasm-verifier commit `ac08f27`, and the vendored
 signature stub in `rocq-stub/` type-checks the emittable subset of it
 locally), built on **vanilla WasmCert-Coq v2.2.0** at commit `0fd83fa`
 — not the `WasmCert-Coq-Essence` fork this crate previously targeted.
@@ -80,26 +80,25 @@ collapsed:
    other raw byte may be spliced into or rewritten in the proof companion.
 
 Inference pins the independent companions, manifest, discharger, and Docker
-adapters at wasm-verifier `ba405bf6b8444be6394fcce49a61bd52acb09754`. That
-revision certifies the first ten cases: twenty-three proved endpoints and the
-false fixture's refuted one. It holds [the 128-bit vocabulary](#the-128-bit-vocabulary),
-its discharge lemmas and the specifications of the four synthesized 128-bit
-routines, and `wide-fast-path` is the first selected case whose obligations
-are over 128-bit integers. A case reaches the pinned revision through an
-A -> B -> C round, as `linked-extern`, `overflow`, `unique-blocks`,
-`unique-reach` and `wide-fast-path` did: this repository publishes the
-artifact first (A), the verifier proves it against those exact bytes and
-admits it to its manifest (B), and the pin move to that revision is the C that
-lets the configured lane require the case and pass it. A change to the bytes
-of a selected artifact takes the same round again: `spec_wide_fast_path.v`
-holds the whole body of `__inf_divmod128_u`, so changing that routine is such
-a change. `scalar-adapters` is at the A of its round. The request, the receipt
-validator and the lane's success marker already require eleven cases and
-twenty-five proved endpoints, and the pinned revision has no companion for
-`spec_adapter_discharge.v`, so the configured lane fails closed until the pin
-names a revision that proves it. Absence of the configured executable
-is reported as `Selected-artifact dischargeability: SKIPPED`, never as proof
-success.
+adapters at wasm-verifier `ac08f2752b352966e659e5ffd0c58d085adc24cf`. That
+revision certifies all eleven cases: twenty-five proved endpoints and the false
+fixture's refuted one. It holds [the 128-bit vocabulary](#the-128-bit-vocabulary),
+its discharge lemmas, the specifications of the four synthesized 128-bit
+routines, and in `theories/SpecAdapter.v` the one lemma that covers every
+[scalar adapter](#scalar-adapters). `wide-fast-path` is the first selected case
+whose obligations are over 128-bit integers, and `scalar-adapters` the first
+whose obligations apply an adapter. A case reaches the pinned revision through
+an A -> B -> C round, as `linked-extern`, `overflow`, `unique-blocks`,
+`unique-reach`, `wide-fast-path` and `scalar-adapters` did: this repository
+publishes the artifact first (A), the verifier proves it against those exact
+bytes and admits it to its manifest (B), and the pin move to that revision is
+the C that lets the configured lane require the case and pass it. A change to
+the bytes of a selected artifact takes the same round again:
+`spec_wide_fast_path.v` holds the whole body of `__inf_divmod128_u`, so
+changing that routine is such a change, and `spec_adapter_discharge.v` holds
+seven adapter bodies, so changing the shape of an adapter is another. Absence
+of the configured executable is reported as
+`Selected-artifact dischargeability: SKIPPED`, never as proof success.
 
 The initial ordered floor is exact:
 
@@ -165,8 +164,9 @@ that takes or returns a struct, an array or a 128-bit integer. Its module holds
 one of each kind: five that read one leaf each of one function's struct result
 and differ only in the last load, one that returns a scalar result, and one for
 a function that returns nothing. Between them their stores write a leaf of every
-width. A companion that compares these bodies with a model of the adapter holds
-the two repositories to one instruction sequence.
+width. Its companion proves each of these bodies equal to the one the verifier's
+model of an adapter gives, which holds the two repositories to one instruction
+sequence.
 
 Phase A's export accepts a new empty absolute exchange directory, freshly
 generates the eleven artifacts in the order above, requires byte identity with
@@ -243,8 +243,7 @@ for clean B rather than consuming A's stale request. C pins B and only then
 enables live fresh-output discharge through B's single-case adapter. Adding a
 selected artifact re-enters that sequence at A, and until its own C
 `wasm-verifier-pin.txt` still names the previous B and the live lane cannot
-pass. `scalar-adapters` is such an A; every other case in the table above has
-completed its round.
+pass. Every case in the table above has completed its round.
 
 ## Required Rocq context
 

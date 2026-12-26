@@ -151,7 +151,7 @@ mod tests {
     use super::Pin;
     use std::path::Path;
 
-    const VERIFIER_B: &str = "ba405bf6b8444be6394fcce49a61bd52acb09754";
+    const VERIFIER_B: &str = "ac08f2752b352966e659e5ffd0c58d085adc24cf";
     const PROTECTED_CHECKOUT: &str = "actions/checkout@1d96c772d19495a3b5c517cd2bc0cb401ea0529f";
     const SUCCESS_LINE: &str = "rocq-discharge: result=pass cases=11 proved=25 refuted=1";
 
