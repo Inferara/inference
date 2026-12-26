@@ -1131,6 +1131,10 @@ impl TypeChecker {
                     (def_data.location, def_data.kind.clone())
                 };
                 if let Def::Constant { ty, value, .. } = &kind {
+                    // A constant's declared type is held to the rules a `let`'s
+                    // is: an array type of length zero, or of a length that is
+                    // no literal, is refused here and not left for the value.
+                    self.validate_type(ctx.arena(), *ty, &[]);
                     let const_type = self
                         .symbol_table
                         .resolve_custom_type(TypeInfo::from_type_id(ctx.arena(), *ty));
@@ -2287,6 +2291,8 @@ impl TypeChecker {
                 } = &arena[cdi].kind
                 {
                     let const_name = arena[*name].name.clone();
+                    let tp = self.current_type_params.clone();
+                    self.validate_type(arena, *ty, &tp);
                     let constant_type = self
                         .symbol_table
                         .resolve_custom_type(TypeInfo::from_type_id(arena, *ty));
