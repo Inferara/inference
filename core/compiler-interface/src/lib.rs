@@ -1451,7 +1451,7 @@ impl MemoryLayout {
             pages: self.pages,
         };
         let stack_size = if self.stack_requested {
-            if u64::from(self.stack_size) + data_bytes > memory_bytes {
+            if u64::from(self.stack_size).saturating_add(data_bytes) > memory_bytes {
                 return Err(refused(self.stack_size));
             }
             self.stack_size
@@ -1500,7 +1500,7 @@ impl MemoryLayout {
         } else {
             needed.max(u64::from(self.stack_size))
         };
-        let pages_needed = (stack + data_bytes).div_ceil(page);
+        let pages_needed = stack.saturating_add(data_bytes).div_ceil(page);
         let pages = u32::try_from(pages_needed.max(u64::from(self.pages))).ok()?;
         let request = MemoryRequest {
             pages: (pages > self.pages).then_some(pages),
