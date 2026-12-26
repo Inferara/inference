@@ -119,6 +119,7 @@
 //! [`CodegenError::HspecTreeTooDeep`](crate::errors::CodegenError::HspecTreeTooDeep)
 //! naming the offending specification and function.
 
+pub(crate) mod adapter;
 mod claim;
 mod diag;
 mod overflow_reach;
@@ -138,6 +139,7 @@ use rustc_hash::FxHashMap;
 
 use crate::EmittableFunctions;
 
+use adapter::{AdapterDemand, SpecTranslation};
 use claim::Claim;
 pub(crate) use diag::HassertDiagnostic;
 use diag::PCode;
@@ -245,7 +247,8 @@ impl CalleeIndex {
 /// Translates every specification free function into its obligation.
 ///
 /// Returns the obligations grouped by folded specification name in source order,
-/// paired with every `P0xx` diagnostic raised. A specification function that
+/// every `P0xx` diagnostic raised, and the scalar adapters the obligations need,
+/// which are none while a call that would need one is refused. A specification function that
 /// raised any diagnostic contributes no obligation (its partial tree would be
 /// unsound), and one that translated cleanly to the vacuous `HA_true`
 /// contributes none either (it raises `P010` instead). The pass itself keeps
@@ -265,7 +268,7 @@ pub(crate) fn translate_spec_fns<'a>(
     buckets: &EmittableFunctions,
     reach_plans: &reach::ReachPlans<'a>,
     default_arith_mode: ArithMode,
-) -> (HSpecMap, Vec<HassertDiagnostic>) {
+) -> SpecTranslation {
     let arena = ctx.arena();
     let callee = CalleeIndex::build(arena, buckets);
     let externs = ctx.extern_index();
@@ -326,7 +329,11 @@ pub(crate) fn translate_spec_fns<'a>(
         }
     }
 
-    (map, diagnostics)
+    SpecTranslation {
+        hspecs: map,
+        diagnostics,
+        adapters: AdapterDemand::default(),
+    }
 }
 
 /// The wire kind of one obligation: [`SpecKind::Forall`] for a universal

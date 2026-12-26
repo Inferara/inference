@@ -865,8 +865,14 @@ pub(crate) fn align_to_frame(size: u32) -> u32 {
 /// - 8 bytes: align=3 (2^3 = 8)
 #[must_use = "returns the WASM store instruction"]
 pub(crate) fn store_instruction(elem_type: &TypeInfoKind) -> Instruction<'static> {
+    store_instruction_at(elem_type, 0)
+}
+
+/// [`store_instruction`] at `offset` bytes past the address on the stack.
+#[must_use = "returns the WASM store instruction"]
+pub(crate) fn store_instruction_at(elem_type: &TypeInfoKind, offset: u32) -> Instruction<'static> {
     let memarg = MemArg {
-        offset: 0,
+        offset: u64::from(offset),
         align: natural_alignment(elem_type),
         memory_index: MEMORY_INDEX,
     };
@@ -907,8 +913,14 @@ pub(crate) fn store_instruction(elem_type: &TypeInfoKind) -> Instruction<'static
 /// - Unsigned types (`u8`, `u16`, `bool`): `i32.load8_u`, `i32.load16_u` (zero-extending)
 #[must_use = "returns the WASM load instruction"]
 pub(crate) fn load_instruction(elem_type: &TypeInfoKind) -> Instruction<'static> {
+    load_instruction_at(elem_type, 0)
+}
+
+/// [`load_instruction`] at `offset` bytes past the address on the stack.
+#[must_use = "returns the WASM load instruction"]
+pub(crate) fn load_instruction_at(elem_type: &TypeInfoKind, offset: u32) -> Instruction<'static> {
     let memarg = MemArg {
-        offset: 0,
+        offset: u64::from(offset),
         align: natural_alignment(elem_type),
         memory_index: MEMORY_INDEX,
     };
@@ -1398,14 +1410,24 @@ pub(crate) fn emit_stack_prologue(
         "emit_stack_prologue called with zero-size frame; there is nothing to zero-initialize"
     );
     cov_mark::hit!(wasm_codegen_emit_stack_prologue);
-    #[allow(clippy::cast_possible_wrap)]
-    let frame_size = layout.total_size as i32;
-    func.instruction(&Instruction::GlobalGet(STACK_POINTER_GLOBAL));
-    func.instruction(&Instruction::I32Const(frame_size));
-    func.instruction(&Instruction::I32Sub);
-    func.instruction(&Instruction::LocalTee(layout.frame_ptr_local));
-    func.instruction(&Instruction::GlobalSet(STACK_POINTER_GLOBAL));
+    emit_frame_allocation(func, layout.frame_ptr_local, layout.total_size);
     emit_frame_zero_fill(func, layout.frame_ptr_local, layout.total_size, region);
+}
+
+/// Takes `frame_size` bytes off the stack and leaves the frame's address in the
+/// local `frame_ptr` and in `__stack_pointer`: [`emit_stack_prologue`] without
+/// its zero fill.
+///
+/// It touches no memory, so it does not trap on overflow. A caller that skips
+/// the fill answers for the frame fitting the stack, and for reading no byte of
+/// it before writing it.
+pub(crate) fn emit_frame_allocation(func: &mut Function, frame_ptr: u32, frame_size: u32) {
+    func.instruction(&Instruction::GlobalGet(STACK_POINTER_GLOBAL));
+    #[allow(clippy::cast_possible_wrap)]
+    func.instruction(&Instruction::I32Const(frame_size as i32));
+    func.instruction(&Instruction::I32Sub);
+    func.instruction(&Instruction::LocalTee(frame_ptr));
+    func.instruction(&Instruction::GlobalSet(STACK_POINTER_GLOBAL));
 }
 
 /// Zero-fills `total_size` bytes starting at the frame pointer.
@@ -1915,10 +1937,15 @@ pub(crate) fn emit_ptr_offset_addr(func: &mut Function, base_ptr_local: u32, byt
 /// ```
 pub(crate) fn emit_stack_epilogue(func: &mut Function, layout: &FrameLayout) {
     cov_mark::hit!(wasm_codegen_emit_stack_epilogue);
+    emit_frame_release(func, layout.frame_ptr_local, layout.total_size);
+}
+
+/// Gives back the `frame_size` bytes [`emit_frame_allocation`] took for the frame
+/// whose address the local `frame_ptr` holds.
+pub(crate) fn emit_frame_release(func: &mut Function, frame_ptr: u32, frame_size: u32) {
+    func.instruction(&Instruction::LocalGet(frame_ptr));
     #[allow(clippy::cast_possible_wrap)]
-    let frame_size = layout.total_size as i32;
-    func.instruction(&Instruction::LocalGet(layout.frame_ptr_local));
-    func.instruction(&Instruction::I32Const(frame_size));
+    func.instruction(&Instruction::I32Const(frame_size as i32));
     func.instruction(&Instruction::I32Add);
     func.instruction(&Instruction::GlobalSet(STACK_POINTER_GLOBAL));
 }

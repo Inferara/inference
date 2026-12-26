@@ -356,7 +356,7 @@ pub(crate) const MAX_UZUMAKI_UNROLL_ELEMENTS: u32 = 65_536;
 /// decoder enforces it, this compiler's own verification step included, so a
 /// choice suffix that would cross it is refused with a diagnostic naming the
 /// specification function rather than emitted as an unparseable module.
-const MAX_WASM_PARAMS: usize = 1000;
+pub(crate) const MAX_WASM_PARAMS: usize = 1000;
 
 /// Recurses through `Array(elem, _)` until it finds the leaf (non-array) scalar type.
 pub(crate) fn leaf_scalar_type(kind: &TypeInfoKind) -> &TypeInfoKind {
@@ -409,7 +409,7 @@ struct ImportEntry {
 /// built in place in a destination slot the caller names, while a 128-bit
 /// result is a scalar the caller reads back from its staging region at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResultClass {
+pub(crate) enum ResultClass {
     /// No result: the empty result list.
     None,
     /// One WebAssembly result of this type.
@@ -423,7 +423,7 @@ enum ResultClass {
 
 impl ResultClass {
     /// Whether the function takes the hidden leading result pointer.
-    fn has_result_pointer(self) -> bool {
+    pub(crate) fn has_result_pointer(self) -> bool {
         matches!(self, ResultClass::WideSret | ResultClass::CompoundSret)
     }
 
