@@ -399,9 +399,10 @@ mod type_checker_backstops {
         );
     }
 
-    /// A call whose callee is a literal is given no type and no diagnostic, so
-    /// the operator over it reaches code generation with an operand it cannot
-    /// size. Found by fuzzing; the refusal is the callee's own, on either side.
+    /// A call whose callee is a literal is refused by the type checker and has
+    /// no type, so a consumer that ignores that diagnostic hands code
+    /// generation an operator with an operand it cannot size. Found by fuzzing;
+    /// the refusal is the callee's own, on either side.
     #[test]
     fn a_binary_operator_over_an_untyped_operand_is_refused() {
         cov_mark::check_count!(wasm_codegen_untyped_binary_operand_rejected, 4);
@@ -411,7 +412,7 @@ mod type_checker_backstops {
             "let i: i64 = 0() * 0(); return 1;",
             "let i: u128 = 1 - 0(); return 1;",
         ] {
-            super::assert_codegen_rejects_with_analysis(
+            assert_codegen_rejects_ignoring_diagnostics(
                 &format!("pub fn main() -> i32 {{ {body} }}"),
                 "a call whose callee resolves to no lowerable form",
             );

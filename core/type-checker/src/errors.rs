@@ -573,6 +573,13 @@ pub enum TypeCheckError {
     #[error("{location}: call to undefined function `{name}`")]
     UndefinedFunction { name: String, location: Location },
 
+    /// The callee of a call is an expression a call cannot go through: `0()`,
+    /// `(f)()`, `f()()`. `location` is the callee's. The wording does not say
+    /// the callee "is not a function": `(f)()` wraps one, and what is refused
+    /// is the form.
+    #[error("{location}: this expression cannot be called; a call names its function directly, by a name, a `::` path to one, or a method on a value, and not through parentheses or another call's result")]
+    CalleeNotAFunction { location: Location },
+
     #[error("{location}: struct `{name}` is not defined")]
     UndefinedStruct { name: String, location: Location },
 
@@ -1514,6 +1521,7 @@ impl TypeCheckError {
             | TypeCheckError::UnknownType { location, .. }
             | TypeCheckError::UnknownIdentifier { location, .. }
             | TypeCheckError::UndefinedFunction { location, .. }
+            | TypeCheckError::CalleeNotAFunction { location }
             | TypeCheckError::UndefinedStruct { location, .. }
             | TypeCheckError::FieldNotFound { location, .. }
             | TypeCheckError::VariantNotFound { location, .. }
