@@ -2434,7 +2434,7 @@ entries are matched by name, not position.
   declaration. The check is purely lexical (mode-independent) and fires
   in both compile and proof modes, so no Inference-compiled program can
   reach the codegen stage with non-det syntax outside a spec.
-- **P001–P021** (fatal, `core/wasm-codegen/src/hassert/diag.rs`): a
+- **P001–P022** (fatal, `core/wasm-codegen/src/hassert/diag.rs`): a
   specification function that cannot be encoded as an obligation — or
   whose obligation says nothing — aborts code generation
   (`CodegenError::UntranslatableSpec`) rather than silently emitting an
@@ -2464,6 +2464,7 @@ entries are matched by name, not position.
   | P019 | A `let … = @;` inside an `if` arm, an `assume` block or a plain nested block of a `unique` block or of a `unique`-quantified function body. A `unique` scope compares the values drawn directly in it; one drawn deeper is unconstrained on the path that skips it, or simply left out of the comparison |
   | P020 | A `unique` block, or a `unique`-quantified function, that draws no value of its own (empty, asserts only, or drawing only under nested quantifiers): it would claim no more than a plain block, or an `exists` function |
   | P021 | `unique` blocks nested more than three deep, in any kind of body: each level states its block twice, so the obligation doubles per level |
+  | P022 | An `if` read existentially — in an `exists` block, or in an `exists`/`unique`-quantified body — neither branch of which asserts anything (a missing `else` counts as an empty branch). Its payload would be `Hor (nz c) (eqz c)`, which is not `HA_true` and so is not `P010`, yet under the strict reading states only that the condition `c` has a value: discharged without reading the program when `c` is total, and a definedness side condition nobody wrote when it is not. The rule reads the branches, never the totality of `c`. One asserting branch is enough to keep the `if`; an `if` in an `assume` filter of a `forall`/plain body is a hypothesis and is left alone |
 
 - **The reachability pre-scan's no-return rule** (fatal,
   `core/wasm-codegen/src/hassert/reach.rs`): an `exists`/`unique` body
