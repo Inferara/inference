@@ -344,6 +344,23 @@ Within that context, the translator depends on:
   fails against `encode`. Opening `Z_scope` to repair that is not an
   option — it would decide the scope of every unkeyed numeral in the
   module.
+  A segment of at most 4096 bytes is one chain,
+  `(encode b0%Zst) :: … :: nil`, on one line. A longer segment is split
+  into chains of 4096 bytes, the last one shorter, joined to the right by
+  `Init.Datatypes.app` with one chain per line:
+  `Init.Datatypes.app (c0) (Init.Datatypes.app (c1) (c2))`. The two spellings denote the
+  same `list byte`, and the split one reduces to the single chain by
+  computation, so a consumer that needs the bytes as a literal computes
+  `moddata_init` first. The split exists because a `coqc` built on
+  OCaml 4 recurses once per element of a `::` chain on the system stack:
+  under the default 8 MB stack a 16 KiB chain type-checks and a 32 KiB
+  one ends in `Error: Stack overflow.` The append is written by name
+  because `++` means `cat` once mathcomp's `seq` is in scope, and
+  qualified as `Init.Datatypes.app` because a function named `app` is
+  emitted unescaped ahead of the module record: in a module named `List`
+  that definition is itself `List.app` and would capture the shorter
+  spelling. The stub declares nothing for this: the name is the standard
+  library's own.
 - `BI_br_table : list N -> N -> basic_instruction` — the explicit label
   vector **and** the default label. The default is a separate immediate
   in the binary format and never appears in the vector, and a table whose
