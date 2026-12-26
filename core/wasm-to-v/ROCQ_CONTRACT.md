@@ -1331,6 +1331,15 @@ emit. Nothing here relaxes the contract; the accepted surface is the
 same for both, and it is `core/wasm-linker`'s envelope — not this
 translator — that decides which foreign bodies arrive at all.
 
+One merged body is not byte-for-byte the library's. When the linker proves
+an external inside its declared regions only under a bound on a scalar
+argument, it prepends an entry guard to the merged body (`BI_local_get`,
+`BI_const_num`, a signed comparison, and a `BI_if` whose only instruction is
+`BI_unreachable`), and that guard is part of the `Definition` the translator
+emits. `rustlib::sum_n` in the fixture below carries one, `n <= 0`, because
+the fixture declares its pointer as a bare `i32`. An obligation about a
+guarded body is about the guarded function, the one that ships.
+
 The gap is worth stating because it is the only reason the accepted
 surface is more than a description of one emitter's output.
 `tests/test_data/wasmlib/rustlib.wasm`, a committed

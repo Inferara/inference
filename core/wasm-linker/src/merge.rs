@@ -86,12 +86,13 @@ use wasm_encoder::{
 };
 
 use crate::closure;
+use crate::containment::EntryGuard;
 use crate::func_list::FuncList;
 use crate::parse::{
     DataOffset, DataSegment, DataSegmentKind, FuncSig, GlobalDef, GlobalInit, ParsedModule,
     STACK_POINTER_EXPORT, StackPointer, TypeEntry,
 };
-use crate::rewrite::{BodyOrigin, IndexMap, call_edges, reencode_body};
+use crate::rewrite::{BodyOrigin, IndexMap, call_edges, reencode_body, reencode_body_guarded};
 use crate::routine::{Routine, RoutineCopies};
 use crate::stack_budget::{self, StackRefusal};
 use crate::tier::{self, Tier, WriteContract};
@@ -302,6 +303,7 @@ fn resolve_contract<'a>(
         Some(contract) => WriteContract::Declared {
             mut_params: &contract.mut_params,
             param_names: &contract.param_names,
+            param_regions: &contract.param_regions,
         },
         None => WriteContract::Unmentioned,
     }
@@ -642,6 +644,14 @@ struct Plan {
     /// A recognized stack pointer is the exception: it maps to
     /// [`Self::stack_pointer`], and is missing here when that is `None`.
     external_global_remap: Vec<BTreeMap<u32, u32>>,
+    /// The entry guard each guarded closure root must carry, keyed like
+    /// `merged_index` on `(external index, source function index)`. A root
+    /// absent from the map is emitted as its library shipped it.
+    ///
+    /// The guard is the condition the containment proof of that root's closure
+    /// rests on. One body satisfying several imports carries the conjunction of
+    /// their guards, so each import's proof holds on entry.
+    entry_guards: BTreeMap<(usize, u32), EntryGuard>,
     /// The one stack pointer of the output, by its output global index, when a
     /// merged closure has a frame. `None` when none has, and then the program's
     /// own pointer, if any, is a global like the others.
@@ -841,6 +851,13 @@ impl Plan {
         // contributed once, as a unit, if any of them are touched.
         let mut external_contributes_globals = vec![false; externals.len()];
 
+        // The containment entry guard of each guarded root, and the imports it
+        // was found for, which the warning names.
+        let mut entry_guards: BTreeMap<(usize, u32), EntryGuard> = BTreeMap::new();
+        let mut guarded_imports: Vec<(usize, u32, String, String)> = Vec::new();
+        // Every satisfied import with the functions of its closure, to find
+        // the ones that call into a body guarded for another import.
+        let mut import_closures: Vec<(usize, u32, String, String, Vec<u32>)> = Vec::new();
         // The `(module, field)` of every import whose closure has a frame on the
         // stack, against the address its module's stack pointer starts at.
         // Ordered, so nothing decided from it depends on the import order.
@@ -890,9 +907,27 @@ impl Plan {
             // holds a Tier-B closure to the import's declared write set.
             let contract = resolve_contract(contracts, logical_module, field);
             let admission = tier::classify(external, &cl, root, logical_module, field, &contract)?;
-            if admission.tier == Tier::B && !tier_b_fields.contains(field) {
+            // Only an import no declaration governs is admitted on derivation
+            // alone; a declared one was held to containment above, so the
+            // unbounded-reach warning does not apply to it.
+            if admission.tier == Tier::B
+                && matches!(contract, WriteContract::Unchecked)
+                && !tier_b_fields.contains(field)
+            {
                 tier_b_fields.push(field.clone());
             }
+            if !admission.guard.is_empty() {
+                let slot = entry_guards.entry((ext_idx, root)).or_default();
+                *slot = slot.intersect(&admission.guard);
+            }
+            guarded_imports.push((ext_idx, root, logical_module.clone(), field.clone()));
+            import_closures.push((
+                ext_idx,
+                root,
+                logical_module.clone(),
+                field.clone(),
+                cl.local_func_indices.clone(),
+            ));
             if admission.uses_stack
                 && let Some(pointer) = external.stack_pointer()
             {
@@ -997,11 +1032,9 @@ impl Plan {
                 // distinct sources can still sanitize to one Rocq identifier,
                 // and its index suffix remains the final disambiguator there.
                 let name = match routine {
-                    Some(routine) => Some(routines.append(
-                        routine,
-                        out_func_idx,
-                        &external.logical_module,
-                    )),
+                    Some(routine) => {
+                        Some(routines.append(routine, out_func_idx, &external.logical_module))
+                    }
                     None => external.func_name(src_func).map(|name| {
                         inference_fn_key::merged_name::callee(&external.logical_module, name)
                     }),
@@ -1121,7 +1154,9 @@ impl Plan {
         // even though code generation cannot give one of the program's own
         // functions a `::`-joined name.
         let output_names: BTreeMap<u32, &str> =
-            name_section_entries(main, main_local_base, &merged).into_iter().collect();
+            name_section_entries(main, main_local_base, &merged)
+                .into_iter()
+                .collect();
         let carried: BTreeSet<&str> = output_names.values().copied().collect();
         let mut hspecs = main.hspecs.clone();
         let mut contested_root_aliases: BTreeMap<String, u32> = BTreeMap::new();
@@ -1162,13 +1197,8 @@ impl Plan {
                 policy_warnings.extend(external_spec_warning(externals, &merged_index));
             }
             ExternalSpecPolicy::Adopt => {
-                let adopted = adopt_external_specs(
-                    main,
-                    externals,
-                    &output_names,
-                    &merged_index,
-                    &carried,
-                )?;
+                let adopted =
+                    adopt_external_specs(main, externals, &output_names, &merged_index, &carried)?;
                 if !adopted.specs.is_empty() {
                     let map = hspecs.get_or_insert_with(inference_hassert::HSpecMap::default);
                     for (key, entries) in adopted.specs {
@@ -1258,6 +1288,61 @@ impl Plan {
         // reports on is computed.
         tier_b_fields.sort();
 
+        // One warning per guarded import, sorted by module and field, each
+        // stating the guard its body ends up carrying.
+        guarded_imports.sort_by(|a, b| (&a.2, &a.3).cmp(&(&b.2, &b.3)));
+        guarded_imports.dedup();
+        //
+        // Every import of a guarded body is named, including one whose own
+        // proof needed no guard: the body it resolves to carries the other
+        // import's all the same.
+        let names_of = |module: &str, field: &str| {
+            contracts
+                .and_then(|list| list.iter().find(|c| c.module == module && c.field == field))
+                .map(|c| c.param_names.clone())
+                .unwrap_or_default()
+        };
+        let mut guard_warnings: Vec<LinkWarning> = guarded_imports
+            .iter()
+            .filter_map(|(ext_idx, root, module, field)| {
+                let conditions = entry_guards.get(&(*ext_idx, *root))?.params.clone();
+                Some(LinkWarning::ContainmentGuardInserted {
+                    module: module.clone(),
+                    field: field.clone(),
+                    conditions,
+                    param_names: names_of(module, field),
+                })
+            })
+            .collect();
+        // Then one per import whose closure calls a body guarded for another
+        // import: its own proof needed no such condition, and it meets the
+        // guard anyway. The guarded body is named by the least of its imports.
+        import_closures.sort_by(|a, b| (&a.2, &a.3).cmp(&(&b.2, &b.3)));
+        import_closures.dedup();
+        for (ext_idx, root, module, field, funcs) in &import_closures {
+            for (&(guarded_ext, guarded_root), guard) in &entry_guards {
+                if guarded_ext != *ext_idx
+                    || guarded_root == *root
+                    || !funcs.contains(&guarded_root)
+                {
+                    continue;
+                }
+                let Some((_, _, through_module, through)) = guarded_imports
+                    .iter()
+                    .find(|g| g.0 == guarded_ext && g.1 == guarded_root)
+                else {
+                    continue;
+                };
+                guard_warnings.push(LinkWarning::ContainmentGuardReached {
+                    module: module.clone(),
+                    field: field.clone(),
+                    through: through.clone(),
+                    conditions: guard.params.clone(),
+                    param_names: names_of(through_module, through),
+                });
+            }
+        }
+
         Ok(Plan {
             out_types,
             main_type_remap,
@@ -1273,11 +1358,13 @@ impl Plan {
             external_type_remap,
             out_globals,
             external_global_remap,
+            entry_guards,
             stack_pointer,
-            // Fixed order: Tier-B, then the maximum override, then the
-            // verification policy's warnings.
+            // Fixed order: Tier-B, then the containment guards, then the
+            // maximum override, then the verification policy's warnings.
             warnings: unbounded_reach_warning(&tier_b_fields, reconciled_memory.as_ref())
                 .into_iter()
+                .chain(guard_warnings)
                 .chain(maximum_override)
                 .chain(policy_warnings)
                 .collect(),
@@ -1395,7 +1482,10 @@ impl Plan {
         // the name to something of its own, and two exports cannot share one.
         let added_pointer = self.stack_pointer.filter(|pointer| {
             pointer.index as usize >= main.globals.len()
-                && main.exports.iter().all(|export| export.name != STACK_POINTER_EXPORT)
+                && main
+                    .exports
+                    .iter()
+                    .all(|export| export.name != STACK_POINTER_EXPORT)
         });
         if !main.exports.is_empty() || added_pointer.is_some() {
             let mut exports = ExportSection::new();
@@ -1435,7 +1525,8 @@ impl Plan {
                         m.source_func_idx
                     ))
                 })?;
-            let body = self.reencode_external_body(m.external_idx, &local.body)?;
+            let guard = self.entry_guards.get(&(m.external_idx, m.source_func_idx));
+            let body = self.reencode_external_body(m.external_idx, &local.body, guard)?;
             code.function(&body);
         }
         module.section(&code);
@@ -2019,12 +2110,41 @@ impl Plan {
         // With nothing guarded anywhere, or nothing to walk from, no walk can
         // reach a trap. The merged call graph is built below only when one is
         // going to run.
-        if guards.all.is_empty() || roots.is_empty() {
+        // The bodies the merge itself guarded on entry for containment trap
+        // too, and no input's `inference.checked` section lists them: the
+        // guard was added here.
+        let mut contained: BTreeMap<u32, usize> = BTreeMap::new();
+        for &(ext_idx, source) in self.entry_guards.keys() {
+            if let Some(&out) = self.merged_index.get(&(ext_idx, source)) {
+                contained.insert(out, ext_idx);
+            }
+        }
+        if (guards.all.is_empty() && contained.is_empty()) || roots.is_empty() {
             return Ok(());
         }
         let graph = self.merged_call_graph(main, externals)?;
         for root in roots {
-            let hit = match graph.reachable_from(root.index) {
+            let reached = graph.reachable_from(root.index);
+            let hit = match &reached {
+                Some(set) => contained.iter().find(|(idx, _)| set.contains(idx)),
+                None => contained.iter().next(),
+            };
+            if let Some((&idx, &ext_idx)) = hit {
+                let guarded_function = self
+                    .func_name_entries(main)
+                    .into_iter()
+                    .find(|(entry_idx, _)| *entry_idx == idx)
+                    .map_or_else(
+                        || format!("the unnamed function at index {idx}"),
+                        |(_, name)| format!("`{name}`"),
+                    );
+                return Err(LinkError::ContainmentGuardUnderReachabilitySpec {
+                    spec_function: root.symbol,
+                    guarded_function,
+                    external: externals[ext_idx].logical_module.clone(),
+                });
+            }
+            let hit = match &reached {
                 Some(set) => guards.all.keys().find(|idx| set.contains(idx)).copied(),
                 None => guards.all.keys().next().copied(),
             };
@@ -2273,6 +2393,7 @@ impl Plan {
         &self,
         external_idx: usize,
         body: &[u8],
+        guard: Option<&EntryGuard>,
     ) -> Result<Function, LinkError> {
         // As in `reencode_main_body`, a missing function-index mapping is
         // captured and surfaced after re-encoding rather than panicking.
@@ -2309,7 +2430,9 @@ impl Plan {
             ty: &ty,
             global: &global,
         };
-        let function = reencode_body(body, &map, BodyOrigin::External)?;
+        let no_guard = EntryGuard::default();
+        let function =
+            reencode_body_guarded(body, &map, BodyOrigin::External, guard.unwrap_or(&no_guard))?;
         if let Some(e) = func_err.into_inner() {
             return Err(e);
         }
@@ -5070,15 +5193,27 @@ mod tests {
             (None, None, vec![]),
             (None, Some(Opaque), vec![(2, external(true))]),
             (None, Some(Exact(vec![1])), vec![(1, external(false))]),
-            (Some(Exact(vec![1])), Some(Opaque), vec![(0, program(false)), (2, external(true))]),
+            (
+                Some(Exact(vec![1])),
+                Some(Opaque),
+                vec![(0, program(false)), (2, external(true))],
+            ),
             (
                 Some(Exact(vec![2])),
                 Some(Exact(vec![0, 1])),
                 vec![(1, program(false)), (2, external(false))],
             ),
             (Some(Opaque), None, vec![(0, program(true))]),
-            (Some(Opaque), Some(Exact(vec![0])), vec![(0, program(true)), (2, external(false))]),
-            (Some(Opaque), Some(Exact(vec![1])), vec![(0, program(true)), (1, external(false))]),
+            (
+                Some(Opaque),
+                Some(Exact(vec![0])),
+                vec![(0, program(true)), (2, external(false))],
+            ),
+            (
+                Some(Opaque),
+                Some(Exact(vec![1])),
+                vec![(0, program(true)), (1, external(false))],
+            ),
             (
                 Some(Opaque),
                 Some(Opaque),

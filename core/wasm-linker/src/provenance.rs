@@ -54,7 +54,7 @@
 //! only the closure's own stack frames have a known size to compare the distance
 //! with; see "Stack frames" below.)
 //!
-//! So all of these are admitted, by design:
+//! So all of these pass **this** analysis, by design:
 //!
 //! ```text
 //! store at p + 1048576          ; a constant displacement, unbounded
@@ -76,22 +76,25 @@
 //! why the lattice tracks that and rejects a sum whose two operands may share a
 //! parameter.
 //!
-//! The practical consequence is worth stating plainly, because it is easy to
-//! read the contract above as stronger than it is: **an admitted external can
-//! address anywhere in the shared linear memory.** What limits the damage today
-//! is not this analysis but the end of the memory: an address past everything
-//! the program placed in it is out of bounds and traps. That is an *accidental
-//! backstop*, not a guarantee. It never covered the regions the program itself
-//! occupies — the shadow stack and, when the program declares module constants,
-//! the data region above it (see below) — and it weakens as soon as the memory
-//! is larger than what the program actually uses. The linear memory is
-//! configurable, so a merge that admits a Tier-B closure into more than one
-//! page says so: [`crate::LinkWarning::TierBInMultiPageMemory`].
+//! Derivation alone therefore bounds nothing: a body this module admits can
+//! address anywhere in the shared linear memory. Containment is a separate
+//! proof, [`crate::containment`], which [`crate::tier`] runs on every closure
+//! admitted here whenever the link carries the `external fn` declarations (the
+//! checked mode the compiler always links under). It tracks each address as an
+//! offset range from one declared pointer parameter, holds every access to the
+//! byte size of that parameter's declared type, and rejects each shape in the
+//! list above unless the body itself bounds it. The two analyses are kept
+//! apart on purpose: this one answers *whose* address a value is, with parity
+//! and no magnitudes, and that one answers *how far* from it, with magnitudes
+//! and one root per value.
 //!
-//! Closing the gap needs a numeric/interval domain over addresses (with
-//! occurrence multiplicity, so a repeated parameter cannot fold away) plus
-//! declared pointee sizes for `external fn` parameters, which no channel
-//! currently carries into this crate. Tracked in issue #420.
+//! In the unchecked mode (`contracts: None`) no declaration reaches the
+//! linker, so there are no sizes to hold a body to and only derivation is
+//! proved. What limits the damage there is the end of the memory, an
+//! *accidental backstop* and not a guarantee: it never covered the regions the
+//! program itself occupies, and it weakens as soon as the memory is larger than
+//! what the program uses. A merge that admits a Tier-B closure unchecked into
+//! more than one page says so: [`crate::LinkWarning::TierBInMultiPageMemory`].
 //!
 //! ### The constant region above the stack
 //!
@@ -111,11 +114,11 @@
 //! `mut`, the write-set check — in the checked mode the compiler always links
 //! under — refuses a closure that stores through that parameter.
 //!
-//! That closes the declared path and nothing more. The derivation-not-containment
-//! gap above applies to the region exactly as it applies to the stack: a scalar
-//! `i32` the program passes, or a displacement past a granted buffer, can
-//! address a constant just as it can address a caller's frame, and nothing here
-//! sees the difference. Closing it is the same issue #420.
+//! That closes the declared write path. The undeclared ones, a scalar `i32`
+//! used as an address or a displacement past a granted buffer, are what the
+//! containment proof refuses: a scalar grants no memory and an array or struct
+//! grants exactly its own bytes, so neither can reach a constant, whichever
+//! region the argument happens to live in.
 //!
 //! ## The lattice
 //!
@@ -374,9 +377,10 @@
 //! It bounds which root parameter a store's address *derives from*, and says
 //! nothing about which bytes are written — for exactly the reason the derivation
 //! property says nothing about containment. A store at `p + 1048576` is
-//! attributed to `p` and lands nowhere near what the caller granted. A consumer
-//! that needs "the write stayed inside the region" needs the numeric domain of
-//! issue #420, not this.
+//! attributed to `p` and lands nowhere near what the caller granted. "The write
+//! stayed inside the region" is the claim [`crate::containment`] proves, over
+//! the same closure, and a consumer that needs it must rest on that proof and
+//! not on this set.
 
 use inf_wasmparser::{BinaryReader, BlockType, FunctionBody, Operator};
 
@@ -507,7 +511,7 @@ const MAX_WASM_FUNCTION_LOCALS: usize = 50_000;
 /// rather than risk an abort. The bound is kept well under what the smallest
 /// stack the analysis runs on (a 2 MiB test thread) can hold, so the guard fires
 /// long before a real overflow.
-const MAX_ANALYSIS_DEPTH: usize = 256;
+pub(crate) const MAX_ANALYSIS_DEPTH: usize = 256;
 
 /// Absolute ceiling on a single `loop`'s fixpoint rounds, clamping
 /// [`fixpoint_round_cap`]'s lattice-height bound.
@@ -838,7 +842,20 @@ struct Access {
     /// addresses. No proof reads it; it tells a refused copy between a frame and
     /// the program's memory from any other refused size.
     copies_with: Option<Region>,
+    /// Where the operand is: the index of its operator in the function body,
+    /// and whether it belongs to the source address of a `memory.copy` rather
+    /// than to an operator's first or only address. `None` for the access that
+    /// stands for a body the walk could not follow.
+    site: Option<(usize, bool)>,
 }
+
+/// The memory operands of a closure proven to stay inside its own stack
+/// frames, as `(function index, operator index, is the source of a copy)`.
+///
+/// An operand is here only when every visit the walk made to it was contained
+/// in a frame. [`crate::containment`] reads it: these are the accesses no
+/// `external fn` declaration grants or withholds.
+pub(crate) type FramedSites = std::collections::BTreeSet<(u32, usize, bool)>;
 
 impl Access {
     /// The operand's dependence on the parameters of the function it is in.
@@ -857,6 +874,8 @@ pub(crate) struct Addressing {
     /// nothing asks for the memory's size or changes it, so that the closure
     /// touches none of the program's memory.
     pub stays_in_frames: bool,
+    /// The operands that touch only the closure's own stack frames.
+    pub framed: FramedSites,
 }
 
 /// The flow-sensitive summary of one function, computed *once* with each
@@ -887,6 +906,9 @@ struct FunctionSummary {
     accesses: Vec<Access>,
     /// One entry per direct `call` site, in body order.
     calls: Vec<CallSite>,
+    /// The index of the operator being stepped, which each recorded access
+    /// takes as its site. Meaningful only while the body is walked.
+    cursor: usize,
 }
 
 /// Verifies that every memory access across the whole closure either addresses
@@ -1022,6 +1044,25 @@ pub(crate) fn verify_param_addressing(
     // 4. Set the accesses to the closure's own frames aside, since no caller can
     //    observe them, and attribute every remaining store back to the root's own
     //    parameters.
+    //
+    //    An operand is framed only when every visit to it was contained: one a
+    //    loop reaches with a frame address on one trip and a caller's on
+    //    another stays with the accesses a declaration answers for.
+    let mut framed = FramedSites::new();
+    let mut unframed = FramedSites::new();
+    for (&func_idx, summary) in &summaries {
+        for access in &summary.accesses {
+            let Some((at, copy_source)) = access.site else {
+                continue;
+            };
+            if windows.contains(func_idx, summary.frame, access.region) {
+                framed.insert((func_idx, at, copy_source));
+            } else {
+                unframed.insert((func_idx, at, copy_source));
+            }
+        }
+    }
+    framed.retain(|site| !unframed.contains(site));
     for (&func_idx, summary) in &mut summaries {
         let frame = summary.frame;
         summary
@@ -1045,6 +1086,7 @@ pub(crate) fn verify_param_addressing(
     Ok(Addressing {
         write_set,
         stays_in_frames,
+        framed,
     })
 }
 
@@ -1370,6 +1412,7 @@ fn summarize_function(
             prov: Prov::NotParam,
             region: Region::UNKNOWN,
             copies_with: None,
+            site: None,
         });
     }
     Ok(summary)
@@ -1449,7 +1492,7 @@ pub(crate) fn collect_operators<'a>(
 /// added explicitly. A single malformed group can claim `u32::MAX` locals, so
 /// the running sum is capped against both the WASM cap and the body length
 /// (locals cost ≥ 1 byte each) and rejected early as a clean [`LinkError`].
-fn count_and_cap_locals(
+pub(crate) fn count_and_cap_locals(
     body: &FunctionBody,
     param_count: usize,
     body_len: usize,
@@ -1606,6 +1649,7 @@ impl<'a, 'b> Interp<'a, 'b> {
                 }
                 _ => {
                     if reachable {
+                        self.summary.cursor = i;
                         // Borrow the disjoint fields explicitly so the
                         // straight-line step can record into `summary` while `op`
                         // and the shared fields stay borrowed immutably.
@@ -1922,6 +1966,7 @@ impl<'a, 'b> Interp<'a, 'b> {
                     addr,
                     memarg.offset,
                     access_width(op),
+                    false,
                 );
                 state.stack.push(Value::OPAQUE);
             }
@@ -1946,6 +1991,7 @@ impl<'a, 'b> Interp<'a, 'b> {
                     addr,
                     memarg.offset,
                     access_width(op),
+                    false,
                 );
             }
 
@@ -1969,8 +2015,8 @@ impl<'a, 'b> Interp<'a, 'b> {
                 let width = constant_size(size);
                 pop(state); // value (the fill byte)
                 let dest = pop(state);
-                record_extent(summary, size, dest, width, None);
-                record_address(summary, AccessKind::Store, dest, 0, width);
+                record_extent(summary, size, dest, width, None, false);
+                record_address(summary, AccessKind::Store, dest, 0, width, false);
             }
             MemoryCopy { .. } => {
                 // Stack: [dest, src, size]; both dest and src are addresses and
@@ -1984,10 +2030,10 @@ impl<'a, 'b> Interp<'a, 'b> {
                 let width = constant_size(size);
                 let src = pop(state);
                 let dest = pop(state);
-                record_extent(summary, size, dest, width, Some(src));
-                record_extent(summary, size, src, width, Some(dest));
-                record_address(summary, AccessKind::Store, dest, 0, width);
-                record_address(summary, AccessKind::Load, src, 0, width);
+                record_extent(summary, size, dest, width, Some(src), false);
+                record_extent(summary, size, src, width, Some(dest), true);
+                record_address(summary, AccessKind::Store, dest, 0, width, false);
+                record_address(summary, AccessKind::Load, src, 0, width, true);
             }
             MemoryInit { .. } => {
                 // Stack: [dest, offset, size]; dest is the written address and
@@ -2000,8 +2046,8 @@ impl<'a, 'b> Interp<'a, 'b> {
                 let size = pop(state);
                 pop(state); // offset (into the data segment, not linear memory)
                 let dest = pop(state);
-                record_extent(summary, size, dest, None, None);
-                record_address(summary, AccessKind::Store, dest, 0, None);
+                record_extent(summary, size, dest, None, None, false);
+                record_address(summary, AccessKind::Store, dest, 0, None, false);
             }
 
             // -- memory.size / memory.grow yield page counts, never addresses --
@@ -2314,6 +2360,7 @@ fn record_address(
     addr: Value,
     offset: u64,
     width: Option<u32>,
+    copy_source: bool,
 ) {
     debug_assert!(
         matches!(kind, AccessKind::Load | AccessKind::Store),
@@ -2328,6 +2375,7 @@ fn record_address(
             width,
         },
         copies_with: None,
+        site: Some((summary.cursor, copy_source)),
     });
 }
 
@@ -2343,6 +2391,7 @@ fn record_extent(
     addr: Value,
     width: Option<u32>,
     copies_with: Option<Value>,
+    copy_source: bool,
 ) {
     let region_at = |addr: Value| Region {
         base: addr.exact,
@@ -2354,6 +2403,7 @@ fn record_extent(
         prov: size.prov,
         region: region_at(addr),
         copies_with: copies_with.map(region_at),
+        site: Some((summary.cursor, copy_source)),
     });
 }
 
@@ -2426,7 +2476,7 @@ fn apply_call(sig: Option<&FuncSig>, state: &mut State) {
 
 /// The function signature a type index names, if it is a function type in the
 /// module's type section.
-fn type_sig(module: &ParsedModule, type_index: u32) -> Option<&FuncSig> {
+pub(crate) fn type_sig(module: &ParsedModule, type_index: u32) -> Option<&FuncSig> {
     match module.types.get(type_index as usize)? {
         crate::parse::TypeEntry::Func(sig) => Some(sig),
         crate::parse::TypeEntry::Other => None,

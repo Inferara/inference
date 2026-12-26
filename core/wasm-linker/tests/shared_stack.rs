@@ -473,6 +473,8 @@ fn a_store_into_the_librarys_own_frame_needs_no_mut() {
             field: "f".to_string(),
             mut_params,
             param_names: vec![Some("p".to_string())],
+            // `p` stands for a four-byte array, which the store through it fits.
+            param_regions: vec![Some(4)],
         }]
     };
     let options = LinkOptions::default();
@@ -1040,4 +1042,108 @@ fn nothing_is_measured_when_no_library_uses_the_stack() {
     // business.
     let lib = library("(func (export \"f\") (param i32) (result i32) local.get 0)");
     link(&guarded_program(0), &[("lib", &lib)]).expect("links");
+}
+
+// ---------------------------------------------------------------------------
+// Frames beside a declared region
+// ---------------------------------------------------------------------------
+
+/// A declaration of `lib::f(p)` whose parameter grants `bytes` bytes, or none.
+fn declared_over(bytes: Option<u32>) -> [ImportWriteSet; 1] {
+    [ImportWriteSet {
+        module: "lib".to_string(),
+        field: "f".to_string(),
+        mut_params: vec![0],
+        param_names: vec![Some("p".to_string())],
+        param_regions: vec![bytes],
+    }]
+}
+
+/// `f(p)`: spills to its own frame, then stores four bytes at `p + at`.
+fn frame_then_store_at(at: u32) -> Vec<u8> {
+    library_f(&format!(
+        "(func $f (param i32) (result i32) (local $fp i32)
+           {} local.get $fp i64.const -1 i64.store offset=8
+           local.get 0 i32.const 7 i32.store offset={at}
+           i32.const 0 {})",
+        enter(16),
+        leave(16)
+    ))
+}
+
+#[test]
+fn a_frame_does_not_excuse_a_store_past_the_declared_bytes() {
+    let main = guarded_program(STACK);
+    let options = LinkOptions::default();
+    let link = |lib: &[u8], bytes| {
+        link_with_options(
+            &main,
+            &[("lib", lib)],
+            Some(&declared_over(bytes)),
+            &options,
+        )
+    };
+
+    // The frame store is the library's own business and the store through `p`
+    // fits its eight bytes.
+    link(&frame_then_store_at(4), Some(8)).expect("both stores are accounted for");
+
+    // The same body one element further is outside the declaration, frame or
+    // no frame.
+    let error = link(&frame_then_store_at(8), Some(8)).expect_err("bytes 8..12 of 8");
+    assert!(
+        matches!(&error, LinkError::ExternEscapesDeclaredRegion { field, .. } if field == "f"),
+        "{error:?}"
+    );
+
+    // And a scalar grants nothing, however the body treats its own stack.
+    link(&frame_then_store_at(0), None).expect_err("a scalar parameter grants no memory");
+}
+
+#[test]
+fn a_frame_address_handed_to_a_helper_is_not_held_to_a_declaration() {
+    // `$f` passes its frame to `$fill`, which stores through its parameter.
+    // Seen from `$fill` alone that is a store through an address of unknown
+    // size; it is the frame proof that vouches for it, at every call site.
+    let lib = library_f(&format!(
+        "(func $fill (param i32) local.get 0 i64.const 1 i64.store offset=8)
+         (func $f (param i32) (result i32) (local $fp i32)
+           {} local.get $fp call $fill
+           local.get 0 i32.const 7 i32.store
+           i32.const 0 {})",
+        enter(16),
+        leave(16)
+    ));
+    let main = guarded_program(STACK);
+    link_with_options(
+        &main,
+        &[("lib", &lib)],
+        Some(&declared_over(Some(4))),
+        &LinkOptions::default(),
+    )
+    .expect("the helper's store lies in the caller's frame");
+
+    // Handed the caller's pointer as well, the helper's parameter is a frame
+    // at one call site and the program's memory at the other, which the frame
+    // proof refuses before any declaration is consulted.
+    let lib = library_f(&format!(
+        "(func $fill (param i32) local.get 0 i64.const 1 i64.store offset=8)
+         (func $f (param i32) (result i32) (local $fp i32)
+           {} local.get $fp call $fill
+           local.get 0 call $fill
+           i32.const 0 {})",
+        enter(16),
+        leave(16)
+    ));
+    let error = link_with_options(
+        &main,
+        &[("lib", &lib)],
+        Some(&declared_over(Some(4))),
+        &LinkOptions::default(),
+    )
+    .expect_err("one helper cannot serve a frame and a caller's pointer");
+    assert!(
+        matches!(&error, LinkError::LibraryFrameRefused { .. }),
+        "{error:?}"
+    );
 }

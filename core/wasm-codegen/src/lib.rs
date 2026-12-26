@@ -606,6 +606,27 @@ fn first_host_import(typed_context: &TypedContext) -> Option<ExternOrigin> {
         .find(|origin| origin.kind == ExternKind::Host)
 }
 
+/// The bytes of linear memory an `external fn` parameter of type `ty` grants
+/// the foreign body it is passed to, or `None` for a scalar.
+///
+/// An array or struct argument crosses the boundary as the address of its
+/// storage, which is as large as the type lays out to and no larger. The linker
+/// holds a merged external to that region (its containment analysis), and this
+/// is where the size comes from: the layout computation the caller's own frame
+/// is built with, so the two cannot disagree about how many bytes stand behind
+/// the pointer.
+///
+/// `module_path` is the module path of the file declaring the `external fn`,
+/// the scope its types are written in.
+#[must_use = "the size is what a merged external is held to"]
+pub fn extern_param_pointee_size(
+    typed_context: &TypedContext,
+    module_path: &[String],
+    ty: inference_ast::ids::TypeId,
+) -> Option<u32> {
+    Compiler::param_pointee_size(typed_context.arena(), ty, typed_context, module_path)
+}
+
 /// Refuses a program binding an `external fn` that an imported memory cannot
 /// be built beside.
 ///
