@@ -528,7 +528,11 @@ impl Display for ConstantData {
 /// source; the help names the smallest layout that holds the chain, in both the
 /// manifest's and the command line's spelling, because `infs` forwards the
 /// manifest as flags and the compiler cannot tell which one the build used.
-fn stack_depth_exceeded_message(chain: &StackChain, layout: MemoryLayout) -> String {
+fn stack_depth_exceeded_message(
+    chain: &StackChain,
+    layout: MemoryLayout,
+    data_bytes: u64,
+) -> String {
     let total = chain.total();
     let stack = layout.stack_size();
     let mut lines = vec![format!(
@@ -546,13 +550,50 @@ fn stack_depth_exceeded_message(chain: &StackChain, layout: MemoryLayout) -> Str
         lines.push(format!("note: its frames are {}", join_with_and(&framed)));
     }
     lines.push(format!("note: {}", stack_provenance(layout)));
-    if let Some(request) = layout.request_to_fit(total, u64::from(layout.data_size())) {
+    if let Some(request) = stack_depth_fix(total, layout, data_bytes) {
         lines.push(format!(
             "help: or give the stack the {total} bytes it needs: {}",
             request.as_settings()
         ));
     }
     lines.join("\n")
+}
+
+/// The change to the build's memory request that holds a call chain of
+/// `chain_bytes` beside the program's `data_bytes` of constant data.
+///
+/// The data counted is the program's, not what `layout` has placed: when the
+/// data does not fit the build's memory at all, the layout carries none, and a
+/// suggestion sized for the stack alone would be the one A058 then refuses.
+fn stack_depth_fix(
+    chain_bytes: u32,
+    layout: MemoryLayout,
+    data_bytes: u64,
+) -> Option<MemoryRequest> {
+    layout.request_to_fit(chain_bytes, data_bytes)
+}
+
+/// The change to the build's memory request that holds the program's constant
+/// data beside its stack: the stack the build asked for, or else the one its
+/// deepest call chain needs.
+///
+/// Sized from both needs, so that when the chain is also deeper than the stack
+/// the build has, this and A036's suggestion are one layout, and following it
+/// clears both findings.
+fn static_data_fix(
+    data_bytes: u64,
+    chain_bytes: u32,
+    layout: MemoryLayout,
+) -> Option<MemoryRequest> {
+    let stack_needed = chain_bytes.max(FRAME_ALIGNMENT);
+    // A requested stack is kept, unless the chain needs more than it: then the
+    // chain's need is the stack A036 asks for, and this names the same one.
+    let stack_kept = if layout.is_stack_requested() {
+        layout.stack_size().max(stack_needed)
+    } else {
+        stack_needed
+    };
+    layout.request_to_fit(stack_kept, data_bytes)
 }
 
 /// Where a layout's stack size comes from, as a clause a note can carry.
@@ -592,21 +633,18 @@ fn static_data_exceeds_memory_message(
         format!("note: the constant data is {data}"),
     ];
     let stack_needed = chain_bytes.max(FRAME_ALIGNMENT);
-    let stack_kept = if layout.is_stack_requested() {
-        layout.stack_size()
-    } else {
-        stack_needed
-    };
-    if let Some(request) = layout.request_to_fit(stack_kept, data.total)
+    if let Some(request) = static_data_fix(data.total, chain_bytes, layout)
         && let Some(pages) = request.pages
     {
+        // A stack named here is one the deepest call chain needs beyond the
+        // default: without it the pages alone would trade this finding for
+        // A036's.
+        let stack = request.stack_size.map_or_else(String::new, |stack| {
+            format!(" and give the stack the {stack} bytes the deepest call chain needs")
+        });
         lines.push(format!(
-            "help: raise the memory to {pages} pages: {}",
-            MemoryRequest {
-                stack_size: None,
-                ..request
-            }
-            .as_settings()
+            "help: raise the memory to {pages} pages{stack}: {}",
+            request.as_settings()
         ));
     }
     if layout.is_stack_requested() {
@@ -957,12 +995,15 @@ pub enum AnalysisDiagnostic {
 
     /// The deepest call chain needs more shadow stack than the build's layout
     /// gives it. `layout` is the layout with the program's static data placed,
-    /// so its stack is the one the module declares; `data_bytes` is that data,
-    /// which the help needs to suggest a layout that still holds it.
-    #[error("{message}", message = stack_depth_exceeded_message(.chain, *.layout))]
+    /// so its stack is the one the module declares, or the build's own layout
+    /// when the data does not fit it at all (A058 reports that). `data_bytes`
+    /// is the program's constant data either way, which the help needs to
+    /// suggest a layout that holds the chain and the data together.
+    #[error("{message}", message = stack_depth_exceeded_message(.chain, *.layout, *.data_bytes))]
     StackDepthExceeded {
         chain: StackChain,
         layout: MemoryLayout,
+        data_bytes: u64,
         location: Location,
     },
 
@@ -1233,6 +1274,32 @@ pub enum AnalysisDiagnostic {
 }
 
 impl AnalysisDiagnostic {
+    /// The change to the build's memory request this finding's help names, for
+    /// the two findings that suggest one: A036 and A058. `None` for every other
+    /// finding, and for one of those two when no layout holds the program.
+    ///
+    /// When both fire on one program they return the same request, so applying
+    /// it once clears both.
+    #[must_use = "returns the suggested request without side effects"]
+    pub fn suggested_memory_request(&self) -> Option<MemoryRequest> {
+        match self {
+            AnalysisDiagnostic::StackDepthExceeded {
+                chain,
+                layout,
+                data_bytes,
+                ..
+            } => stack_depth_fix(chain.total(), *layout, *data_bytes),
+            AnalysisDiagnostic::StaticDataExceedsMemory {
+                data,
+                chain_bytes,
+                layout,
+                ..
+            } => static_data_fix(data.total, *chain_bytes, *layout)
+                .filter(|request| request.pages.is_some()),
+            _ => None,
+        }
+    }
+
     /// Returns the source location associated with this error.
     #[must_use = "returns the source location without modifying the error"]
     pub fn location(&self) -> &Location {
@@ -1905,6 +1972,7 @@ mod tests {
             AnalysisDiagnostic::StackDepthExceeded {
                 chain: chain(&[("a", 40_000), ("b", 40_000)]),
                 layout: MemoryLayout::default(),
+                data_bytes: 0,
                 location: test_location(),
             }
             .rule_id(),
@@ -2298,6 +2366,7 @@ mod tests {
         let err = AnalysisDiagnostic::StackDepthExceeded {
             chain: chain(&[("main", 32_768), ("work", 0), ("alloc", 65_536)]),
             layout: MemoryLayout::default(),
+            data_bytes: 0,
             location: test_location(),
         };
         assert_eq!(
@@ -2319,6 +2388,7 @@ mod tests {
         let err = AnalysisDiagnostic::StackDepthExceeded {
             chain: chain(&[("f", 12_288)]),
             layout: placed(None, None, Some(8_192), 0),
+            data_bytes: 0,
             location: test_location(),
         };
         let text = err.to_string();
@@ -2352,6 +2422,7 @@ mod tests {
         let err = AnalysisDiagnostic::StackDepthExceeded {
             chain: chain(&[("g", 64_000)]),
             layout,
+            data_bytes: u64::from(layout.data_size()),
             location: test_location(),
         };
         let text = err.to_string();
@@ -2378,6 +2449,7 @@ mod tests {
         let err = AnalysisDiagnostic::StackDepthExceeded {
             chain: chain(&[("h", 200_000)]),
             layout: placed(Some(2), Some(3), Some(65_536), 0),
+            data_bytes: 0,
             location: test_location(),
         };
         let text = err.to_string();
