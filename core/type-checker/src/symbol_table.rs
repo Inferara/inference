@@ -2279,6 +2279,40 @@ impl SymbolTable {
                     self.scopes[index].symbols.insert(name, Symbol::Struct(info));
                 }
             }
+
+            // A module constant is registered twice before imports bind: as the
+            // scope variable its own file's uses read, and as the symbol an
+            // import or a qualified path reaches. Both carry the declared type,
+            // so both are re-resolved; no body has been inferred yet, so the
+            // only variables a scope holds here are constants (#534).
+            let variable_names: Vec<String> =
+                self.scopes[index].variables.keys().cloned().collect();
+            for name in variable_names {
+                if let Some((id, type_info, mutability)) =
+                    self.scopes[index].variables.get(&name).cloned()
+                {
+                    let type_info = self.resolve_custom_type(type_info);
+                    self.scopes[index]
+                        .variables
+                        .insert(name, (id, type_info, mutability));
+                }
+            }
+            let const_names: Vec<String> = self.scopes[index]
+                .symbols
+                .iter()
+                .filter(|(_, sym)| matches!(sym, Symbol::Constant(_)))
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in const_names {
+                if let Some(Symbol::Constant(mut info)) =
+                    self.scopes[index].lookup_symbol_local(&name).cloned()
+                {
+                    info.type_info = self.resolve_custom_type(std::mem::take(&mut info.type_info));
+                    self.scopes[index]
+                        .symbols
+                        .insert(name, Symbol::Constant(info));
+                }
+            }
         }
         self.current_scope = previous;
     }
@@ -2318,10 +2352,20 @@ impl SymbolTable {
                 else {
                     continue;
                 };
+                let def_scope = *definition_scope_id;
+                // An imported constant is a copy too, with the declared type as
+                // its defining file spelled it (#534).
+                if let Symbol::Constant(info) = symbol.as_mut() {
+                    info.type_info = self.resolve_custom_type_in_scope(
+                        std::mem::take(&mut info.type_info),
+                        def_scope,
+                    );
+                    self.scopes[index].resolved_imports.insert(name, binding);
+                    continue;
+                }
                 let Symbol::Function(sig) = symbol.as_mut() else {
                     continue;
                 };
-                let def_scope = *definition_scope_id;
                 sig.param_types = std::mem::take(&mut sig.param_types)
                     .into_iter()
                     .map(|ti| self.resolve_custom_type_in_scope(ti, def_scope))
