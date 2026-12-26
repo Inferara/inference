@@ -204,15 +204,118 @@ fn an_index_past_the_end_of_a_constant_is_refused() {
     );
 }
 
+/// A literal outside its type's range is analysis rule A022's to report, in an
+/// initializer as in a body (#529), so the evaluator says nothing of its own:
+/// the constant is left without a value and the type check is otherwise clean.
 #[test]
-fn a_literal_that_does_not_fit_its_type_is_refused() {
-    assert_eq!(
-        failure("const X: u8 = 256;"),
-        ConstEvalFailure::LiteralOutOfRange {
-            literal: "256".to_string(),
-            number: NumberType::U8
+fn a_literal_that_does_not_fit_its_type_leaves_the_constant_without_a_value() {
+    let (ctx, errors) = check("const X: u8 = 256;");
+    assert!(errors.is_empty(), "A022 reports this, not the evaluator: {errors:?}");
+    let x = ctx
+        .source_files()
+        .flat_map(|file| file.defs.iter().copied())
+        .find(|&def| ctx.arena().def_name(def) == "X")
+        .expect("X is declared");
+    assert!(ctx.module_const_value(x).is_none());
+}
+
+/// Whether an initializer is a constant expression depends on what is written
+/// in it, not on its values: a call or an `@` in an operand evaluation would
+/// skip is refused all the same, at that operand (#529).
+#[test]
+fn a_call_or_uzumaki_evaluation_would_not_reach_is_still_refused() {
+    let cases = [
+        (
+            "fn g() -> i32 { return 1; }\nconst Z: bool = false && g() > 0;",
+            "a function call",
+            (2, 26),
+        ),
+        (
+            "fn g() -> i32 { return 1; }\nconst Z: bool = true || g() > 0;",
+            "a function call",
+            (2, 25),
+        ),
+        ("const Z: bool = true || @;", "`@`, a non-deterministic value,", (1, 25)),
+        ("const Z: bool = false && @;", "`@`, a non-deterministic value,", (1, 26)),
+    ];
+    for (source, expected, at) in cases {
+        let errs = errors(source);
+        let refusals: Vec<_> = errs
+            .iter()
+            .filter_map(|e| match e {
+                TypeCheckError::NonConstantInitializer {
+                    construct,
+                    location,
+                    ..
+                } => Some((*construct, (location.start_line, location.start_column))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refusals, [(expected, at)], "{source}: {errs:?}");
+    }
+}
+
+/// Changing the value that decides a short circuit does not change whether the
+/// initializer is refused: both spellings are, for the same call.
+#[test]
+fn constness_does_not_change_with_the_value_of_a_literal() {
+    for left in ["false", "true"] {
+        let source =
+            format!("fn g() -> i32 {{ return 1; }}\nconst Z: bool = {left} && g() > 0;");
+        let errs = errors(&source);
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, TypeCheckError::NonConstantInitializer { .. })),
+            "{source}: {errs:?}"
+        );
+    }
+}
+
+/// The same holds for `==` and `!=` between arrays or structs, which no
+/// initializer may hold: the operator is refused whether or not the short
+/// circuit before it lets evaluation reach it, and it is refused once.
+#[test]
+fn a_compound_comparison_is_refused_on_either_side_of_a_short_circuit() {
+    for prelude_and_operand in [
+        ("const A: [i32; 2] = [1, 2];", "A == [1, 2]"),
+        ("const A: [i32; 2] = [1, 2];", "A != [1, 2]"),
+        (
+            "struct P { x: i32; }\nconst A: P = P { x: 1 };",
+            "A == P { x: 1 }",
+        ),
+    ] {
+        let (prelude, operand) = prelude_and_operand;
+        for left in ["false", "true"] {
+            let source = format!("{prelude}\nconst B: bool = {left} && {operand};");
+            let errs = errors(&source);
+            let refusals: Vec<String> = errs
+                .iter()
+                .filter(|e| matches!(e, TypeCheckError::NonConstantInitializer { .. }))
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(refusals.len(), 1, "{source}: {errs:?}");
+            assert!(
+                refusals[0].contains("an operator applied to an array or a struct"),
+                "{source}: {refusals:?}"
+            );
         }
-    );
+    }
+}
+
+/// Every call and `@` in an initializer is reported, each once, in source
+/// order; a call's arguments are not searched, since the call is already not
+/// constant.
+#[test]
+fn each_non_constant_construct_is_reported_once() {
+    let errs = errors("fn g(x: i32) -> i32 { return x; }\nconst Z: i32 = g(g(1)) + g(2);");
+    let columns: Vec<u32> = errs
+        .iter()
+        .filter_map(|e| match e {
+            TypeCheckError::NonConstantInitializer { location, .. } => Some(location.start_column),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(columns, [16, 26], "{errs:?}");
 }
 
 /// `&&` and `||` evaluate their right operand only when the left one does not

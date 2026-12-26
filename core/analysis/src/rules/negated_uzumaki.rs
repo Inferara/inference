@@ -42,12 +42,10 @@ crate::rule! {
     fn check(ctx: &TypedContext) -> Vec<LabeledDiagnostic> {
         let mut errors = Vec::new();
         let arena = ctx.arena();
-        walker::walk_function_bodies(ctx, &mut |stmt_id, walk_ctx| {
+        walker::walk_expression_roots(ctx, &mut |expr_id, walk_ctx| {
             let module_path = walk_ctx.module_path.clone();
-            walker::for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |expr_id| {
-                walker::walk_expr(arena, expr_id, &mut |sub_id| {
-                    check_prefix_unary(arena, &module_path, sub_id, &mut errors);
-                });
+            walker::walk_expr(arena, expr_id, &mut |sub_id| {
+                check_prefix_unary(arena, &module_path, sub_id, &mut errors);
             });
         });
         errors

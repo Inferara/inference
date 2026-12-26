@@ -51,14 +51,55 @@ pub(crate) fn walk_function_bodies(
     }
 }
 
+/// Calls `visitor` with every expression root in the program: each expression
+/// a statement of a function body holds directly (see [`for_each_stmt_expr`]),
+/// and the initializer of every module-scope `const`.
+///
+/// This is the entry point for a rule about an expression form. A module
+/// constant's initializer is an expression context like any other: it is
+/// computed under the same arithmetic a body is, so an index, a literal or an
+/// operator in one means what it would in a body, and a rule that refuses a
+/// form in a body refuses it there too. Going through here, a rule covers
+/// initializers by construction and a new one cannot forget them (#529).
+///
+/// A rule that is about statements or control flow — where a `break` or a
+/// `return` may stand, what an assignment's target is — has no initializer to
+/// look at, and opts out by calling [`walk_function_bodies`] instead.
+///
+/// The [`WalkContext`] of an initializer has both depths at zero and no
+/// non-deterministic block: a module scope is inside no loop and no block.
+/// Roots are visited bodies first, then initializers, each in source order.
+pub(crate) fn walk_expression_roots(
+    typed_context: &TypedContext,
+    visitor: &mut dyn FnMut(ExprId, &WalkContext),
+) {
+    let arena = typed_context.arena();
+    walk_function_bodies(typed_context, &mut |stmt_id, walk_ctx| {
+        for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |expr_id| {
+            visitor(expr_id, walk_ctx);
+        });
+    });
+    let mut walk_ctx = WalkContext {
+        loop_depth: 0,
+        nondet_depth: 0,
+        nondet_block_kind: None,
+        module_path: Vec::new(),
+    };
+    for_each_module_const_initializer(typed_context, &mut |expr_id, module_path| {
+        walk_ctx.module_path.clear();
+        walk_ctx.module_path.extend_from_slice(module_path);
+        visitor(expr_id, &walk_ctx);
+    });
+}
+
 /// Calls `visitor` with the initializer of every module-scope `const` and the
 /// module path of the file it is declared in.
 ///
-/// No function-body walk reaches these, and a rule that checks an expression
-/// form wherever it is written has to visit them too: an initializer is
-/// computed under the same arithmetic a body is, so an annotation or a literal
-/// in one means what it would in a body. A `const` inside a `spec` block is not
-/// visited — A032 rejects it before its initializer could mean anything.
+/// No function-body walk reaches these; [`walk_expression_roots`] is the walk
+/// that visits them beside the bodies, and what an expression rule should use.
+/// This is for a rule that treats an initializer differently from a body
+/// expression. A `const` inside a `spec` block is not visited — A032 rejects
+/// it before its initializer could mean anything.
 pub(crate) fn for_each_module_const_initializer(
     typed_context: &TypedContext,
     visitor: &mut dyn FnMut(ExprId, &[String]),
