@@ -188,7 +188,7 @@ fn arith_mode_inner_clause(found: &TypeInfo) -> &'static str {
         // recorded on the callee of a call, and a call expression's own type is
         // its return type, so nothing an annotation can enclose carries one. The
         // arm is here for totality and says what would be true of one.
-        TypeInfoKind::Function(_) => {
+        TypeInfoKind::Function(_) | TypeInfoKind::FunctionType(..) => {
             "a function value, which is not a number those operators apply to"
         }
         TypeInfoKind::Enum(_, _) => {

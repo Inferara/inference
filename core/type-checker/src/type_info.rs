@@ -274,6 +274,12 @@ pub enum TypeInfoKind {
     QualifiedName(String),
     Qualified(String),
     Function(String),
+    /// A function type written in an annotation, `fn(i32, P) -> bool`: its
+    /// parameter types and its return type (the unit type when none is
+    /// written). Kept as types rather than as the source spelling so the names
+    /// inside resolve to their canonical keys, and `fn(P) -> i32` in one file
+    /// equals `fn(geom::P) -> i32` in another.
+    FunctionType(Vec<TypeInfo>, Box<TypeInfo>),
     /// A struct type: `(bare_name, canonical_key)`. Identity is the canonical key.
     Struct(String, String),
     /// An enum type: `(bare_name, canonical_key)`. Identity is the canonical key.
@@ -301,6 +307,9 @@ impl PartialEq for TypeInfoKind {
             | (TypeInfoKind::Function(a), TypeInfoKind::Function(b))
             | (TypeInfoKind::Spec(a), TypeInfoKind::Spec(b)) => a == b,
             (TypeInfoKind::Array(a, an), TypeInfoKind::Array(b, bn)) => a == b && an == bn,
+            (TypeInfoKind::FunctionType(ap, ar), TypeInfoKind::FunctionType(bp, br)) => {
+                ap == bp && ar == br
+            }
             (TypeInfoKind::Struct(_, a_key), TypeInfoKind::Struct(_, b_key))
             | (TypeInfoKind::Enum(_, a_key), TypeInfoKind::Enum(_, b_key)) => a_key == b_key,
             _ => false,
@@ -325,6 +334,10 @@ impl std::hash::Hash for TypeInfoKind {
             TypeInfoKind::Array(elem, len) => {
                 elem.hash(state);
                 len.hash(state);
+            }
+            TypeInfoKind::FunctionType(params, ret) => {
+                params.hash(state);
+                ret.hash(state);
             }
             TypeInfoKind::Struct(_, key) | TypeInfoKind::Enum(_, key) => key.hash(state),
         }
@@ -355,6 +368,16 @@ impl Display for TypeInfoKind {
             | TypeInfoKind::QualifiedName(ty)
             | TypeInfoKind::Qualified(ty)
             | TypeInfoKind::Function(ty) => write!(f, "{ty}"),
+            TypeInfoKind::FunctionType(params, ret) => {
+                write!(f, "fn(")?;
+                for (index, param) in params.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{param}")?;
+                }
+                write!(f, ") -> {ret}")
+            }
             TypeInfoKind::Generic(ty) => write!(f, "{ty}'"),
         }
     }
@@ -522,13 +545,8 @@ impl TypeInfo {
                 let return_type = ret
                     .map(|r| TypeInfo::from_type_id_with_type_params(arena, r, type_param_names))
                     .unwrap_or_default();
-                let params = param_types
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
                 Self {
-                    kind: TypeInfoKind::Function(format!("fn({params}) -> {return_type}")),
+                    kind: TypeInfoKind::FunctionType(param_types, Box::new(return_type)),
                     type_params: vec![],
                 }
             }
@@ -612,6 +630,13 @@ impl TypeInfo {
                     type_params: vec![],
                 }
             }
+            TypeInfoKind::FunctionType(params, ret) => TypeInfo {
+                kind: TypeInfoKind::FunctionType(
+                    params.iter().map(|p| p.substitute(substitutions)).collect(),
+                    Box::new(ret.substitute(substitutions)),
+                ),
+                type_params: vec![],
+            },
             TypeInfoKind::Unit
             | TypeInfoKind::Bool
             | TypeInfoKind::String
@@ -631,6 +656,9 @@ impl TypeInfo {
         match &self.kind {
             TypeInfoKind::Generic(_) => true,
             TypeInfoKind::Array(elem_type, _) => elem_type.has_unresolved_params(),
+            TypeInfoKind::FunctionType(params, ret) => {
+                params.iter().any(TypeInfo::has_unresolved_params) || ret.has_unresolved_params()
+            }
             TypeInfoKind::Unit
             | TypeInfoKind::Bool
             | TypeInfoKind::String

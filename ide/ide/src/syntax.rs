@@ -884,8 +884,8 @@ custom_p: CustomTy,\n\
 
     #[test]
     fn type_children_of_a_function_type_yields_params_then_return() {
-        // `fn(...)` always lowers to empty parameters (a parity quirk), so the
-        // parameter-descent arm is reachable only by building the node directly.
+        // The node is built directly so the test states the child order on its
+        // own, apart from what the parser lowers.
         let mut arena = AstArena::default();
         let loc = Location::default();
         let p0 = arena.types.alloc(TypeData {

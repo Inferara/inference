@@ -1662,7 +1662,18 @@ impl TypeChecker {
                     }
                 }
             }
-            TypeNode::Function { .. } | TypeNode::QualifiedName { .. } => {}
+            TypeNode::Function { params, ret } => {
+                // A function type is as valid as the types it is written from:
+                // an undeclared name in a parameter or the return position is
+                // reported as it would be on its own (#393).
+                for param in params {
+                    self.validate_type(arena, *param, type_param_names);
+                }
+                if let Some(ret) = ret {
+                    self.validate_type(arena, *ret, type_param_names);
+                }
+            }
+            TypeNode::QualifiedName { .. } => {}
             TypeNode::Qualified { .. } => {
                 if let Some(path) = type_data.kind.qualified_segments(arena) {
                     self.validate_qualified_type(&path, location);
