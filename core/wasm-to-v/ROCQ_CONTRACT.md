@@ -9,7 +9,7 @@ that consumes the generated `.v` files.
 
 The consumer is wasm-verifier (a private Inferara repository; this
 document is the authoritative, in-repo statement of the contract —
-verified against wasm-verifier commit `b94b791`, and the vendored
+verified against wasm-verifier commit `ba405bf`, and the vendored
 signature stub in `rocq-stub/` type-checks the emittable subset of it
 locally), built on **vanilla WasmCert-Coq v2.2.0** at commit `0fd83fa`
 — not the `WasmCert-Coq-Essence` fork this crate previously targeted.
@@ -80,18 +80,20 @@ collapsed:
    other raw byte may be spliced into or rewritten in the proof companion.
 
 Inference pins the independent companions, manifest, discharger, and Docker
-adapters at wasm-verifier `b94b7916eebe35d688fad8173c3eac6a4e8195d8`. That
+adapters at wasm-verifier `ba405bf6b8444be6394fcce49a61bd52acb09754`. That
 revision certifies all ten cases: twenty-three proved endpoints and the false
 fixture's refuted one. It holds [the 128-bit vocabulary](#the-128-bit-vocabulary),
 its discharge lemmas and the specifications of the four synthesized 128-bit
 routines, and `wide-fast-path` is the first selected case whose obligations
-are over 128-bit integers. That case reached the pinned revision through the
-same A -> B -> C round `linked-extern`, `overflow`, `unique-blocks` and
-`unique-reach` took before it: this repository published the artifact first
-(A), the verifier proved it against those exact bytes and admitted it to its
-manifest (B), and the pin move to that revision is the C that lets the
-configured lane require the ten-case marker and pass it. Nothing certified
-twenty-three endpoints before that move. Absence of the configured executable
+are over 128-bit integers. A case reaches the pinned revision through an
+A -> B -> C round, as `linked-extern`, `overflow`, `unique-blocks`,
+`unique-reach` and `wide-fast-path` did: this repository publishes the
+artifact first (A), the verifier proves it against those exact bytes and
+admits it to its manifest (B), and the pin move to that revision is the C that
+lets the configured lane require the case and pass it. A change to the bytes
+of a selected artifact takes the same round again: `spec_wide_fast_path.v`
+holds the whole body of `__inf_divmod128_u`, so changing that routine is such
+a change. Absence of the configured executable
 is reported as `Selected-artifact dischargeability: SKIPPED`, never as proof
 success.
 
@@ -2225,7 +2227,11 @@ every global unchanged; when the divisor is not zero it stores the quotient at
 routine, whose `MIN / -1` quotient is the wrapped `MIN` with remainder `0`.
 Nothing is stated about the stored words when the divisor is zero. The
 statements take the two remainder locals at zero, as a call leaves every
-declared local: both bodies read them before writing them. The bodies are
+declared local: the division by a one-word divisor never writes the high one,
+and the loop reads it before writing it. The word-level
+algorithm behind the statements is in `theories/WideDivDigits.v`, division by
+one word, and `theories/WideDivWords.v`, the 64-iteration loop a longer
+divisor takes and the choice between the two. The bodies are
 committed as `tests/test_data/rocq/wide_div_routines.v` and checked by
 `the_divide_routines_print_the_bodies_their_specifications_read`, and the
 same drift test holds them to the wasm-verifier definitions.
