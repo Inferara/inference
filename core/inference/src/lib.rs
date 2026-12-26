@@ -963,7 +963,9 @@ pub fn link_with_options(
     // through the linker so the unsatisfied-import / parse failure surfaces as an
     // error instead of being silently passed through. Keying the fast path on the
     // *module's own imports* rather than merely on `externals.is_empty()` keeps it
-    // fail-closed and honours the documented error contract above.
+    // fail-closed and honours the documented error contract above. Being
+    // import-free is what selects this path; it is not what makes the bytes an
+    // artifact, so the path validates them before returning them.
     //
     // Its empty warning list is a fact about the path, not an omission — but the
     // fact rests on something nothing else records. Every `LinkWarning` variant
@@ -981,6 +983,15 @@ pub fn link_with_options(
     // contributed at least one merged body, and this path is taken only when
     // there is no external at all.
     if externals.is_empty() && module_is_import_free(main_wasm) {
+        // The bytes are about to be handed back as the artifact, so they are
+        // validated here: nothing downstream of this return looks at them.
+        // Reading the imports decodes the type and import sections only, so a
+        // module malformed anywhere else (a section with trailing bytes, a
+        // function with no body, an ill-typed body) answered "import-free" and
+        // was passed through unexamined (#382).
+        inf_wasmparser::validate(main_wasm).map_err(|e| {
+            inference_wasm_linker::LinkError::Parse(format!("the module is invalid WASM: {e}"))
+        })?;
         return Ok(LinkOutput {
             wasm: main_wasm.to_vec(),
             warnings: Vec::new(),
