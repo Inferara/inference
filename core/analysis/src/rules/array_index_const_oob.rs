@@ -32,30 +32,28 @@ crate::rule! {
     fn check(ctx: &TypedContext) -> Vec<LabeledDiagnostic> {
         let mut errors = Vec::new();
         let arena = ctx.arena();
-        walker::walk_function_bodies(ctx, &mut |stmt_id, walk_ctx| {
+        walker::walk_expression_roots(ctx, &mut |expr_id, walk_ctx| {
             let module_path = walk_ctx.module_path.clone();
-            walker::for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |expr_id| {
-                walker::walk_expr(arena, expr_id, &mut |sub_id| {
-                    if let Expr::ArrayIndexAccess { array, index } = &arena[sub_id].kind
-                        && let Expr::NumberLiteral { value } = &arena[*index].kind
-                        && let Some(array_ti) = ctx.get_node_typeinfo(NodeId::Expr(*array))
-                        && let TypeInfoKind::Array(_, length) = array_ti.kind
-                    {
-                        let out_of_bounds = ConstInt::parse(value).is_none_or(|parsed| {
-                            parsed.is_negative() || parsed >= ConstInt::from(length)
-                        });
-                        if out_of_bounds {
-                            errors.push(LabeledDiagnostic::new(
-                                module_path.clone(),
-                                AnalysisDiagnostic::ArrayIndexConstOutOfBounds {
-                                    index: value.clone(),
-                                    length,
-                                    location: arena[sub_id].location,
-                                },
-                            ));
-                        }
+            walker::walk_expr(arena, expr_id, &mut |sub_id| {
+                if let Expr::ArrayIndexAccess { array, index } = &arena[sub_id].kind
+                    && let Expr::NumberLiteral { value } = &arena[*index].kind
+                    && let Some(array_ti) = ctx.get_node_typeinfo(NodeId::Expr(*array))
+                    && let TypeInfoKind::Array(_, length) = array_ti.kind
+                {
+                    let out_of_bounds = ConstInt::parse(value).is_none_or(|parsed| {
+                        parsed.is_negative() || parsed >= ConstInt::from(length)
+                    });
+                    if out_of_bounds {
+                        errors.push(LabeledDiagnostic::new(
+                            module_path.clone(),
+                            AnalysisDiagnostic::ArrayIndexConstOutOfBounds {
+                                index: value.clone(),
+                                length,
+                                location: arena[sub_id].location,
+                            },
+                        ));
                     }
-                });
+                }
             });
         });
         errors

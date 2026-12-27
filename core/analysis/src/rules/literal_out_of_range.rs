@@ -59,23 +59,21 @@ crate::rule! {
     fn check(ctx: &TypedContext) -> Vec<LabeledDiagnostic> {
         let mut errors = Vec::new();
         let arena = ctx.arena();
-        walker::walk_function_bodies(ctx, &mut |stmt_id, walk_ctx| {
+        walker::walk_expression_roots(ctx, &mut |expr_id, walk_ctx| {
             let module_path = walk_ctx.module_path.clone();
-            walker::for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |expr_id| {
-                // Collected in a pass of its own rather than while checking, so
-                // that skipping does not depend on a parent being visited before
-                // its operand.
-                let mut owned_by_a046 = FxHashSet::default();
-                walker::walk_expr(arena, expr_id, &mut |sub_id| {
-                    if let Some(literal_id) = walker::separated_negated_literal(arena, sub_id) {
-                        owned_by_a046.insert(literal_id);
-                    }
-                });
-                walker::walk_expr(arena, expr_id, &mut |sub_id| {
-                    if !owned_by_a046.contains(&sub_id) {
-                        check_number_literal(ctx, &module_path, sub_id, &mut errors);
-                    }
-                });
+            // Collected in a pass of its own rather than while checking, so
+            // that skipping does not depend on a parent being visited before
+            // its operand.
+            let mut owned_by_a046 = FxHashSet::default();
+            walker::walk_expr(arena, expr_id, &mut |sub_id| {
+                if let Some(literal_id) = walker::separated_negated_literal(arena, sub_id) {
+                    owned_by_a046.insert(literal_id);
+                }
+            });
+            walker::walk_expr(arena, expr_id, &mut |sub_id| {
+                if !owned_by_a046.contains(&sub_id) {
+                    check_number_literal(ctx, &module_path, sub_id, &mut errors);
+                }
             });
         });
         errors

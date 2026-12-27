@@ -19,31 +19,29 @@ crate::rule! {
     fn check(ctx: &TypedContext) -> Vec<LabeledDiagnostic> {
         let mut errors = Vec::new();
         let arena = ctx.arena();
-        walker::walk_function_bodies(ctx, &mut |stmt_id, walk_ctx| {
+        walker::walk_expression_roots(ctx, &mut |expr_id, walk_ctx| {
             let module_path = walk_ctx.module_path.clone();
-            walker::for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |expr_id| {
-                walker::walk_expr(arena, expr_id, &mut |sub_id| {
-                    if let Expr::FunctionCall { args, .. } = &arena[sub_id].kind {
-                        for (_, arg_expr) in args {
-                            let kind = match &arena[*arg_expr].kind {
-                                Expr::ArrayLiteral { .. } | Expr::ArrayRepeat { .. } => {
-                                    Some("Array")
-                                }
-                                Expr::StructLiteral { .. } => Some("Struct"),
-                                _ => None,
-                            };
-                            if let Some(kind) = kind {
-                                errors.push(LabeledDiagnostic::new(
-                                    module_path.clone(),
-                                    AnalysisDiagnostic::CompoundLiteralAsArgument {
-                                        kind,
-                                        location: arena[*arg_expr].location,
-                                    },
-                                ));
+            walker::walk_expr(arena, expr_id, &mut |sub_id| {
+                if let Expr::FunctionCall { args, .. } = &arena[sub_id].kind {
+                    for (_, arg_expr) in args {
+                        let kind = match &arena[*arg_expr].kind {
+                            Expr::ArrayLiteral { .. } | Expr::ArrayRepeat { .. } => {
+                                Some("Array")
                             }
+                            Expr::StructLiteral { .. } => Some("Struct"),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            errors.push(LabeledDiagnostic::new(
+                                module_path.clone(),
+                                AnalysisDiagnostic::CompoundLiteralAsArgument {
+                                    kind,
+                                    location: arena[*arg_expr].location,
+                                },
+                            ));
                         }
                     }
-                });
+                }
             });
         });
         errors

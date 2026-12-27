@@ -52,10 +52,7 @@ use inference_ast::nodes::Expr;
 use rustc_hash::FxHashSet;
 
 use crate::errors::{AnalysisDiagnostic, LabeledDiagnostic, RedundantArithMode};
-use crate::walker::{
-    arith_mode_under, contains_governed_operator, for_each_module_const_initializer,
-    for_each_stmt_expr, walk_expr_with_arith_mode,
-};
+use crate::walker::{arith_mode_under, contains_governed_operator, walk_expr_with_arith_mode};
 
 crate::rule! {
     /// An arithmetic-mode annotation that names the mode already in force.
@@ -106,12 +103,9 @@ crate::rule! {
                 ));
             });
         };
-        crate::walker::walk_function_bodies(ctx, &mut |stmt_id, walk_ctx| {
-            for_each_stmt_expr(&arena[stmt_id].kind, arena, &mut |expr_id| {
-                check_expr(expr_id, &walk_ctx.module_path);
-            });
+        crate::walker::walk_expression_roots(ctx, &mut |expr_id, walk_ctx| {
+            check_expr(expr_id, &walk_ctx.module_path);
         });
-        for_each_module_const_initializer(ctx, &mut check_expr);
         findings
     }
 }

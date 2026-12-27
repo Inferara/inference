@@ -447,8 +447,6 @@ pub(crate) const MIXED_PROVIDER_NOTE: &str =
 /// the fact about the operands rather than as a trap, because nothing ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConstEvalFailure {
-    /// A literal whose value does not fit the type it is written at.
-    LiteralOutOfRange { literal: String, number: NumberType },
     /// A checked `+`, `-`, `*` or unary `-` whose exact result does not fit its
     /// type. `op` is the operator as written; `exact` is `None` when the exact
     /// result is beyond the 128-bit range.
@@ -481,16 +479,6 @@ pub enum ConstEvalFailure {
 impl Display for ConstEvalFailure {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            ConstEvalFailure::LiteralOutOfRange { literal, number } => {
-                let range = number.range();
-                write!(
-                    f,
-                    "the literal `{literal}` does not fit `{}`, whose values are {}..={}",
-                    number.as_str(),
-                    range.start(),
-                    range.end()
-                )
-            }
             ConstEvalFailure::Overflow { op, exact, number } => {
                 let range = number.range();
                 let exact = match exact {
