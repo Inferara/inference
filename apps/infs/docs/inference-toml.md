@@ -574,6 +574,11 @@ An imported memory is echoed with its maximum in both forms and the name it is
 imported under, as
 `memory: 2 page(s), maximum 2, 32768-byte stack, imported from env.memory`, or as
 `memory: 2 page(s) growable to 8, 32768-byte stack, imported from env.memory`.
+The line is printed before the program is compiled. A `stack-size` the project
+set is the stack the module gets. Without one the line reads
+`default stack of up to 65536 bytes`: the default stack gives up whatever part
+of itself the program's constant data needs when the memory has no other room
+for it, so the stack the module declares can be smaller.
 
 #### Example
 

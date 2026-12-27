@@ -9353,7 +9353,7 @@ const GROWABLE_IMPORTED_MEMORY_TABLE: &str = "[memory]\npages = 1\nmax-pages = 4
 
 /// The `memory:` line echoed for [`GROWABLE_IMPORTED_MEMORY_TABLE`].
 const GROWABLE_IMPORTED_MEMORY_ECHO: &str =
-    "memory: 1 page(s) growable to 4, 65536-byte stack, imported from env.memory";
+    "memory: 1 page(s) growable to 4, default stack of up to 65536 bytes, imported from env.memory";
 
 /// A `[memory]` table that asks for the import and nothing else: every number
 /// is the default, so only the import makes it a request at all.
@@ -9361,7 +9361,7 @@ const IMPORT_ONLY_MEMORY_TABLE: &str = "[memory]\nimport = true\n";
 
 /// The `memory:` line echoed for [`IMPORT_ONLY_MEMORY_TABLE`].
 const IMPORT_ONLY_MEMORY_ECHO: &str =
-    "memory: 1 page(s), maximum 1, 65536-byte stack, imported from env.memory";
+    "memory: 1 page(s), maximum 1, default stack of up to 65536 bytes, imported from env.memory";
 
 /// A `main` that allocates an array frame and reads a module constant, so the
 /// value it returns — `arr[2] + 3 * SQUARES[3]`, 57 — is computed from the
