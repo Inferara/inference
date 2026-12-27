@@ -116,6 +116,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`wasm_to_v` range-checks the function indices a spec names ([#434]).** An `inference.spec_funcs` index, or one in the caller's explicit spec map, that is not a defined function of the module is refused with the new `WasmToVError::SpecFuncIndexOutOfRange { spec, index, imports, defined }`. An index inside the import range skipped no body but was still counted as an omitted function, so every later call target was renumbered and a `call 1` was emitted as `BI_call 0%N`: the `.v` compiled and described a different call graph than the `.wasm`. The check runs after the explicit map and the embedded section are reconciled, so `EmbeddedSpecMismatch` still wins where they disagree
+- **`wasm_to_v` refuses non-canonical `inference.spec_funcs` and `name` section encodings ([#435]).** A spec name written twice in `inference.spec_funcs` is an error, as it already is in `inference.hspecs`, instead of the last entry silently winning. A repeated module-, function- or local-name subsection of the `name` section is an error instead of replacing the first, and so is an index named twice inside one. A function name, a locals entry, or a local name for an index the module does not have is refused. Each is a `WasmToVError::WasmParse` naming the offending name or index
 - An array type written without a length, `[i32]`, is a parse error. The grammar accepts the form so that parsing recovers, and it was then given a placeholder length of zero with no diagnostic, so `let values: [i32] = [42];` passed type checking and analysis and compiled to a module. The error is reported at the type and says that an array type is written `[T; N]` ([#385])
 - A call whose callee is not a function, `0()`, `(f)()` or `f()()`, is a type error reported at the callee (`TypeCheckError::CalleeNotAFunction`; an exhaustive `match` needs the arm). The type checker gave such a call no type and no diagnostic, so `i = 0();` passed type checking and analysis and was refused by code generation with a message that said the type checker rejects it, and `return a < 0();` was reported as a mismatch in the `return` ([#573])
 - **Proof mode: an `exists` `if` that asserts nothing is rejected.** `exists { if x > 0 { } else { } }` compiled and emitted `Hor (nz c) (eqz c)` for its condition `c`. That is not `HA_true`, so `P010` did not see it, yet it states only that `c` has a value, which a proof discharges without reading the program whenever `c` is total. The translation now refuses, with the new `P022`, an `if` read existentially (in an `exists` block, or in the body of an `exists`/`unique`-quantified spec function) whose branches both contribute nothing; a missing `else` counts as an empty branch. One asserting branch keeps the `if` legal, and an `if` in an `assume` filter of a `forall` body is untouched. A specification that relied on such an `if` to state that a partial condition is defined must now assert a property in a branch ([#410]).
@@ -1057,6 +1059,8 @@ Initial tagged release.
 [#566]: https://github.com/Inferara/inference/issues/566
 [#567]: https://github.com/Inferara/inference/issues/567
 [#568]: https://github.com/Inferara/inference/issues/568
+[#434]: https://github.com/Inferara/inference/issues/434
+[#435]: https://github.com/Inferara/inference/issues/435
 [#385]: https://github.com/Inferara/inference/issues/385
 [#573]: https://github.com/Inferara/inference/issues/573
 [#380]: https://github.com/Inferara/inference/issues/380
