@@ -609,6 +609,7 @@ function.
 | P019 | a `let … = @;` inside an `if` arm, an `assume` block or a plain block of a `unique` block or `unique` body | a `unique` scope compares only the values drawn directly in it |
 | P020 | a `unique` block or `unique` body that draws no value of its own | with nothing to single out it claims no more than a plain block, or an `exists` function |
 | P021 | `unique` blocks nested more than three deep | each level states its block twice, so the obligation doubles per level |
+| P022 | an `if` in an `exists` block or an `exists`/`unique` body with no `assert` in either branch | its disjunction `Hor (nz c) (eqz c)` is not `HA_true`, so **P010** misses it, yet it states only that the condition has a value |
 | P023 | an obligation over `SPEC_FN_MAX_OBLIGATION_NODES` nodes, reported at the function's name | a `let` is inlined at every read, so a chain of `let`s can double at every step; bind the repeated value once with a quantified variable, or split the claim |
 
 Memory-content assertions — addresses, points-to, iterated heaps — are out of scope entirely.
@@ -619,6 +620,7 @@ scalar leaves express exactly.
 ## Related Documents
 
 - [`core/wasm-to-v/ROCQ_CONTRACT.md`](../../wasm-to-v/ROCQ_CONTRACT.md) — the emitted `.v`
+  contract, including the full `P001`–`P022` registry
   contract, including the full `P001`–`P023` registry
 - [`docs/arrays-and-memory.md`](arrays-and-memory.md) — the executable lowering of the same
   aggregates, including `compute_struct_field_layout`, whose order the leaf enumeration
