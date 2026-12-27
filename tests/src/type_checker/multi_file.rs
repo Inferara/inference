@@ -975,4 +975,121 @@ mod tests {
             "an entry-file import collision must stay bare, got: {msg}"
         );
     }
+
+    /// A module constant whose declared type arrives by an item import has the
+    /// type its uses infer: it compares with, is passed as and is returned as a
+    /// value of that type (#534). The type is an enum, a struct and an array of
+    /// the struct in turn.
+    #[test]
+    fn a_constant_of_an_item_imported_type_has_the_imported_type() {
+        let types = "pub enum Color { Red, Blue } pub struct P { x: i32; y: i32; }";
+        for entry in [
+            "use lib::t::{Color}; const C: Color = Color::Blue; \
+             fn take(c: Color) -> bool { return c == Color::Red; } \
+             fn give() -> Color { return C; } \
+             pub fn main() -> bool { return C == Color::Blue || take(C) || give() == C; }",
+            "use lib::t::{P}; const O: P = P { x: 1, y: 2 }; \
+             fn take(p: P) -> i32 { return p.x; } \
+             fn give() -> P { return O; } \
+             pub fn main() -> i32 { let p: P = give(); return take(O) + p.y + O.x; }",
+            "use lib::t::{P}; const PS: [P; 2] = [P { x: 1, y: 2 }, P { x: 3, y: 4 }]; \
+             fn take(ps: [P; 2]) -> i32 { return ps[1].x; } \
+             pub fn main() -> i32 { let p: P = PS[0]; return take(PS) + p.y; }",
+        ] {
+            let files = [(vec![], entry), (vec!["lib", "t"], types)];
+            let result = try_type_check_multi_file(&files);
+            assert!(
+                result.is_ok(),
+                "{entry}\nshould type-check, got: {:?}",
+                result.err().map(|e| e.to_string())
+            );
+        }
+    }
+
+    /// The qualified spelling of the same type on a constant keeps working, and
+    /// names the same type as the item-imported spelling beside it.
+    #[test]
+    fn a_constant_of_a_qualified_type_agrees_with_the_imported_spelling() {
+        let files = [
+            (
+                vec![],
+                "use lib::t; use lib::t::{Color}; \
+                 const A: lib::t::Color = Color::Blue; const B: Color = t::Color::Blue; \
+                 pub fn main() -> bool { return A == B; }",
+            ),
+            (vec!["lib", "t"], "pub enum Color { Red, Blue }"),
+        ];
+        let result = try_type_check_multi_file(&files);
+        assert!(result.is_ok(), "got: {:?}", result.err().map(|e| e.to_string()));
+    }
+
+    /// A constant that is itself imported carries the type its defining file
+    /// declared it with, where that type was item-imported there. The importer
+    /// reaches it bare and by a qualified path.
+    #[test]
+    fn an_imported_constant_carries_its_item_imported_type() {
+        let files = [
+            (
+                vec![],
+                "use lib::c::{C}; use lib::c; use lib::t::{Color}; \
+                 pub fn main() -> bool { return C == Color::Blue && c::C == Color::Blue; }",
+            ),
+            (vec!["lib", "c"], "use lib::t::{Color}; pub const C: Color = Color::Blue;"),
+            (vec!["lib", "t"], "pub enum Color { Red, Blue }"),
+        ];
+        let result = try_type_check_multi_file(&files);
+        assert!(result.is_ok(), "got: {:?}", result.err().map(|e| e.to_string()));
+    }
+
+    /// The re-resolution does not paper over a real mismatch: a constant of one
+    /// imported type still does not compare with a value of another.
+    #[test]
+    fn a_constant_of_an_imported_type_still_mismatches_another_type() {
+        let files = [
+            (
+                vec![],
+                "use lib::t::{Color, Shade}; const C: Color = Color::Blue; \
+                 pub fn main() -> bool { return C == Shade::Dark; }",
+            ),
+            (vec!["lib", "t"], "pub enum Color { Red, Blue } pub enum Shade { Dark, Light }"),
+        ];
+        let msg = try_type_check_multi_file(&files)
+            .err()
+            .expect("two different enums must not compare")
+            .to_string();
+        assert!(msg.contains("Color") && msg.contains("Shade"), "{msg}");
+    }
+
+    /// A constant's declared type is held to the visibility a parameter's is: a
+    /// qualified path to another file's private type is refused, though the
+    /// public constant of that type beside it stays readable.
+    #[test]
+    fn a_constant_of_another_files_private_type_is_refused() {
+        let files = [
+            (
+                vec![],
+                "use lib::t; const A: t::Hidden = t::H; pub fn main() -> bool { return A == t::H; }",
+            ),
+            (
+                vec!["lib", "t"],
+                "enum Hidden { Red, Blue } pub const H: Hidden = Hidden::Blue;",
+            ),
+        ];
+        let msg = try_type_check_multi_file(&files)
+            .err()
+            .expect("a private type must not be named across files")
+            .to_string();
+        assert!(msg.contains("cannot access private enum `Hidden`"), "{msg}");
+    }
+
+    /// An undeclared type on a constant is reported as an unknown type.
+    #[test]
+    fn a_constant_of_an_unknown_type_is_reported() {
+        let files = [(vec![], "const A: Missing = 1; pub fn main() {}")];
+        let msg = try_type_check_multi_file(&files)
+            .err()
+            .expect("an undeclared type must be refused")
+            .to_string();
+        assert!(msg.contains("unknown type `Missing`"), "{msg}");
+    }
 }

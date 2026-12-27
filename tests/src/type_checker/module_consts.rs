@@ -600,6 +600,19 @@ fn a_zero_length_constant_type_is_refused() {
     }
 }
 
+/// A module constant's declared type is validated once. The signature pass
+/// and the initializer pass both visit the constant, and only one of them
+/// reports its type (#528, #534).
+#[test]
+fn a_zero_length_module_constant_type_is_reported_once() {
+    let errs = errors("const S: [i32; 0] = [];\npub fn f(i: i32) -> i32 { return S[i]; }");
+    let reported = errs
+        .iter()
+        .filter(|e| matches!(e, TypeCheckError::InvalidArraySize { .. }))
+        .count();
+    assert_eq!(reported, 1, "{errs:?}");
+}
+
 /// A `wrapping` product of two `u64`s whose exact value is past the 128-bit
 /// signed range is the low 64 bits, in every build profile (#528).
 #[test]
