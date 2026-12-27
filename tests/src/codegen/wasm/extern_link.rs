@@ -339,6 +339,67 @@ mod extern_link_tests {
         );
     }
 
+    /// An import-free module is handed back byte for byte, so it has to be
+    /// valid: nothing after the link step examines it. Each of these has no
+    /// imports and a well-formed import-free prefix, and is malformed somewhere
+    /// the import scan does not read. Before #382 `link` answered `Ok` with the
+    /// invalid bytes for every one.
+    #[test]
+    fn link_refuses_a_malformed_import_free_module() {
+        const HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let with_sections = |sections: &[u8]| [HEADER.as_slice(), sections].concat();
+        let cases: [(&str, Vec<u8>); 4] = [
+            (
+                // The issue's own input.
+                "a type section with a trailing byte",
+                with_sections(&[0x01, 0x02, 0x00, 0x00]),
+            ),
+            (
+                "a function section with no code section",
+                with_sections(&[
+                    0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+                    0x03, 0x02, 0x01, 0x00, // function: one, of type 0
+                ]),
+            ),
+            (
+                "a body that leaves a value its type does not return",
+                with_sections(&[
+                    0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+                    0x03, 0x02, 0x01, 0x00, // function: one, of type 0
+                    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x01, 0x0b, // code: i32.const 1; end
+                ]),
+            ),
+            (
+                "an export of a function that does not exist",
+                with_sections(&[
+                    0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x05, // export "f" = func 5
+                ]),
+            ),
+        ];
+        for (what, bytes) in cases {
+            let err = link(&bytes, &[], None)
+                .err()
+                .unwrap_or_else(|| panic!("{what}: link must not pass the bytes through"));
+            let text = err.to_string();
+            assert!(
+                text.starts_with("failed to parse WASM module: "),
+                "{what}: {text}"
+            );
+        }
+        // The issue's input, with the validator's own words for what is wrong.
+        let err = link(&with_sections(&[0x01, 0x02, 0x00, 0x00]), &[], None)
+            .expect_err("the type section has a trailing byte");
+        assert!(
+            err.to_string().contains("unexpected data at the end of the section"),
+            "{err}"
+        );
+
+        // A valid import-free module is still returned byte for byte.
+        let valid = wat::parse_str(r#"(module (func (export "f") (result i32) i32.const 1))"#)
+            .expect("fixture assembles");
+        assert_eq!(link(&valid, &[], None).expect("a valid module links"), valid);
+    }
+
     /// A writing external, hand-written in WAT: `sort_pair(ptr)` sorts the two
     /// `i32`s at `[ptr]` and `[ptr+4]` ascending, swapping through the caller's
     /// pointer. Taken verbatim from the linker's own execution fixtures.
