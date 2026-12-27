@@ -352,7 +352,7 @@ mod multi_file_golden_codegen_tests {
     fn cross_file_obligation_symbols_resolve() {
         let wasm = proof_wasm_codegen_project(module_path!(), "proof_specs");
         let rocq = inference::wasm_to_v(
-            "proof_specs",
+            "output",
             &wasm,
             &inference::FxHashMap::default(),
             &inference::HSpecMap::default(),

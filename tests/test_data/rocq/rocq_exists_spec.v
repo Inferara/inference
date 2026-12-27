@@ -1,7 +1,7 @@
-Require Import List.
-Require Import String.
-Require Import BinNat.
-Require Import ZArith.
+From Coq Require Import List.
+From Coq Require Import String.
+From Coq Require Import BinNat.
+From Coq Require Import ZArith.
 From Wasm Require Import bytes numerics datatypes host.
 From WasmVerifier Require Import Assertions Verifier Exists.
 

@@ -1865,6 +1865,171 @@ pub(crate) mod gate {
         let _ = std::fs::remove_dir_all(&work);
     }
 
+    // ------------------------------------------------------ name handling (#518)
+
+    /// A user module named after a standard library the preamble imports
+    /// compiles next to a sibling, and recompiles, with the output directory
+    /// on the load path.
+    ///
+    /// The preamble used to say `Require Import String.`, which loads
+    /// whichever `String.vo` the load path finds first. Once a user's
+    /// `String.v` was compiled into the directory `coqc` runs from, every
+    /// sibling loaded it in place of the standard library and failed with
+    /// `No interpretation for string "f"`, and `String.v` itself could not be
+    /// recompiled: `Cannot load a library with the same name as the current
+    /// one`. `From Coq Require Import String.` names the standard library and
+    /// nothing else.
+    #[test]
+    fn a_module_named_after_a_stdlib_library_compiles_next_to_a_sibling() {
+        const STDLIB_NAMED: [&str; 4] = ["String", "List", "BinNat", "ZArith"];
+        let wat = r#"(module (func (export "f") (result i32) i32.const 0))"#;
+        let sibling = translate_wat("sibling", wat);
+        for line in [
+            "From Coq Require Import List.",
+            "From Coq Require Import String.",
+            "From Coq Require Import BinNat.",
+            "From Coq Require Import ZArith.",
+        ] {
+            assert!(
+                sibling.lines().any(|emitted| emitted == line),
+                "the preamble must qualify the standard library, `{line}`:\n{sibling}"
+            );
+        }
+        assert!(
+            !sibling
+                .lines()
+                .any(|line| line.starts_with("Require Import ")),
+            "no unqualified `Require Import` may remain:\n{sibling}"
+        );
+
+        let Some(coqc) = find_coqc() else {
+            eprintln!(
+                "skipped: coqc not found (set COQC or put coqc on PATH). \
+                 The qualified preamble was verified; compiling a module named \
+                 after a standard library next to a sibling was not run."
+            );
+            return;
+        };
+        let work = compile_stub(&coqc, "stdlib_named_siblings");
+        let out = work.join("out");
+        std::fs::create_dir_all(&out).expect("create the output directory");
+        std::fs::write(out.join("sibling.v"), &sibling).expect("write sibling.v");
+        for name in STDLIB_NAMED {
+            std::fs::write(out.join(format!("{name}.v")), translate_wat(name, wat))
+                .unwrap_or_else(|e| panic!("write {name}.v: {e}"));
+        }
+        // Run from the output directory, as a user does: `coqc` puts the
+        // current directory on the load path, which is what lets a local
+        // `String.vo` contest the name.
+        let compile = |file: &str, when: &str| {
+            let output = Command::new(&coqc)
+                .current_dir(&out)
+                .arg("-Q")
+                .arg(work.join("wasm"))
+                .arg("Wasm")
+                .arg("-Q")
+                .arg(work.join("wasm_verifier"))
+                .arg("WasmVerifier")
+                .arg(file)
+                .output()
+                .unwrap_or_else(|e| panic!("failed to spawn {coqc}: {e}"));
+            assert!(
+                output.status.success(),
+                "coqc rejected `{file}` {when}:\n{}{}\nwork dir kept for inspection: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                work.display()
+            );
+        };
+        compile("sibling.v", "before any stdlib-named module was built");
+        for name in STDLIB_NAMED {
+            let file = format!("{name}.v");
+            compile(&file, "on its first build");
+            compile("sibling.v", &format!("next to a compiled `{name}.vo`"));
+            compile(&file, "on a rebuild, next to its own `.vo`");
+        }
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A spec named after a prelude name or a keyword is emitted joined to the
+    /// module name, so it shadows nothing and `coqc` accepts the file.
+    ///
+    /// `spec list` used to be refused with "'list' would shadow the Rocq
+    /// stdlib type 'list'", a collision that cannot happen: the only names
+    /// derived from it are `<module>__list_specs` and `valid_<module>__list`.
+    /// A module named so is still refused, because the module name is emitted
+    /// on its own.
+    #[test]
+    fn spec_names_after_prelude_names_and_keywords_type_check() {
+        use inference_wasm_to_v_translator::errors::{InvalidIdentifierReason, WasmToVError};
+
+        const SPECS: [&str; 4] = ["list", "nat", "fun", "match"];
+        let module_name = "prelude_named_specs";
+        let bytes = wat::parse_str(r#"(module (func (export "f") (result i32) i32.const 0))"#)
+            .expect("the fixture assembles");
+        let specs: FxHashMap<String, Vec<u32>> = SPECS
+            .iter()
+            .map(|spec| ((*spec).to_string(), Vec::new()))
+            .collect();
+        let hspecs = inference::HSpecMap::default();
+        let v = inference::wasm_to_v(module_name, &bytes, &specs, &hspecs)
+            .unwrap_or_else(|e| panic!("a spec name is checked structurally only: {e}"));
+        for spec in SPECS {
+            for needle in [
+                format!("Definition {module_name}__{spec}_specs : list hassert"),
+                format!(
+                    "Theorem valid_{module_name}__{spec} : ValidSpec {module_name} \
+                     {module_name}__{spec}_specs"
+                ),
+            ] {
+                assert!(v.contains(&needle), "expected `{needle}` in:\n{v}");
+            }
+        }
+
+        for (module, stdlib) in [("list", true), ("nat", true), ("fun", false)] {
+            let err = inference::wasm_to_v(module, &bytes, &FxHashMap::default(), &hspecs)
+                .expect_err("a module name is emitted on its own and stays refused");
+            let typed = err
+                .downcast_ref::<WasmToVError>()
+                .unwrap_or_else(|| panic!("expected a typed error for module `{module}`: {err}"));
+            let expected = if stdlib {
+                matches!(typed, WasmToVError::RocqStdlibShadow { name } if name == module)
+            } else {
+                matches!(
+                    typed,
+                    WasmToVError::InvalidRocqIdentifier {
+                        reason: InvalidIdentifierReason::ReservedKeyword,
+                        ..
+                    }
+                )
+            };
+            assert!(
+                expected,
+                "module `{module}`: unexpected rejection {typed:?}"
+            );
+        }
+
+        let Some(coqc) = find_coqc() else {
+            eprintln!(
+                "skipped: coqc not found (set COQC or put coqc on PATH). \
+                 The joined spec names were verified; type-checking against the \
+                 vendored stub was not run."
+            );
+            return;
+        };
+        let work = compile_stub(&coqc, module_name);
+        let v_path = work.join(format!("{module_name}.v"));
+        std::fs::write(&v_path, &v).expect("write the .v");
+        if let Err(log) = coqc_compile(&coqc, &work, &v_path) {
+            panic!(
+                "coqc rejected specs named after prelude names and keywords:\n{log}\n\
+                 work dir kept for inspection: {}",
+                work.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
     // ------------------------------------------------- large data segments (#557)
 
     /// A module whose one active data segment holds `len` bytes of a pattern

@@ -2125,7 +2125,7 @@ pub fn build() -> Outer {
     ]);
     let empty = rustc_hash::FxHashMap::default();
     let v = inference::wasm_to_v(
-        "Mod",
+        "output",
         output.wasm(),
         &empty,
         &inference::HSpecMap::default(),

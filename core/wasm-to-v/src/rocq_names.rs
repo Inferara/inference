@@ -529,18 +529,56 @@ pub(crate) fn contract_library_of(name: &str) -> Option<&'static str> {
         .map(|&(library, _)| library)
 }
 
-/// Validates that `name` is acceptable as a Rocq identifier emitted by this
-/// translator (module name, spec name, theorem name suffix).
+/// Validates that `name` is acceptable as a Rocq identifier this translator
+/// emits on its own: the output module name.
 ///
 /// Rules:
-/// - First character is `[A-Za-z]` (not `_`, since Rocq reserves `_` for
-///   wildcards).
-/// - Remaining characters are `[A-Za-z0-9_]`. Primes (`'`) are rejected.
-/// - Length ≤ 255.
+/// - The structural rules of [`validate_spec_name`].
 /// - Case-sensitive denylist against Rocq stdlib types and reserved
 ///   vernacular/Gallina keywords. Both `nat` (the type) and `Nat` (the
 ///   auto-opened module providing `Nat.add`, `Nat.eqb`, etc.) are rejected.
+///
+/// A spec name is held to [`validate_spec_name`] instead: it is never emitted
+/// on its own, so the denylist has nothing to protect there.
 pub fn validate_rocq_identifier(name: &str) -> Result<(), WasmToVError> {
+    validate_spec_name(name)?;
+
+    if REJECTED_ROCQ_STDLIB_NAMES.contains(&name) {
+        return Err(WasmToVError::RocqStdlibShadow {
+            name: name.to_string(),
+        });
+    }
+    if REJECTED_ROCQ_KEYWORDS.contains(&name) {
+        return Err(WasmToVError::InvalidRocqIdentifier {
+            name: name.to_string(),
+            reason: InvalidIdentifierReason::ReservedKeyword,
+        });
+    }
+
+    Ok(())
+}
+
+/// Validates that `name` can be spelled inside the identifiers a spec name is
+/// joined into.
+///
+/// Rules, all structural:
+/// - First character is `[A-Za-z]` (not `_`, since Rocq reserves `_` for
+///   wildcards).
+/// - Remaining characters are `[A-Za-z0-9_]`. Primes (`'`) are rejected.
+/// - No `__`, the separator of the `<module>__<spec>` grammar.
+/// - Length ≤ 255.
+///
+/// There is no keyword or stdlib denylist, unlike
+/// [`validate_rocq_identifier`]. A spec name only ever appears joined to the
+/// module name (`<module>__<spec>_specs`, `<module>__<spec>_hspec{k}`,
+/// `valid_<module>__<spec>` and their reachability siblings), so `spec list`
+/// emits `prog__list_specs` and shadows nothing, and `spec fun` emits no
+/// keyword. Refusing those names would reject a program for a collision that
+/// cannot happen (#518).
+///
+/// The trailing-`_` rule of the join is [`validate_spec_join_boundary`]'s,
+/// which needs the module name as well.
+pub fn validate_spec_name(name: &str) -> Result<(), WasmToVError> {
     if name.is_empty() {
         return Err(WasmToVError::InvalidRocqIdentifier {
             name: name.to_string(),
@@ -585,18 +623,6 @@ pub fn validate_rocq_identifier(name: &str) -> Result<(), WasmToVError> {
         return Err(WasmToVError::InvalidRocqIdentifier {
             name: name.to_string(),
             reason: InvalidIdentifierReason::TooLong,
-        });
-    }
-
-    if REJECTED_ROCQ_STDLIB_NAMES.contains(&name) {
-        return Err(WasmToVError::RocqStdlibShadow {
-            name: name.to_string(),
-        });
-    }
-    if REJECTED_ROCQ_KEYWORDS.contains(&name) {
-        return Err(WasmToVError::InvalidRocqIdentifier {
-            name: name.to_string(),
-            reason: InvalidIdentifierReason::ReservedKeyword,
         });
     }
 

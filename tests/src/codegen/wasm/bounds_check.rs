@@ -1246,7 +1246,7 @@ pub fn sum(n: i32) -> i32 {
         )
         .unwrap_or_else(|e| panic!("proof-mode codegen failed:{e}\nsource:\n{source}"));
         let v = inference::wasm_to_v(
-            "reach",
+            "output",
             output.wasm(),
             &Default::default(),
             &Default::default(),

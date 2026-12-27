@@ -4528,6 +4528,35 @@ fn reserved_module_name_rename_keeps_the_file_extension() {
     }
 }
 
+/// The spec-separator diagnostic renames the source file as it is spelled,
+/// extension included (#518). It used to hard-code `.inf`, so `prog_.txt` was
+/// told to rename `'prog_.inf' -> 'prog.inf'`, a file that does not exist.
+#[test]
+fn spec_separator_rename_keeps_the_file_extension() {
+    for (file, rename) in [
+        ("prog_.txt", "'prog_.txt' -> 'prog.txt'"),
+        ("prog_.inf", "'prog_.inf' -> 'prog.inf'"),
+        ("prog_", "'prog_' -> 'prog'"),
+    ] {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let entry = write_source(
+            temp.path(),
+            file,
+            "spec Ob { fn ob(x: i32) { assert(x == x); } }\npub fn main() -> i32 { return 0; }",
+        );
+
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
+        cmd.current_dir(temp.path()).arg(&entry).arg("-v");
+
+        cmd.assert()
+            .failure()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "Rename the source file: {rename}."
+            )));
+    }
+}
+
 /// The dedicated refusal for a source file name that is not UTF-8, for the
 /// name `caf\xE9.inf`.
 #[cfg(target_os = "linux")]
@@ -5084,47 +5113,56 @@ fn codegen_v_success_then_default_success_both_write_artifacts() {
 }
 
 // wasm_to_v rejection ordering: the Rocq translation runs before any artifact
-// is written, so a `-v` build rejected by `wasm_to_v` (e.g. a spec named after a
-// Rocq stdlib type, a keyword, or a `__`-containing name) leaves NO runnable
-// `.wasm` behind. A `wasm_to_v` rejection at a non-zero exit must not be runnable.
+// is written, so a `-v` build rejected by `wasm_to_v` (e.g. a source file named
+// after a Rocq stdlib type or a keyword, or a `__`-containing name) leaves NO
+// runnable `.wasm` behind. A `wasm_to_v` rejection at a non-zero exit must not be runnable.
 
-/// A spec named `list` shadows the Rocq stdlib type and is rejected by
-/// `wasm_to_v`. Because the translation runs before the WASM is written, no
-/// runnable `out/main.wasm` (nor a `.v`) is left at the failing exit.
+/// A module named `list`, after its source file, shadows the Rocq stdlib type
+/// and is rejected by `wasm_to_v`. Because the translation runs before the
+/// WASM is written, no runnable `out/list.wasm` (nor a `.v`) is left at the
+/// failing exit. The hint renames the file as it is spelled.
 #[test]
 fn wasm_to_v_stdlib_collision_leaves_no_wasm() {
     let temp = assert_fs::TempDir::new().unwrap();
     let entry = write_source(
         temp.path(),
-        "main.inf",
-        "spec list { fn ob(x: i32) { assert(x == x); } }\npub fn main() -> i32 { return 7; }",
+        "list.inf",
+        "spec Ob { fn ob(x: i32) { assert(x == x); } }\npub fn main() -> i32 { return 7; }",
     );
 
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
     cmd.current_dir(temp.path()).arg(&entry).arg("-v");
     cmd.assert()
         .failure()
-        .stderr(predicate::str::contains("list"));
+        .stderr(predicate::str::contains(
+            "the output module name 'list' would shadow the Rocq stdlib name 'list'",
+        ))
+        .stderr(predicate::str::contains("'list.inf' -> 'list_module.inf'"));
 
     assert!(
-        !temp.child("out").child("main.wasm").path().exists(),
-        "a wasm_to_v rejection must not leave a runnable out/main.wasm"
+        !temp.child("out").child("list.wasm").path().exists(),
+        "a wasm_to_v rejection must not leave a runnable out/list.wasm"
     );
     assert!(
-        !temp.child("out").child("main.v").path().exists(),
-        "a wasm_to_v rejection must not leave an out/main.v"
+        !temp.child("out").child("list.v").path().exists(),
+        "a wasm_to_v rejection must not leave an out/list.v"
     );
 }
 
-/// A spec named after a Rocq keyword (`match`) is rejected by `wasm_to_v`; no
-/// runnable WASM is left behind.
+/// A module named after a Rocq keyword (`match`) is rejected by `wasm_to_v`;
+/// no runnable WASM is left behind.
+///
+/// This guards behaviour #518 did not change, and passes without that fix: a
+/// module name stays under the keyword rule. It moved to a file named
+/// `match.inf` because its old trigger, a spec named after a keyword, is now
+/// legal (see `a_spec_named_after_a_stdlib_type_or_a_keyword_builds`).
 #[test]
-fn wasm_to_v_keyword_spec_name_leaves_no_wasm() {
+fn wasm_to_v_keyword_module_name_leaves_no_wasm() {
     let temp = assert_fs::TempDir::new().unwrap();
     let entry = write_source(
         temp.path(),
-        "main.inf",
-        "spec match { fn ob(x: i32) { assert(x == x); } }\npub fn main() -> i32 { return 7; }",
+        "match.inf",
+        "spec Ob { fn ob(x: i32) { assert(x == x); } }\npub fn main() -> i32 { return 7; }",
     );
 
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
@@ -5132,9 +5170,40 @@ fn wasm_to_v_keyword_spec_name_leaves_no_wasm() {
     cmd.assert().failure();
 
     assert!(
-        !temp.child("out").child("main.wasm").path().exists(),
-        "a Rocq-keyword spec name rejection must not leave a runnable out/main.wasm"
+        !temp.child("out").child("match.wasm").path().exists(),
+        "a Rocq-keyword module name rejection must not leave a runnable out/match.wasm"
     );
+}
+
+/// A spec name is only ever emitted joined to the module name, so a spec named
+/// after a Rocq stdlib type or a keyword shadows nothing and builds (#518).
+/// Before, `spec list` was refused with "'list' would shadow the Rocq stdlib
+/// type 'list'".
+#[test]
+fn a_spec_named_after_a_stdlib_type_or_a_keyword_builds() {
+    for spec in ["list", "nat", "fun", "match"] {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let entry = write_source(
+            temp.path(),
+            "main.inf",
+            &format!(
+                "spec {spec} {{ fn ob(x: i32) {{ assert(x == x); }} }}\n\
+                 pub fn main() -> i32 {{ return 7; }}"
+            ),
+        );
+
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
+        cmd.current_dir(temp.path()).arg(&entry).arg("-v");
+        cmd.assert().success();
+
+        let v = std::fs::read_to_string(temp.child("out").child("main.v").path())
+            .expect("the .v is written");
+        assert!(
+            v.contains(&format!("Definition main__{spec}_specs : list hassert"))
+                && v.contains(&format!("Theorem valid_main__{spec} : ValidSpec main")),
+            "spec {spec}: the spec name is emitted joined to the module name:\n{v}"
+        );
+    }
 }
 
 /// The same guard under `--out-dir`: a `wasm_to_v` rejection leaves no runnable
@@ -5144,8 +5213,8 @@ fn wasm_to_v_rejection_leaves_no_wasm_under_out_dir() {
     let temp = assert_fs::TempDir::new().unwrap();
     let entry = write_source(
         temp.path(),
-        "main.inf",
-        "spec list { fn ob(x: i32) { assert(x == x); } }\npub fn main() -> i32 { return 7; }",
+        "list.inf",
+        "spec Ob { fn ob(x: i32) { assert(x == x); } }\npub fn main() -> i32 { return 7; }",
     );
 
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
@@ -5157,12 +5226,12 @@ fn wasm_to_v_rejection_leaves_no_wasm_under_out_dir() {
     cmd.assert().failure();
 
     assert!(
-        !temp.child("build").child("main.wasm").path().exists(),
-        "a wasm_to_v rejection under --out-dir must not leave a runnable build/main.wasm"
+        !temp.child("build").child("list.wasm").path().exists(),
+        "a wasm_to_v rejection under --out-dir must not leave a runnable build/list.wasm"
     );
     assert!(
-        !temp.child("build").child("main.v").path().exists(),
-        "a wasm_to_v rejection under --out-dir must not leave a build/main.v"
+        !temp.child("build").child("list.v").path().exists(),
+        "a wasm_to_v rejection under --out-dir must not leave a build/list.v"
     );
 }
 

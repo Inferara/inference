@@ -168,7 +168,7 @@ mod fixture_spec_method {
         // Round-trip via the embedded section into Rocq; the per-spec
         // Definition + Theorem pair must materialize.
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let v = inference::wasm_to_v("Ignored", wasm, &empty, &inference::HSpecMap::default())
+        let v = inference::wasm_to_v("specmethod", wasm, &empty, &inference::HSpecMap::default())
             .expect("translate ok");
         assert!(
             v.contains("Definition specmethod__Geometry_specs"),
@@ -327,7 +327,7 @@ mod fixture_spec_calls_top {
         // is omitted from the module record (the WASM-level call index checked
         // above is on the executable bytes, which retain it).
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let v = inference::wasm_to_v("Ignored", wasm, &empty, &inference::HSpecMap::default())
+        let v = inference::wasm_to_v("calltop", wasm, &empty, &inference::HSpecMap::default())
             .expect("translate ok");
         assert!(
             v.contains("Definition calltop__Caller_specs : list hassert := (calltop__Caller_hspec1 :: nil)."),
@@ -377,7 +377,7 @@ mod fixture_three_specs {
         // Translate via the embedded section. The output must contain all
         // three per-spec definitions, sorted alphabetically by spec name.
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let v = inference::wasm_to_v("Ignored", wasm, &empty, &inference::HSpecMap::default())
+        let v = inference::wasm_to_v("threespecs", wasm, &empty, &inference::HSpecMap::default())
             .expect("translate ok");
 
         let pos_alpha = v.find("Definition threespecs__Alpha_specs");
@@ -497,7 +497,7 @@ mod fixture_with_spec_smoke {
         );
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let v = inference::wasm_to_v("Ignored", wasm, &empty, &inference::HSpecMap::default())
+        let v = inference::wasm_to_v("withspec", wasm, &empty, &inference::HSpecMap::default())
             .expect("translate ok");
         assert!(
             v.contains("Definition withspec__MySpec_specs"),
@@ -579,7 +579,7 @@ mod fixture_nondet_block_lowering {
         }
 
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        let v = inference::wasm_to_v("Ignored", wasm, &empty, &inference::HSpecMap::default())
+        let v = inference::wasm_to_v("nondet", wasm, &empty, &inference::HSpecMap::default())
             .expect("translate ok");
 
         // The spec bodies are omitted, so no non-det constructor reaches the `.v`.
@@ -681,7 +681,7 @@ mod fixture_nondet_body_modifiers {
         );
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let v = inference::wasm_to_v(
-            "Ignored",
+            "nbm",
             output.wasm(),
             &empty,
             &inference::HSpecMap::default(),
@@ -847,7 +847,7 @@ mod fixture_mixed_kinds {
         let output = compile_inf("spec_mixed_kinds.inf", CompilationMode::Proof, "mixedkinds");
         let empty: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let v = inference::wasm_to_v(
-            "Ignored",
+            "mixedkinds",
             output.wasm(),
             &empty,
             &inference::HSpecMap::default(),

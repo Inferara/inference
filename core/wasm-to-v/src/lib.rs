@@ -20,9 +20,10 @@
 //!
 //! The primary entry point is [`wasm_parser::translate_bytes`]:
 //!
-//! ```ignore
+//! ```no_run
 //! use inference_wasm_to_v_translator::wasm_parser::translate_bytes;
 //!
+//! # fn main() -> anyhow::Result<()> {
 //! let wasm_bytes = std::fs::read("output.wasm")?;
 //! let rocq_code = translate_bytes(
 //!     "my_module",
@@ -31,14 +32,22 @@
 //!     &inference_hassert::HSpecMap::default(),
 //! )?;
 //! std::fs::write("output.v", rocq_code)?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! For integration with the Inference compiler, use the higher-level API:
 //!
 //! ```ignore
-//! use inference::{wasm_to_v, FxHashMap};
+//! use inference::{codegen, wasm_to_v};
 //!
-//! let rocq_code = wasm_to_v("module_name", &wasm_bytes, &FxHashMap::default())?;
+//! let output = codegen(&typed_context, "my_module")?;
+//! let rocq_code = wasm_to_v(
+//!     "my_module",
+//!     output.wasm(),
+//!     output.spec_func_indices_by_spec(),
+//!     output.hspecs(),
+//! )?;
 //! ```
 //!
 //! ## Architecture
@@ -2226,12 +2235,16 @@ mod reachability_emission {
         );
     }
 
-    /// The logical paths a `.v`'s `From <root> Require Import …` lines import,
-    /// such as `Wasm.host`.
+    /// The logical paths a `.v`'s `From <root> Require Import …` lines import
+    /// from the proof contract, such as `Wasm.host`. The standard library's
+    /// `From Coq` lines are not the contract's and are left out.
     fn imported_libraries(v: &str) -> FxHashSet<String> {
         v.lines()
             .filter_map(|line| {
                 let (root, names) = line.strip_prefix("From ")?.split_once(" Require Import ")?;
+                if root == "Coq" {
+                    return None;
+                }
                 Some(
                     names
                         .trim_end_matches('.')

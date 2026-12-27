@@ -2664,18 +2664,13 @@ fn adopted_spec_key(logical_module: &str, spec: &str) -> String {
 /// The proof translator turns a spec name into Rocq identifiers
 /// (`<module>__<spec>_specs`, `valid_<module>__<spec>`, …), so a name it cannot
 /// spell has to be refused before the merge mints it. That rule lives in
-/// `wasm-to-v`, which sits *above* this crate, so its structural half is
-/// restated here and pinned to the original by a test.
+/// `wasm-to-v`, which sits *above* this crate, so it is restated here and
+/// pinned to the original, `validate_spec_name`, by a test.
 ///
-/// The Rocq stdlib / keyword denylist is deliberately **not** restated. It is a
-/// list, not a rule: it changes on the translator's schedule, and a second copy
-/// here would drift into admitting a name the translator rejects (a link that
-/// fails one phase later, with a worse message) or into rejecting one it admits
-/// (a link that fails for no reason at all). A key colliding with a reserved
-/// name is still fail-closed — the translator validates every key of the
-/// embedded `inference.spec_funcs` section, in the same `infc -v` invocation,
-/// before any artifact is written — and both directions of that split are pinned
-/// by test so it cannot become a hole silently.
+/// Neither rule holds a spec name to the Rocq stdlib / keyword denylist. A
+/// spec name is only ever emitted joined to the module name, so a key that
+/// spells `nat` or `eq_refl` shadows nothing; the denylist is the module
+/// name's alone.
 ///
 /// The clauses are checked in the translator's own order, so a name breaking
 /// several rules is reported here under the same clause the translator would
@@ -4720,9 +4715,9 @@ mod tests {
             "no signature is committed on rejection"
         );
     }
-    /// The table the three identifier-rule pins share: names the linker admits,
-    /// one name per structural clause it refuses, and the reserved names whose
-    /// treatment is the documented carve-out.
+    /// The table the identifier-rule pins share: names the linker admits, one
+    /// name per structural clause it refuses, and the reserved names that a
+    /// spec key may spell and a module name may not.
     fn identifier_pin_table() -> Vec<&'static str> {
         vec![
             // Admitted by both rules.
@@ -4737,8 +4732,8 @@ mod tests {
             "has.dot",
             "a__b",
             "trailing_",
-            // The carve-out: syntactically legal, refused by the translator's
-            // stdlib/keyword denylist alone.
+            // Syntactically legal, and on the stdlib/keyword denylist the
+            // translator keeps for module names only.
             "eq_refl",
             "well_founded",
             "nat",
@@ -4749,42 +4744,34 @@ mod tests {
         ]
     }
 
-    /// The pin that matters: the linker must never mint a key the proof
-    /// translation refuses for a **structural** reason. The linker's rule is a
-    /// restatement of the translator's, so an implication in this direction is
-    /// what keeps the restatement honest; the reverse direction is the
-    /// deliberate carve-out below.
+    /// The pin that matters: the linker's rule is a restatement of the
+    /// translator's spec-name rule, so the two must agree on every name. The
+    /// one clause the linker adds is the trailing `_`, which the translator
+    /// enforces at the join with the module name rather than on the spec name
+    /// alone.
     #[test]
-    fn every_key_the_linker_admits_wasm_to_v_admits() {
-        use inference_wasm_to_v_translator::errors::{InvalidIdentifierReason, WasmToVError};
-        use inference_wasm_to_v_translator::rocq_names::validate_rocq_identifier;
+    fn the_linker_and_wasm_to_v_admit_the_same_spec_keys() {
+        use inference_wasm_to_v_translator::rocq_names::validate_spec_name;
 
         for name in identifier_pin_table() {
-            if spec_name_problem(name).is_some() {
-                continue;
-            }
-            match validate_rocq_identifier(name) {
-                Ok(()) => {}
-                Err(WasmToVError::RocqStdlibShadow { .. })
-                | Err(WasmToVError::InvalidRocqIdentifier {
-                    reason: InvalidIdentifierReason::ReservedKeyword,
-                    ..
-                }) => {}
-                Err(other) => panic!(
-                    "the linker admits `{name}` for a structural reason the translator refuses: \
-                     {other}"
-                ),
-            }
+            let linker_admits = spec_name_problem(name).is_none();
+            let translator_admits = validate_spec_name(name).is_ok() && !name.ends_with('_');
+            assert_eq!(
+                linker_admits, translator_admits,
+                "the linker and the translator disagree on the spec key `{name}`"
+            );
         }
     }
 
-    /// The carve-out, pinned in both directions so it cannot widen silently: the
-    /// linker deliberately does not restate the translator's stdlib/keyword
-    /// denylist, and the only errors that split the two rules are those two.
+    /// A spec key is only ever emitted joined to the module name, so neither
+    /// rule holds it to the Rocq stdlib/keyword denylist (#518). That list is
+    /// the module name's alone, and stays so.
     #[test]
-    fn reserved_names_pass_the_linker_rule_and_fail_the_translator_rule() {
+    fn reserved_names_pass_both_spec_key_rules_and_fail_the_module_name_rule() {
         use inference_wasm_to_v_translator::errors::{InvalidIdentifierReason, WasmToVError};
-        use inference_wasm_to_v_translator::rocq_names::validate_rocq_identifier;
+        use inference_wasm_to_v_translator::rocq_names::{
+            validate_rocq_identifier, validate_spec_name,
+        };
 
         for name in ["eq_refl", "well_founded", "nat", "Qed"] {
             assert_eq!(
@@ -4792,8 +4779,12 @@ mod tests {
                 None,
                 "the linker's rule is structural only and must admit `{name}`"
             );
+            assert!(
+                validate_spec_name(name).is_ok(),
+                "the translator's spec-name rule is structural only and must admit `{name}`"
+            );
             let err = validate_rocq_identifier(name)
-                .expect_err("the translator's denylist must refuse `{name}`");
+                .expect_err("the module-name denylist must refuse `{name}`");
             assert!(
                 matches!(
                     err,
@@ -4803,7 +4794,8 @@ mod tests {
                             ..
                         }
                 ),
-                "the deferred half of the rule is the denylist alone, got {err} for `{name}`"
+                "the denylist alone separates a module name from a spec key, got {err} for \
+                 `{name}`"
             );
         }
     }

@@ -741,16 +741,16 @@ mod tests {
         let exchange = tempfile::tempdir().expect("create exchange");
         let request = export(exchange.path()).expect("export fresh artifacts");
         let expected_hashes = [
-            "dd92a19cf5506f829b44a2d903fa00c742589b3a0b182e6d9f6f48097b9389de",
-            "9e04be474dec8f07b734bd4b89c35919951355ea8cb003e3b5cd4bdbf0718446",
-            "d5f3645b4c20e48375138001923b8a9e1cd5c6b6e461b39fea0268bfc2f95400",
-            "ae92490a10f79700630fcd06f5d4e483e2792c6ec18271e3d4714312a330c611",
-            "2889e852f5e99df59f58cd72d6242f2252f3de586e14b80bf6ce46b78906b978",
-            "5c3ffda731a4051c88eee2670aefddd40fbf5ba2c82ae21af328a8809c55d6d3",
-            "6c8bb675c1ec5ce4fa254d1b7dcc01d23dfa0ef424865d7c1f49859b62651639",
-            "d181589dbb0097619bc1d82378bdce96e0b2e0ca947c2b2655db1f9cc7d1f799",
-            "0ba9090acd5688067161c8473dfe16d9d5c68219a27c0b49683126983a20c7e6",
-            "f01d2efc373c78d931a4fa9c2cb579f6d7d08a5ea53ee6dfd4dde0ab0e31fda6",
+            "de4eae72593048a845a34858a2583f41118fe5563cbf4fa5a6786294c7d3df91",
+            "3eb8d6854806c910a86cd76fa920c4c450e137588198f8a970680ad380143f89",
+            "9c5c5e55cfcf35f48ca463504d091aab459a6e8cf3701b302bc45cac11bac1b3",
+            "ad7728120f5b090a12212e2ffdc114c8b742d8c55b4bab39914e80196ae17d45",
+            "08dc66df69f053d18489ee1d0a8d6abd59df76b2397bb307f486b47982d49a35",
+            "9cb86db35b078e0ab656535cb48272b10d54d7a9db64108cf423659bd5ab8511",
+            "224749eb71aa56ca0425237815ad872e0aa3ec0324058686d9695d243833fd52",
+            "ba83f278ce8a331c33d866a39756ade0127a7b877579eef96fcee4a3887fe8d9",
+            "5a84f3848413b9086c2023a82ddcd0770d8552eb6205a830e6025798e43ebee3",
+            "19528797a2f60cb5a78f2f612bb1f31f2f3b46bbf9ef8c61f50054c4700fd1ab",
         ];
 
         let entries = exchange_names(exchange.path());
