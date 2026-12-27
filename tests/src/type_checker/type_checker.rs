@@ -3991,6 +3991,41 @@ mod generic_type_param_in_vardef {
         assert!(result.is_err(), "unknown type in vardef should be rejected");
     }
 
+    /// An undeclared type inside a function type is reported as it is on its
+    /// own, in the return position and in a parameter, named or not, at any
+    /// depth, and wherever the function type is written (#393).
+    #[test]
+    fn an_unknown_type_nested_in_a_function_type_is_rejected() {
+        for source in [
+            "pub fn main(callback: fn() -> Missing) -> i32 { return 42; }",
+            "pub fn main(callback: fn(Missing) -> i32) -> i32 { return 42; }",
+            "pub fn main(callback: fn(value: Missing) -> i32) -> i32 { return 42; }",
+            "pub fn main(callback: fn([Missing; 2]) -> i32) -> i32 { return 42; }",
+            "pub fn main(callback: fn(fn() -> Missing) -> i32) -> i32 { return 42; }",
+            "pub fn main() -> fn(i32) -> Missing { return 42; }",
+            "struct S { f: fn(Missing) -> i32; }",
+        ] {
+            let message = try_type_check(source)
+                .err()
+                .unwrap_or_else(|| panic!("{source}: `Missing` should be rejected"))
+                .to_string();
+            assert!(message.contains("unknown type `Missing`"), "{source}: {message}");
+        }
+    }
+
+    /// A function type written from declared types is as valid as before.
+    #[test]
+    fn a_function_type_of_known_types_is_accepted() {
+        for source in [
+            "struct P { x: i32; } pub fn main(callback: fn(P, [i32; 2]) -> P) -> i32 { return 42; }",
+            "pub fn main(callback: fn(left: i32, right: i32) -> bool) -> i32 { return 42; }",
+            "pub fn main(callback: fn()) -> i32 { return 42; }",
+        ] {
+            let result = try_type_check(source);
+            assert!(result.is_ok(), "{source}: {:?}", result.err().map(|e| e.to_string()));
+        }
+    }
+
     #[test]
     fn test_generic_type_param_in_method_vardef() {
         let source = r#"

@@ -1175,6 +1175,18 @@ impl SymbolTable {
                 ti.kind = TypeInfoKind::Array(Box::new(resolved_elem), *size);
                 ti
             }
+            // A function type resolves the names it is written from, so two
+            // spellings of one type (`fn(P) -> i32`, `fn(geom::P) -> i32`) are
+            // one type.
+            TypeInfoKind::FunctionType(params, ret) => {
+                let params = params
+                    .iter()
+                    .map(|param| self.resolve_custom_type_in_scope(param.clone(), from_scope))
+                    .collect();
+                let ret = self.resolve_custom_type_in_scope(*ret.clone(), from_scope);
+                ti.kind = TypeInfoKind::FunctionType(params, Box::new(ret));
+                ti
+            }
             _ => ti,
         }
     }

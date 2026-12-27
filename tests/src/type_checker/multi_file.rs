@@ -975,4 +975,46 @@ mod tests {
             "an entry-file import collision must stay bare, got: {msg}"
         );
     }
+
+    /// A function type is the same type however the names inside it are
+    /// spelled: bare in the file that declares them, qualified or item-imported
+    /// in a file that uses them, in a parameter and in the return position.
+    #[test]
+    fn a_function_type_is_one_type_across_spellings_of_its_names() {
+        let geom = "pub struct P { x: i32; } \
+                    pub fn takes(f: fn(P) -> i32) -> i32 { return 1; } \
+                    pub fn gives(f: fn() -> P) -> i32 { return 1; }";
+        for entry in [
+            "use geom; pub fn a(f: fn(geom::P) -> i32) -> i32 { return geom::takes(f); }",
+            "use geom; use geom::{P}; pub fn a(f: fn(P) -> i32) -> i32 { return geom::takes(f); }",
+            "use geom; pub fn a(f: fn() -> geom::P) -> i32 { return geom::gives(f); }",
+        ] {
+            let files = [(vec![], entry), (vec!["geom"], geom)];
+            let result = try_type_check_multi_file(&files);
+            assert!(
+                result.is_ok(),
+                "{entry}\nshould type-check, got: {:?}",
+                result.err().map(|e| e.to_string())
+            );
+        }
+    }
+
+    /// Function types that differ in a parameter are different types, and the
+    /// diagnostic spells both.
+    #[test]
+    fn function_types_that_differ_in_a_parameter_do_not_unify() {
+        let files = [(
+            vec![],
+            "fn takes(f: fn(i32) -> i32) -> i32 { return 1; } \
+             pub fn a(f: fn(bool) -> i32) -> i32 { return takes(f); }",
+        )];
+        let msg = try_type_check_multi_file(&files)
+            .err()
+            .expect("`fn(bool) -> i32` is not `fn(i32) -> i32`")
+            .to_string();
+        assert!(
+            msg.contains("expected `fn(i32) -> i32`, found `fn(bool) -> i32`"),
+            "{msg}"
+        );
+    }
 }

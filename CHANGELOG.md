@@ -116,6 +116,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A function type keeps its parameter types. `fn(i32, bool) -> i64` was lowered with an empty parameter list, so it could not be told apart from `fn() -> i64` and rendered as such in diagnostics; a named or ignored parameter (`fn(left: i32, _: bool)`) contributes its type, and `self` in a function type is a parse error ([#392])
+- An undeclared type inside a function type is reported. `callback: fn() -> Missing` and `callback: fn(Missing) -> i32` passed type checking because validation stopped at the function type; the parameter and return types are now validated as any other type is ([#393])
 - An array type written without a length, `[i32]`, is a parse error. The grammar accepts the form so that parsing recovers, and it was then given a placeholder length of zero with no diagnostic, so `let values: [i32] = [42];` passed type checking and analysis and compiled to a module. The error is reported at the type and says that an array type is written `[T; N]` ([#385])
 - A call whose callee is not a function, `0()`, `(f)()` or `f()()`, is a type error reported at the callee (`TypeCheckError::CalleeNotAFunction`; an exhaustive `match` needs the arm). The type checker gave such a call no type and no diagnostic, so `i = 0();` passed type checking and analysis and was refused by code generation with a message that said the type checker rejects it, and `return a < 0();` was reported as a mismatch in the `return` ([#573])
 - **Proof mode: an `exists` `if` that asserts nothing is rejected.** `exists { if x > 0 { } else { } }` compiled and emitted `Hor (nz c) (eqz c)` for its condition `c`. That is not `HA_true`, so `P010` did not see it, yet it states only that `c` has a value, which a proof discharges without reading the program whenever `c` is total. The translation now refuses, with the new `P022`, an `if` read existentially (in an `exists` block, or in the body of an `exists`/`unique`-quantified spec function) whose branches both contribute nothing; a missing `else` counts as an empty branch. One asserting branch keeps the `if` legal, and an `if` in an `assume` filter of a `forall` body is untouched. A specification that relied on such an `if` to state that a partial condition is defined must now assert a property in a branch ([#410]).
@@ -1057,6 +1059,8 @@ Initial tagged release.
 [#566]: https://github.com/Inferara/inference/issues/566
 [#567]: https://github.com/Inferara/inference/issues/567
 [#568]: https://github.com/Inferara/inference/issues/568
+[#392]: https://github.com/Inferara/inference/issues/392
+[#393]: https://github.com/Inferara/inference/issues/393
 [#385]: https://github.com/Inferara/inference/issues/385
 [#573]: https://github.com/Inferara/inference/issues/573
 [#380]: https://github.com/Inferara/inference/issues/380

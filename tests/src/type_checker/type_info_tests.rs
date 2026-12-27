@@ -537,6 +537,27 @@ mod display {
     }
 
     #[test]
+    fn a_function_type_displays_as_the_source_spells_it() {
+        let number = |n: NumberType| TypeInfo {
+            kind: TypeInfoKind::Number(n),
+            type_params: vec![],
+        };
+        let func = TypeInfo {
+            kind: TypeInfoKind::FunctionType(
+                vec![number(NumberType::I32), TypeInfo { kind: TypeInfoKind::Bool, type_params: vec![] }],
+                Box::new(number(NumberType::I64)),
+            ),
+            type_params: vec![],
+        };
+        assert_eq!(func.to_string(), "fn(i32, bool) -> i64");
+        let nullary = TypeInfo {
+            kind: TypeInfoKind::FunctionType(vec![], Box::new(TypeInfo::default())),
+            type_params: vec![],
+        };
+        assert_eq!(nullary.to_string(), "fn() -> ()");
+    }
+
+    #[test]
     fn test_display_nested_array() {
         let nested = TypeInfo {
             kind: TypeInfoKind::Array(
@@ -1090,13 +1111,13 @@ mod type_info_from_ast {
         });
         let ti = TypeInfo::from_type_id(&arena, ty_id);
 
-        if let TypeInfoKind::Function(sig) = &ti.kind {
-            // A source-like spelling: no params, and the unit return spelled
-            // `()`, the only way source can write it.
-            assert_eq!(sig, "fn() -> ()");
-        } else {
-            panic!("Expected function type");
-        }
+        assert!(
+            matches!(ti.kind, TypeInfoKind::FunctionType(..)),
+            "Expected function type"
+        );
+        // A source-like spelling: no params, and the unit return spelled
+        // `()`, the only way source can write it.
+        assert_eq!(ti.to_string(), "fn() -> ()");
     }
 
     #[test]
@@ -1118,13 +1139,13 @@ mod type_info_from_ast {
         });
         let ti = TypeInfo::from_type_id(&arena, ty_id);
 
-        if let TypeInfoKind::Function(sig) = &ti.kind {
-            // The actual parameter types are threaded through, each spelled
-            // source-like (lowercase built-ins), rather than a param count.
-            assert_eq!(sig, "fn(i32, bool) -> string");
-        } else {
-            panic!("Expected function type");
-        }
+        assert!(
+            matches!(ti.kind, TypeInfoKind::FunctionType(..)),
+            "Expected function type"
+        );
+        // The actual parameter types are threaded through, each spelled
+        // source-like (lowercase built-ins), rather than a param count.
+        assert_eq!(ti.to_string(), "fn(i32, bool) -> string");
     }
 
     #[test]
@@ -1146,11 +1167,11 @@ mod type_info_from_ast {
         });
         let ti = TypeInfo::from_type_id(&arena, ty_id);
 
-        if let TypeInfoKind::Function(sig) = &ti.kind {
-            assert_eq!(sig, "fn([bool; 2]) -> ()");
-        } else {
-            panic!("Expected function type");
-        }
+        assert!(
+            matches!(ti.kind, TypeInfoKind::FunctionType(..)),
+            "Expected function type"
+        );
+        assert_eq!(ti.to_string(), "fn([bool; 2]) -> ()");
     }
 
     #[test]
@@ -1490,7 +1511,12 @@ mod type_info_with_type_params {
         let type_params = vec!["T".to_string(), "U".to_string()];
         let ti = TypeInfo::from_type_id_with_type_params(&arena, ty_id, &type_params);
 
-        assert!(matches!(ti.kind, TypeInfoKind::Function(_)));
+        // The type parameters stay generic inside the function type.
+        let TypeInfoKind::FunctionType(params, ret) = &ti.kind else {
+            panic!("Expected function type, got {:?}", ti.kind);
+        };
+        assert!(matches!(params.as_slice(), [p] if matches!(&p.kind, TypeInfoKind::Generic(n) if n == "T")));
+        assert!(matches!(&ret.kind, TypeInfoKind::Generic(n) if n == "U"));
     }
 
     #[test]

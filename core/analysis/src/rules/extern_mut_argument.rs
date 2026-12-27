@@ -296,6 +296,7 @@ fn param_passes_a_region(ctx: &TypedContext, ty: TypeId, module_path: &[String])
         | TypeInfoKind::Enum(..)
         | TypeInfoKind::Generic(_)
         | TypeInfoKind::Function(_)
+        | TypeInfoKind::FunctionType(..)
         | TypeInfoKind::Spec(_) => false,
     }
 }

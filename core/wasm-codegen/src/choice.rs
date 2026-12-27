@@ -135,6 +135,7 @@ impl ChoiceClass {
             | TypeInfoKind::QualifiedName(_)
             | TypeInfoKind::Qualified(_)
             | TypeInfoKind::Function(_)
+            | TypeInfoKind::FunctionType(..)
             | TypeInfoKind::Struct(_, _)
             | TypeInfoKind::Spec(_) => None,
         }

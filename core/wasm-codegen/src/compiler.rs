@@ -167,6 +167,7 @@ impl ScalarRepr {
             | TypeInfoKind::QualifiedName(_)
             | TypeInfoKind::Qualified(_)
             | TypeInfoKind::Function(_)
+            | TypeInfoKind::FunctionType(..)
             | TypeInfoKind::Struct(_, _)
             | TypeInfoKind::Enum(_, _)
             | TypeInfoKind::Spec(_) => ScalarRepr::I32,
@@ -1843,6 +1844,7 @@ impl Compiler {
             | TypeInfoKind::String
             | TypeInfoKind::Generic(_)
             | TypeInfoKind::Function(_)
+            | TypeInfoKind::FunctionType(..)
             | TypeInfoKind::Enum(_, _)
             | TypeInfoKind::Spec(_) => None,
         }
@@ -2444,6 +2446,7 @@ impl Compiler {
             | TypeInfoKind::String
             | TypeInfoKind::Generic(_)
             | TypeInfoKind::Function(_)
+            | TypeInfoKind::FunctionType(..)
             | TypeInfoKind::Spec(_) => None,
         }
     }

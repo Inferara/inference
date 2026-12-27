@@ -696,7 +696,7 @@ fn type_byte_size_with_visited(
         // A function type has no value and a spec type names a proof-only item.
         // Neither describes bytes, and neither is owned by an analysis rule, so
         // the refusal names the type rather than a rule.
-        TypeInfoKind::Function(_) | TypeInfoKind::Spec(_) => Err(CodegenError::UnsupportedType {
+        TypeInfoKind::Function(_) | TypeInfoKind::FunctionType(..) | TypeInfoKind::Spec(_) => Err(CodegenError::UnsupportedType {
             rendered: kind.to_string(),
             location: None,
         }),
@@ -830,7 +830,7 @@ fn natural_alignment_with_visited(
             rule: "A051",
             location: None,
         }),
-        TypeInfoKind::Function(_) | TypeInfoKind::Spec(_) => Err(CodegenError::UnsupportedType {
+        TypeInfoKind::Function(_) | TypeInfoKind::FunctionType(..) | TypeInfoKind::Spec(_) => Err(CodegenError::UnsupportedType {
             rendered: kind.to_string(),
             location: None,
         }),
