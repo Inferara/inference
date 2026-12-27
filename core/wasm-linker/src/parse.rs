@@ -102,6 +102,14 @@ pub(crate) struct StackPointer {
 pub(crate) enum GlobalInit {
     I32(i32),
     I64(i64),
+    /// An external's initializer that is neither of the two: recorded, not
+    /// refused, because an external's globals reach the output only when a
+    /// merged closure uses a global. The merge refuses one that would be
+    /// emitted; one that is never emitted is inert, and the gates that follow
+    /// the parse report what is actually wrong with the module. Never produced
+    /// for the main module, whose globals are always emitted and whose
+    /// unsupported initializer is refused at parse.
+    Unsupported,
 }
 
 /// One data segment, with its payload copied out so it survives the parse
@@ -478,7 +486,7 @@ impl ParsedModule {
                 Payload::GlobalSection(reader) => {
                     for global in reader {
                         let global = global.map_err(|e| LinkError::Parse(e.to_string()))?;
-                        module.globals.push(collect_global(&global)?);
+                        module.globals.push(collect_global(&global, role)?);
                     }
                 }
                 Payload::TableSection(reader) => {
@@ -823,7 +831,21 @@ fn collect_import(import: &Import, module: &mut ParsedModule) {
     }
 }
 
-fn collect_global(global: &inf_wasmparser::Global) -> Result<GlobalDef, LinkError> {
+/// Copies one global out of the parse borrow, classifying its initializer.
+///
+/// The main module's globals are always re-emitted, so an initializer the
+/// merge cannot re-emit is refused here. An external's are emitted only when
+/// one of its merged closures uses a global, which the parse cannot know, so
+/// its unsupported initializer is recorded as [`GlobalInit::Unsupported`] and
+/// left to the merge. Refusing it here reported a global the merge might never
+/// emit, ahead of the gates that name the module's real problem: a
+/// position-independent external, whose globals are initialized by
+/// `global.get` of an imported one, was told its initializer is unsupported
+/// instead of that it imports its environment (#421).
+fn collect_global(
+    global: &inf_wasmparser::Global,
+    role: ModuleRole,
+) -> Result<GlobalDef, LinkError> {
     let mut ops = global.init_expr.get_operators_reader();
     let first = ops.read().map_err(|e| LinkError::Parse(e.to_string()))?;
     let init = match first {
@@ -835,12 +857,15 @@ fn collect_global(global: &inf_wasmparser::Global) -> Result<GlobalDef, LinkErro
         // what is supported rather than mislabeling a constant `f32.const` as
         // "non-constant". A float global is also rejected up front by the feature
         // gate; this is the chokepoint for the main-module path that bypasses it.
-        other => {
-            return Err(LinkError::UnsupportedConstruct(format!(
-                "unsupported global initializer for the static merge: {other:?} \
-                 (only i32.const/i64.const are modeled)"
-            )));
-        }
+        other => match role {
+            ModuleRole::Main => {
+                return Err(LinkError::UnsupportedConstruct(format!(
+                    "unsupported global initializer for the static merge: {other:?} \
+                     (only i32.const/i64.const are modeled)"
+                )));
+            }
+            ModuleRole::External { .. } => GlobalInit::Unsupported,
+        },
     };
     Ok(GlobalDef {
         ty: global.ty,
@@ -916,6 +941,47 @@ mod tests {
     fn parse(wat: &str) -> ParsedModule {
         let bytes = wat::parse_str(wat).expect("valid WAT");
         ParsedModule::parse(&bytes).expect("parse")
+    }
+
+    /// The main module's globals are always re-emitted, so an initializer the
+    /// merge does not model is refused at parse. The same global in an external
+    /// is recorded and left to the merge (#421).
+    #[test]
+    fn an_unmodeled_global_initializer_is_refused_for_main_and_recorded_for_an_external() {
+        let bytes = wat::parse_str("(module (global f32 (f32.const 1)))").expect("valid WAT");
+
+        match ParsedModule::parse(&bytes) {
+            Err(LinkError::UnsupportedConstruct(msg)) => assert!(
+                msg.contains("unsupported global initializer for the static merge"),
+                "{msg}"
+            ),
+            other => panic!("expected UnsupportedConstruct, got {:?}", other.map(|_| ())),
+        }
+
+        let external = ParsedModule::parse_external(&bytes, "lib", false).expect("parses");
+        assert_eq!(external.globals[0].init, GlobalInit::Unsupported);
+    }
+
+    /// The initializer the issue's library has, `global.get` of an imported
+    /// global, is still refused in the main module: deferring the refusal is
+    /// for externals only.
+    #[test]
+    fn a_global_get_initializer_is_still_refused_for_the_main_module() {
+        let bytes = wat::parse_str(
+            r#"(module
+                 (import "env" "__memory_base" (global i32))
+                 (global i32 (global.get 0)))"#,
+        )
+        .expect("valid WAT");
+
+        match ParsedModule::parse(&bytes) {
+            Err(LinkError::UnsupportedConstruct(msg)) => assert!(
+                msg.contains("unsupported global initializer for the static merge")
+                    && msg.contains("GlobalGet"),
+                "{msg}"
+            ),
+            other => panic!("expected UnsupportedConstruct, got {:?}", other.map(|_| ())),
+        }
     }
 
     #[test]
