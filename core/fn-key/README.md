@@ -99,7 +99,7 @@ This function is the single implementation of the spec-name fold. Both `FnKey::D
 
 ## The WASM Name-Section Namespace
 
-The WASM name section that code generation, the static-merge linker, and the proof translation all touch has two producers, and this crate defines the grammar that keeps their strings apart.
+The WASM name section that code generation, the static-merge linker, and the proof translation all touch has two main producers, and this crate defines the grammar that keeps their strings apart.
 
 - **Compiled functions** — `FnKey::name_section_symbol()` — join Inference identifiers with `.`, so a symbol is always drawn from the alphabet `[A-Za-z0-9_.]`:
 
@@ -125,7 +125,18 @@ The WASM name section that code generation, the static-merge linker, and the pro
 
 A third kind of name belongs to neither set: the routines code generation adds for 128-bit `*`, `/` and `%`, such as `__inf_divmod128_u`. A copy taken from a linked library may keep that bare name. `RESERVED_ROUTINE_PREFIX` (`"__inf_"`) is what every such name starts with, and code generation refuses a program function named with it.
 
-The two sets are disjoint by construction — no compiled symbol can contain `:`, and no `merged_name` can omit it — which is what lets the proof translation resolve an `hspecs` obligation's applied symbol by plain string equality over the whole post-merge name section without a source-level function ever being answered for by a linked external's body, or the reverse. `METHOD_SEPARATOR` stays crate-private; nothing outside needs the dot. Of the two merged-name separators, only `MERGED_SEPARATOR` has callers outside this crate — the linker and the translator each use it for the `contains` check that finds a name's merged half; `MERGED_INTERNAL_MARK` has no callers outside this crate — it is `pub(crate)`, not `pub` — and in production code it is applied only inside `merged_name` itself (by `callee` and `anonymous`), the only place that needs to tell a merged root from a merged inner callee; this crate's own test suite reads the raw constant too, but only to assert on that internal behavior. See [`core/wasm-linker`](../wasm-linker/README.md#proof-mode-custom-sections) for how the linker writes `merged_name` strings and enforces that every applied obligation symbol resolves, and [`core/wasm-to-v/ROCQ_CONTRACT.md`](../wasm-to-v/ROCQ_CONTRACT.md#t_app-resolution-discipline) for how the translator reads them back.
+A fourth kind is reserved for the scalar adapters of a proof build (#560): functions that let an obligation, whose terms are scalars, apply a function that takes or returns a struct, an array or a 128-bit integer. `adapter_name::{result, call}` spell them as the callee's symbol, a `$`, and the word of the result the adapter returns:
+
+```rust
+assert_eq!(adapter_name::result("encode", "whole"), "encode$result.whole");
+assert_eq!(adapter_name::result("m", "1.2"), "m$result.1.2"); // an element of a rank-2 array
+assert_eq!(adapter_name::result("div_to_u32", ""), "div_to_u32$result"); // a scalar result
+assert_eq!(adapter_name::call("log"), "log$call"); // no result
+```
+
+No compiled symbol and no routine name contains `$`. A merged name may, since a foreign debug name is unconstrained, but it always contains `::`, which an adapter's name never does.
+
+The first two sets are disjoint by construction — no compiled symbol can contain `:`, and no `merged_name` can omit it — which is what lets the proof translation resolve an `hspecs` obligation's applied symbol by plain string equality over the whole post-merge name section without a source-level function ever being answered for by a linked external's body, or the reverse. `METHOD_SEPARATOR` stays crate-private; nothing outside needs the dot. Of the two merged-name separators, only `MERGED_SEPARATOR` has callers outside this crate — the linker and the translator each use it for the `contains` check that finds a name's merged half; `MERGED_INTERNAL_MARK` has no callers outside this crate — it is `pub(crate)`, not `pub` — and in production code it is applied only inside `merged_name` itself (by `callee` and `anonymous`), the only place that needs to tell a merged root from a merged inner callee; this crate's own test suite reads the raw constant too, but only to assert on that internal behavior. See [`core/wasm-linker`](../wasm-linker/README.md#proof-mode-custom-sections) for how the linker writes `merged_name` strings and enforces that every applied obligation symbol resolves, and [`core/wasm-to-v/ROCQ_CONTRACT.md`](../wasm-to-v/ROCQ_CONTRACT.md#t_app-resolution-discipline) for how the translator reads them back.
 
 ## Usage
 

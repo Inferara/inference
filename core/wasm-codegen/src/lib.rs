@@ -77,6 +77,7 @@ mod hspecs_section;
 mod memory;
 mod overflow_guard;
 pub mod output;
+mod spec_adapter;
 mod spec_section;
 mod stellar_cli;
 pub mod target;
@@ -1413,14 +1414,15 @@ fn traverse_t_ast_with_compiler(
     // Every diagnostic is collected first, so a spec with several mistakes
     // surfaces them all at once.
     if mode == CompilationMode::Proof {
-        let (hspecs, diagnostics) = hassert::translate_spec_fns(
+        let translation = hassert::translate_spec_fns(
             typed_context,
             &buckets,
             &reach_plans,
             compiler.default_arith_mode(),
         );
-        if !diagnostics.is_empty() {
-            let rendered = diagnostics
+        if !translation.diagnostics.is_empty() {
+            let rendered = translation
+                .diagnostics
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
@@ -1435,8 +1437,8 @@ fn traverse_t_ast_with_compiler(
         // Nothing is written yet — the caller writes the artifact only once this
         // function returns — so rejecting this late still leaves no stale
         // `.wasm` behind.
-        check_name_section_symbols(arena, &buckets, &hspecs)?;
-        Ok(hspecs)
+        check_name_section_symbols(arena, &buckets, &translation.hspecs)?;
+        Ok(translation.hspecs)
     } else {
         Ok(HSpecMap::default())
     }

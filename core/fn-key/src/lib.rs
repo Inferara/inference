@@ -30,9 +30,11 @@
 //! program's own function from being answered by a linked external's body. The
 //! routines the compiler synthesizes belong to neither scheme: a library's copy
 //! may keep its bare name, and [`RESERVED_ROUTINE_PREFIX`] says why that name
-//! meets neither half. Both schemes and the prefix live here so the one
-//! namespace they write into — and the argument that they cannot meet in it —
-//! can be read in one place.
+//! meets neither half. The scalar adapters a proof build adds for its obligations
+//! are named by a third scheme, [`adapter_name`]: its `$` keeps them out of the
+//! program half, and having no `::` out of the merged one. Every scheme and the prefix live here so the one namespace they
+//! write into — and the argument that they cannot meet in it — can be read in one
+//! place.
 
 #![warn(clippy::pedantic)]
 
@@ -108,6 +110,27 @@ pub const MERGED_SEPARATOR: &str = "::";
 /// this, so the linker also looks at the names the program really carries, and at
 /// those its obligations apply, before it leaves a routine's name bare.
 pub const RESERVED_ROUTINE_PREFIX: &str = "__inf_";
+
+/// Separator that follows the callee's symbol in the name of a scalar adapter:
+/// `"{callee_symbol}${…}"`.
+///
+/// A scalar adapter is a function a proof build adds beside one of the program's
+/// own, so that an obligation, whose terms are scalars, can apply a function that
+/// takes or returns a struct, an array or a 128-bit integer. An obligation finds
+/// it in the name section by its symbol, so that symbol must be no other
+/// function's:
+///
+/// - no compiled function's symbol contains `$`, because it is drawn from
+///   `[A-Za-z0-9_.]`, and neither does the name of a synthesized routine, which
+///   is a plain identifier;
+/// - every merged name contains [`MERGED_SEPARATOR`], and an adapter's name does
+///   not: its callee is one of the program's own functions, and what follows the
+///   `$` is a join of field names and decimal indices. It is the `::` and not the
+///   `$` that decides here, since a foreign module may give a function a debug
+///   name with a `$` in it.
+///
+/// Crate-private because a finished name is only ever compared whole.
+const ADAPTER_SEPARATOR: &str = "$";
 
 /// Marks a merged body that is *internal* to its external module: reachable
 /// from a closure root, but named by nothing an Inference declaration can
@@ -284,6 +307,46 @@ pub mod merged_name {
             super::MERGED_INTERNAL_MARK,
             super::MERGED_INTERNAL_MARK
         )
+    }
+}
+
+/// Names for the scalar adapters a proof build adds beside the functions its
+/// obligations apply (#560).
+///
+/// A callee gets one adapter per word of its result that an obligation reads, so
+/// the name says which callee and which word. `callee_symbol` is the callee's
+/// [`FnKey::name_section_symbol`], and `path` spells the word's place inside the
+/// result: a struct field is its name, an array element its decimal index, a
+/// 128-bit integer ends in `lo` or `hi`, and the steps join with `.`.
+///
+/// Distinct (callee, word) pairs get distinct names: a program symbol contains no
+/// `$`, so the first one ends the callee, and a field name contains no `.`, so
+/// `a.0` (element 0 of the array `a`) is not `a_0` (a field of that name). None is
+/// the name of anything else in the section either: a compiled function and a
+/// synthesized routine carry no `$`, and a merged body carries
+/// [`MERGED_SEPARATOR`], which no adapter does.
+pub mod adapter_name {
+    /// The adapter that returns one word of the callee's result, `path` being
+    /// empty when the result is itself one word.
+    ///
+    /// `encode` + `whole` → `encode$result.whole`; `div_to_u32` with an empty path
+    /// → `div_to_u32$result`.
+    #[must_use = "returns the adapter's name-section symbol"]
+    pub fn result(callee_symbol: &str, path: &str) -> String {
+        let separator = super::ADAPTER_SEPARATOR;
+        if path.is_empty() {
+            format!("{callee_symbol}{separator}result")
+        } else {
+            format!("{callee_symbol}{separator}result.{path}")
+        }
+    }
+
+    /// The adapter that calls a callee which returns nothing.
+    ///
+    /// `log` → `log$call`.
+    #[must_use = "returns the adapter's name-section symbol"]
+    pub fn call(callee_symbol: &str) -> String {
+        format!("{callee_symbol}{}call", super::ADAPTER_SEPARATOR)
     }
 }
 
@@ -858,6 +921,112 @@ mod tests {
             FnKey::free_in(path(&["mathlib"]), "func_7").name_section_symbol(),
             merged_name::anonymous("mathlib", 7)
         );
+    }
+
+    #[test]
+    fn adapter_names_spell_the_callee_and_the_path_of_the_word() {
+        assert_eq!(adapter_name::result("encode", "whole"), "encode$result.whole");
+        assert_eq!(adapter_name::result("div_to_u32", ""), "div_to_u32$result");
+        assert_eq!(adapter_name::result("m", "1.2"), "m$result.1.2");
+        assert_eq!(adapter_name::result("f", "limbs.2"), "f$result.limbs.2");
+        assert_eq!(adapter_name::result("f", "amount.lo"), "f$result.amount.lo");
+        assert_eq!(adapter_name::result("decode", "hi"), "decode$result.hi");
+        assert_eq!(adapter_name::call("log"), "log$call");
+    }
+
+    /// The callee is spelled as the name section spells it, so two callees that
+    /// differ only in their file or their struct get adapters that differ too.
+    #[test]
+    fn adapter_names_keep_the_callee_s_qualification() {
+        let free = FnKey::free_in(path(&["lib", "geo"]), "encode").name_section_symbol();
+        let method = FnKey::method_in(vec![], "Point", "encode").name_section_symbol();
+        assert_eq!(adapter_name::result(&free, "x"), "lib.geo.encode$result.x");
+        assert_eq!(adapter_name::result(&method, "x"), "Point.encode$result.x");
+        assert_eq!(adapter_name::call(&free), "lib.geo.encode$call");
+        assert_eq!(adapter_name::call(&method), "Point.encode$call");
+    }
+
+    /// Every (callee, word) pair below spells its own name, among them the pairs
+    /// that read alike: an element of an array against a field named with an
+    /// underscore, a field named like the marker of another kind of adapter, and
+    /// a step that could belong to the callee or to the path.
+    #[test]
+    fn adapter_names_of_distinct_words_are_distinct() {
+        let mut names = Vec::new();
+        for callee in ["f", "f.result", "result", "call", "f_result", "a.f"] {
+            names.push(adapter_name::call(callee));
+            for word in [
+                "", "a_0", "a.0", "a.0.1", "a.01", "a0", "0", "0.1", "01", "call", "result", "lo",
+                "hi", "a.lo", "a_lo",
+            ] {
+                names.push(adapter_name::result(callee, word));
+            }
+        }
+        let count = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), count, "two adapters share a name");
+        assert_ne!(adapter_name::result("f", "a_0"), adapter_name::result("f", "a.0"));
+    }
+
+    /// No component is shortened: two words of one callee may differ only at the
+    /// far end of names longer than the 255 characters a file name may have, and
+    /// their adapters still differ there.
+    #[test]
+    fn adapter_names_keep_long_components_whole() {
+        let callee = "f".repeat(300);
+        let field = "w".repeat(300);
+        let first = adapter_name::result(&callee, &format!("{field}a"));
+        let second = adapter_name::result(&callee, &format!("{field}b"));
+        assert_ne!(first, second);
+        assert_eq!(first, format!("{callee}$result.{field}a"));
+        assert_eq!(first.len(), 300 + "$result.".len() + 301);
+        assert_eq!(adapter_name::call(&callee), format!("{callee}$call"));
+    }
+
+    /// An adapter shares the name section with compiled functions, merged bodies
+    /// and synthesized routines, and an obligation resolves it by string equality,
+    /// so it must meet none of them — a foreign body whose debug name spells an
+    /// adapter's included.
+    #[test]
+    fn adapter_names_meet_no_other_scheme() {
+        let program = [
+            FnKey::free_in(vec![], "encode"),
+            FnKey::free_in(path(&["encode"]), "result"),
+            FnKey::free_in(path(&["encode", "result"]), "whole"),
+            FnKey::method_in(vec![], "encode", "call"),
+            FnKey::method_in(path(&["lib", "geo"]), "Point", "encode"),
+            FnKey::spec_free_folded(&path(&["lib"]), "S", "encode_result"),
+            FnKey::spec_method_folded(&path(&["lib"]), "S", "encode", "result"),
+        ];
+        let mut adapters = Vec::new();
+        for key in &program {
+            let symbol = key.name_section_symbol();
+            assert!(!symbol.contains(ADAPTER_SEPARATOR), "`{symbol}` must carry no `$`");
+            adapters.extend([
+                adapter_name::call(&symbol),
+                adapter_name::result(&symbol, ""),
+                adapter_name::result(&symbol, "whole"),
+                adapter_name::result(&symbol, "a.0.lo"),
+            ]);
+        }
+
+        for adapter in &adapters {
+            assert!(adapter.contains(ADAPTER_SEPARATOR));
+            assert!(!adapter.contains(MERGED_SEPARATOR), "`{adapter}` must carry no `::`");
+            assert!(!adapter.starts_with(RESERVED_ROUTINE_PREFIX));
+            for key in &program {
+                assert_ne!(adapter, &key.name_section_symbol());
+            }
+            for merged in [
+                merged_name::root("mathlib", "encode"),
+                merged_name::callee("mathlib", adapter),
+                merged_name::adopted_spec("mathlib", adapter),
+                merged_name::anonymous("mathlib", 7),
+            ] {
+                assert_ne!(adapter, &merged);
+            }
+        }
     }
 
     /// The adversarial external: a foreign module exporting `double` while also

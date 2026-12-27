@@ -83,8 +83,19 @@ fn translate_under(ctx: &TypedContext, default: ArithMode) -> (HSpecMap, Vec<Str
     let choice_plans = crate::choice::plan_choice_lowering(ctx, &buckets);
     let reach_plans = super::reach::reachability_plans(ctx, &buckets, &choice_plans)
         .expect("the reachability view should accept every translation-test body");
-    let (map, diagnostics) = super::translate_spec_fns(ctx, &buckets, &reach_plans, default);
-    (map, diagnostics.iter().map(ToString::to_string).collect())
+    let translation = super::translate_spec_fns(ctx, &buckets, &reach_plans, default);
+    assert!(
+        translation.adapters.is_empty(),
+        "every call a specification can make today applies its callee directly, so no obligation \
+         needs an adapter: {:?}",
+        translation.adapters
+    );
+    let rendered = translation
+        .diagnostics
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    (translation.hspecs, rendered)
 }
 
 /// Translates single-file source expected to raise no diagnostics.
@@ -7725,14 +7736,15 @@ fn no_reachability_fixture_reaches_an_overflow_guard() {
         };
 
         examined += 1;
-        let (map, diagnostics) =
+        let translation =
             super::translate_spec_fns(&ctx, &buckets, &reach_plans, ArithMode::Checked);
-        retained_bodies += map
+        retained_bodies += translation
+            .hspecs
             .values()
             .flatten()
             .filter(|entry| !matches!(entry.kind, SpecKind::Forall))
             .count();
-        for diagnostic in diagnostics {
+        for diagnostic in translation.diagnostics {
             let rendered = diagnostic.to_string();
             if rendered.contains("error[P017]") || rendered.contains("error[P018]") {
                 findings.push(format!("{label}: {rendered}"));

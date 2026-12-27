@@ -7638,6 +7638,146 @@ mod tests {
         }
     }
 
+    /// The leaf classes of `shape` beside the leaf terms of `value`, which was
+    /// materialized from it, each with its path from `name`.
+    fn named_leaves(
+        shape: &AggShape,
+        value: &AggValue,
+        name: &str,
+        out: &mut Vec<(String, HNumType, HTerm)>,
+    ) {
+        match (shape, value) {
+            (AggShape::Scalar(class, _), AggValue::Scalar(term)) => {
+                out.push((name.to_string(), *class, term.clone()));
+            }
+            (AggShape::Wide, AggValue::Wide(operand)) => {
+                let (lo, hi) = wide_halves(operand);
+                out.push((format!("{name}.lo"), HNumType::I64, lo));
+                out.push((format!("{name}.hi"), HNumType::I64, hi));
+            }
+            (AggShape::Array(element, _), AggValue::Array(children)) => {
+                for (index, child) in children.iter().enumerate() {
+                    named_leaves(element, child, &format!("{name}.{index}"), out);
+                }
+            }
+            (AggShape::Struct(shapes), AggValue::Struct(fields)) => {
+                for ((field, shape), (_, value)) in shapes.iter().zip(fields) {
+                    named_leaves(shape, value, &format!("{name}.{field}"), out);
+                }
+            }
+            _ => panic!("a value has the structure of the shape it came from"),
+        }
+    }
+
+    /// An adapter takes an aggregate argument as one parameter per leaf, and an
+    /// obligation applies it to the leaves [`AggValue::collect_leaves`] lists. The
+    /// two enumerations are written independently, and one that disagreed would
+    /// pass a field in another field's place without a diagnostic, so they are
+    /// held together leaf by leaf over every kind of shape a specification can
+    /// name.
+    #[test]
+    fn an_adapter_takes_leaves_in_the_order_an_obligation_passes_them() {
+        const TYPES: &str = "enum Color { Red, Green } \
+            struct Flat { a: u8; b: i64; c: bool; d: i16; e: Color; \
+                f: u32; g: i8; h: u16; i: u64; j: i32; } \
+            struct WithArrays { n: u8; bytes: [i8; 3]; words: [u64; 2]; \
+                hues: [Color; 2]; last: bool; } \
+            struct Mix { flag: u8; small: i16; on: bool; wide: u128; } \
+            struct Wides { n: u32; pair: [i128; 2]; m: i64; } \
+            struct Inner { x: u8; y: u64; } \
+            struct Outer { a: u32; inner: Inner; b: u8; } \
+            struct Grid { cells: [[u8; 2]; 2]; }";
+        let leaves_of = |ty: &str| {
+            let parsed = inference_parser::parse(&format!("{TYPES} fn f(v: {ty}) {{ }}"));
+            assert!(parsed.errors.is_empty(), "parse errors: {:?}", parsed.errors);
+            let ctx = TypeCheckerBuilder::build_typed_context(parsed.arena)
+                .expect("type checking should succeed")
+                .typed_context();
+            let arena = ctx.arena();
+            let ty = ctx
+                .function_def_ids()
+                .iter()
+                .find_map(|def| match &arena[*def].kind {
+                    Def::Function { args, .. } => match &args[0].kind {
+                        ArgKind::Named { ty, .. } => Some(*ty),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("`f` declares `v`");
+            let kind = TypeInfo::from_type_id(arena, ty).kind;
+            let adapter: Vec<(String, HNumType)> =
+                crate::spec_adapter::Region::of(&kind, "v", &ctx, &[])
+                    .expect("the type has a layout")
+                    .leaves
+                    .iter()
+                    .map(|leaf| {
+                        let class = match leaf.val_type() {
+                            wasm_encoder::ValType::I32 => HNumType::I32,
+                            wasm_encoder::ValType::I64 => HNumType::I64,
+                            other => panic!("no leaf has the class {other:?}"),
+                        };
+                        (leaf.name.clone(), class)
+                    })
+                    .collect();
+
+            let callee = CalleeIndex::build(arena, &EmittableFunctions::default());
+            let guard_reach = GuardReach::default();
+            let mut translator = SpecFnTranslator::new(
+                &ctx,
+                &[],
+                "S",
+                &callee,
+                ctx.extern_index(),
+                &guard_reach,
+                ArithMode::DEFAULT,
+            );
+            let obligation = translator.agg_shape_of_type(ty).map(|shape| {
+                let value = translator.univ_agg_value(&shape);
+                let mut named = Vec::new();
+                named_leaves(&shape, &value, "v", &mut named);
+                let mut collected = Vec::new();
+                assert!(value.collect_leaves(&mut collected));
+                let terms: Vec<HTerm> = named.iter().map(|(_, _, term)| term.clone()).collect();
+                assert_eq!(terms, collected, "the named walk follows `collect_leaves`");
+                named.into_iter().map(|(name, class, _)| (name, class)).collect::<Vec<_>>()
+            });
+            (adapter, obligation)
+        };
+
+        for (ty, count) in [
+            ("Flat", 10),
+            ("WithArrays", 9),
+            ("Mix", 5),
+            ("Wides", 6),
+            ("Inner", 2),
+            ("[bool; 1]", 1),
+            ("[u8; 5]", 5),
+            ("[i64; 3]", 3),
+            ("[Color; 4]", 4),
+            ("[u128; 2]", 4),
+            ("[[i16; 3]; 2]", 6),
+            ("[[i128; 2]; 2]", 8),
+            ("[[[u32; 2]; 2]; 2]", 8),
+        ] {
+            let (adapter, obligation) = leaves_of(ty);
+            assert_eq!(adapter.len(), count, "`{ty}`");
+            assert_eq!(Some(adapter), obligation, "`{ty}`");
+        }
+
+        // A specification cannot name a value of these shapes, so no obligation
+        // passes one; the adapter's side is the layout's order all the same.
+        for (ty, names) in [
+            ("Outer", vec!["v.a", "v.inner.x", "v.inner.y", "v.b"]),
+            ("[Inner; 2]", vec!["v.0.x", "v.0.y", "v.1.x", "v.1.y"]),
+            ("Grid", vec!["v.cells.0.0", "v.cells.0.1", "v.cells.1.0", "v.cells.1.1"]),
+        ] {
+            let (adapter, obligation) = leaves_of(ty);
+            assert_eq!(obligation, None, "`{ty}`");
+            assert!(adapter.iter().map(|(name, _)| name).eq(&names), "`{ty}`: {adapter:?}");
+        }
+    }
+
     /// The two signedness predicates in this crate answer the same question the
     /// same way, at every width.
     ///
