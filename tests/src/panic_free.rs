@@ -501,13 +501,10 @@ mod gate {
         },
         Shape {
             stem: "call_of_a_literal",
-            declared: CodegenRefused {
-                refusal: "a call whose callee resolves to no lowerable form",
-                at: "7:13",
-            },
-            why: "the type checker gives a call of a literal no type and no diagnostic, so a \
-                  binary operator over it reaches code generation unable to size its operand; \
-                  the call's refusal is the cause and is the one reported",
+            declared: TypeCheck,
+            why: "a literal is not a function, so the type checker refuses the call at its \
+                  callee; it used to give the call no type and no diagnostic, and a binary \
+                  operator over it reached code generation unable to size its operand",
         },
         Shape {
             stem: "wide_integer_negation",

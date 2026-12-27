@@ -1,7 +1,7 @@
-// A call whose callee is a literal, as an operand of a binary operator. The
-// type checker gives the call no type and reports nothing, so the operator
-// reaches code generation with an operand it cannot size; the call's own
-// refusal is what the compiler reports. Found by fuzzing.
+// A call whose callee is a literal, as an operand of a binary operator. A
+// literal is not a function, and the type checker refuses the call at its
+// callee. It used to give the call no type and report nothing, so the operator
+// reached code generation with an operand it could not size. Found by fuzzing.
 pub fn f(n: i32) -> i32 {
     let mut i: i32 = 8;
     i = i + 0();
