@@ -294,18 +294,42 @@ impl AstArena {
         self.source_files.iter().map(|(id, _)| id)
     }
 
-    /// Returns all definition IDs that are functions across all source files.
+    /// Returns every function definition across all source files: top-level
+    /// functions, struct methods, and functions declared inside a spec,
+    /// including the methods of a struct a spec declares.
+    ///
+    /// The order is source order within each file, a definition's nested
+    /// functions following it: a struct's methods come where the struct is
+    /// declared, a spec's functions where the spec is. `external fn`
+    /// declarations have no body and are not included.
     #[must_use]
     pub fn function_def_ids(&self) -> Vec<DefId> {
         let mut result = Vec::new();
         for sf in self.source_files.values() {
             for &def_id in &sf.defs {
-                if matches!(self[def_id].kind, Def::Function { .. }) {
-                    result.push(def_id);
-                }
+                self.collect_function_def_ids(def_id, &mut result);
             }
         }
         result
+    }
+
+    /// Appends `def_id` if it is a function, and otherwise the functions nested
+    /// inside it, depth first.
+    fn collect_function_def_ids(&self, def_id: DefId, out: &mut Vec<DefId>) {
+        match &self[def_id].kind {
+            Def::Function { .. } => out.push(def_id),
+            Def::Struct { methods, .. } => {
+                for &method in methods {
+                    self.collect_function_def_ids(method, out);
+                }
+            }
+            Def::Spec { defs, .. } => {
+                for &nested in defs {
+                    self.collect_function_def_ids(nested, out);
+                }
+            }
+            Def::ExternFunction { .. } | Def::Enum { .. } | Def::Constant { .. } => {}
+        }
     }
 
     /// Returns the name string of a definition (function, struct, etc.).

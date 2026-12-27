@@ -199,7 +199,7 @@ for def_id in &func_ids {
 }
 ```
 
-`function_def_ids` walks the source files and returns `DefId`s whose `kind` is `Def::Function`. It does not return methods (struct-associated functions) — only top-level function definitions.
+`function_def_ids` walks the source files and returns `DefId`s whose `kind` is `Def::Function`. It returns top-level functions, struct methods and functions declared inside a spec (including the methods of a struct a spec declares), in source order, each nested function where its struct or spec is declared. `external fn` declarations are not included. Do not add your own walk over `Def::Struct { methods, .. }` on top of it: every method is already in the result.
 
 ### Getting Definitions of One Kind
 
@@ -661,10 +661,11 @@ fn is_valid_expr(
 Structural traversal (following typed IDs from `source_files → defs → …`) visits only the nodes you need. A global scan iterates every node in every `Vec`. For most compiler passes, structural traversal is both faster and more readable.
 
 ```rust
-// Less efficient: visits every definition to find functions
+// Every function in every file: top-level functions, methods and spec functions
 let func_ids = arena.function_def_ids();
 
-// More efficient when you already have a source file and only want one kind:
+// The top-level functions of one source file only. This is not equivalent to
+// the call above: it skips methods and functions declared inside a spec.
 let funcs: Vec<_> = arena.source_files()[0]
     .defs
     .iter()

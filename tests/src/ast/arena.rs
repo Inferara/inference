@@ -32,6 +32,33 @@ fn test_function_def_ids_returns_functions() {
     }
 }
 
+/// Methods and spec functions are functions too, and are returned where their
+/// struct or spec is declared (#394).
+#[test]
+fn function_def_ids_include_methods_and_spec_functions() {
+    let source = "fn top() {} \
+                  struct S { x: i32; fn method(self) {} fn make() -> i32 { return 1; } } \
+                  spec P { fn theorem() {} struct Inner { y: i32; fn inner_method(self) {} } } \
+                  external fn host() -> i32; \
+                  enum E { A, B } \
+                  const C: i32 = 1; \
+                  fn last() {}";
+    let arena = build_ast(source.to_string());
+
+    let names: Vec<&str> = arena
+        .function_def_ids()
+        .into_iter()
+        .map(|id| arena.def_name(id))
+        .collect();
+    assert_eq!(
+        names,
+        ["top", "method", "make", "theorem", "inner_method", "last"]
+    );
+    for def_id in arena.function_def_ids() {
+        assert!(matches!(arena[def_id].kind, Def::Function { .. }));
+    }
+}
+
 #[test]
 fn test_def_name_returns_function_name() {
     let source = r#"fn add(a: i32, b: i32) -> i32 { return a + b; }"#;
