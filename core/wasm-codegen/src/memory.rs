@@ -1175,6 +1175,8 @@ pub(crate) struct RegionEmit {
     dst: Option<u32>,
     src: Option<u32>,
     counter: Option<u32>,
+    /// Single-use locals handed out by [`Self::fresh`].
+    fresh: u32,
 }
 
 impl RegionEmit {
@@ -1188,6 +1190,7 @@ impl RegionEmit {
             dst: None,
             src: None,
             counter: None,
+            fresh: 0,
         }
     }
 
@@ -1215,6 +1218,23 @@ impl RegionEmit {
         Self::assign(&mut self.next_index, &mut self.counter)
     }
 
+    /// A local nothing else in the function reads or writes.
+    ///
+    /// The three named slots above are shared by every copy and fill in the
+    /// function, which is sound because none of them is live across another. A
+    /// compound comparison holds its operand addresses across the lowering of
+    /// its right operand and across the comparison of every element, either of
+    /// which may itself copy a region or compare a compound, so it owns its
+    /// locals outright. It is a typed sequence of loads at every instruction
+    /// level, so unlike the named slots this one is handed out in a bulk-memory
+    /// build too.
+    pub(crate) fn fresh(&mut self) -> u32 {
+        let index = self.next_index;
+        self.next_index += 1;
+        self.fresh += 1;
+        index
+    }
+
     /// Only the feature-free lowerings need a scratch local. A bulk-memory build
     /// that reached here would declare an extra local and shift every subsequent
     /// index, so the byte-identity of its output is enforced here instead of
@@ -1238,7 +1258,8 @@ impl RegionEmit {
         let allocated = [self.dst, self.src, self.counter]
             .into_iter()
             .flatten()
-            .count();
+            .count()
+            + self.fresh as usize;
         vec![(1, ValType::I32); allocated]
     }
 
@@ -1921,6 +1942,266 @@ pub(crate) fn emit_stack_epilogue(func: &mut Function, layout: &FrameLayout) {
     func.instruction(&Instruction::I32Const(frame_size));
     func.instruction(&Instruction::I32Add);
     func.instruction(&Instruction::GlobalSet(STACK_POINTER_GLOBAL));
+}
+
+/// The most scalar comparisons an array comparison emits inline. A longer array
+/// is compared by a loop over its elements.
+const EQUALITY_UNROLL_LIMIT_LEAVES: u64 = 16;
+
+/// Emits the value comparison of two compounds of type `kind`, leaving `1` on
+/// the stack when `==` (or, with `negate`, `!=`) holds and `0` otherwise.
+///
+/// `left` and `right` are locals holding the operands' addresses. Equality of a
+/// struct or an array is equality of every scalar it holds, so the comparison
+/// walks the type and compares leaf against leaf at the same offset in both
+/// operands. It is not a comparison of the two byte regions: the padding
+/// between a struct's fields holds no value and nothing keeps it equal between
+/// two equal structs. It is not a comparison of the two addresses either, which
+/// is what `i32.eq` over the operands would be (#384).
+///
+/// The emitted shape is
+///
+/// ```text
+/// block (result i32)
+///   block
+///     ;; for each leaf: load both, compare, `br_if` out of the inner block
+///     i32.const <equal>
+///     br 1
+///   end
+///   i32.const <different>
+/// end
+/// ```
+///
+/// so the first leaf that differs ends the comparison.
+///
+/// # Errors
+///
+/// Returns the layout's own refusal for a type that describes no bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_compound_equality(
+    func: &mut Function,
+    region: &mut RegionEmit,
+    kind: &TypeInfoKind,
+    ctx: &TypedContext,
+    module_path: &[String],
+    left: u32,
+    right: u32,
+    negate: bool,
+) -> Result<(), CodegenError> {
+    func.instruction(&Instruction::Block(BlockType::Result(ValType::I32)));
+    func.instruction(&Instruction::Block(BlockType::Empty));
+    let operands = EqualityOperands {
+        left: MemAddr { local: left, offset: 0 },
+        right: MemAddr { local: right, offset: 0 },
+        differ_depth: 0,
+    };
+    emit_branch_where_leaves_differ(func, region, kind, ctx, module_path, operands)?;
+    func.instruction(&Instruction::I32Const(i32::from(!negate)));
+    func.instruction(&Instruction::Br(1));
+    func.instruction(&Instruction::End);
+    func.instruction(&Instruction::I32Const(i32::from(negate)));
+    func.instruction(&Instruction::End);
+    Ok(())
+}
+
+/// Where the two operands of a compound comparison are, and how far out the
+/// block to leave on a difference is.
+#[derive(Clone, Copy)]
+struct EqualityOperands {
+    left: MemAddr,
+    right: MemAddr,
+    /// The label depth of the "the operands differ" block from here: `0` at the
+    /// top, one more inside each element loop.
+    differ_depth: u32,
+}
+
+impl EqualityOperands {
+    /// The same operands, `bytes` further into both.
+    fn displaced(self, bytes: u32) -> Self {
+        let displace = |addr: MemAddr| MemAddr {
+            local: addr.local,
+            offset: addr
+                .offset
+                .checked_add(bytes)
+                .expect("a field or element offset lies within its type, whose size fits u32"),
+        };
+        Self {
+            left: displace(self.left),
+            right: displace(self.right),
+            differ_depth: self.differ_depth,
+        }
+    }
+}
+
+/// Emits, for every scalar a value of `kind` holds, a branch to the "differ"
+/// block taken when the two operands disagree on it.
+fn emit_branch_where_leaves_differ(
+    func: &mut Function,
+    region: &mut RegionEmit,
+    kind: &TypeInfoKind,
+    ctx: &TypedContext,
+    module_path: &[String],
+    operands: EqualityOperands,
+) -> Result<(), CodegenError> {
+    match kind {
+        TypeInfoKind::Struct(name, _)
+        | TypeInfoKind::Custom(name)
+        | TypeInfoKind::Qualified(name)
+        | TypeInfoKind::QualifiedName(name) => {
+            if let Some((struct_info, defining_path)) =
+                resolve_struct_with_defining_path(kind, ctx, module_path)
+            {
+                // A field's type resolves in the file that defines the struct,
+                // which is also where its layout was computed.
+                let (_, slots) = compute_struct_field_layout(&struct_info, ctx, &defining_path)?;
+                for slot in &slots {
+                    emit_branch_where_leaves_differ(
+                        func,
+                        region,
+                        &slot.type_kind,
+                        ctx,
+                        &defining_path,
+                        operands.displaced(slot.offset),
+                    )?;
+                }
+                Ok(())
+            } else if resolves_to_enum(kind, ctx, module_path) {
+                emit_branch_where_words_differ(func, 4, operands);
+                Ok(())
+            } else {
+                Err(CodegenError::StructNotFoundInTypeContext { name: name.clone() })
+            }
+        }
+        TypeInfoKind::Array(elem_type, length) => {
+            let elem_kind = &elem_type.kind;
+            let elem_size = type_byte_size(elem_kind, ctx, module_path)?;
+            let elem_leaves = equality_leaf_count(elem_kind, ctx, module_path)?;
+            if *length == 0 || elem_leaves == 0 {
+                // Nothing to compare: two values of a type that holds no scalar
+                // are equal.
+                return Ok(());
+            }
+            if elem_leaves.saturating_mul(u64::from(*length)) <= EQUALITY_UNROLL_LIMIT_LEAVES {
+                for index in 0..*length {
+                    emit_branch_where_leaves_differ(
+                        func,
+                        region,
+                        elem_kind,
+                        ctx,
+                        module_path,
+                        operands.displaced(index * elem_size),
+                    )?;
+                }
+                return Ok(());
+            }
+            cov_mark::hit!(wasm_codegen_compound_equality_loop);
+            // Two cursors walk the operands an element at a time while a counter
+            // runs from the length down to zero. All three are this loop's own:
+            // the element comparison inside may open a loop of its own.
+            let (left, right, remaining) = (region.fresh(), region.fresh(), region.fresh());
+            for (cursor, operand) in [(left, operands.left), (right, operands.right)] {
+                emit_ptr_offset_addr(func, operand.local, operand.offset);
+                func.instruction(&Instruction::LocalSet(cursor));
+            }
+            #[allow(clippy::cast_possible_wrap)]
+            func.instruction(&Instruction::I32Const(*length as i32));
+            func.instruction(&Instruction::LocalSet(remaining));
+            func.instruction(&Instruction::Loop(BlockType::Empty));
+            emit_branch_where_leaves_differ(
+                func,
+                region,
+                elem_kind,
+                ctx,
+                module_path,
+                EqualityOperands {
+                    left: MemAddr { local: left, offset: 0 },
+                    right: MemAddr { local: right, offset: 0 },
+                    differ_depth: operands.differ_depth + 1,
+                },
+            )?;
+            for cursor in [left, right] {
+                func.instruction(&Instruction::LocalGet(cursor));
+                #[allow(clippy::cast_possible_wrap)]
+                func.instruction(&Instruction::I32Const(elem_size as i32));
+                func.instruction(&Instruction::I32Add);
+                func.instruction(&Instruction::LocalSet(cursor));
+            }
+            func.instruction(&Instruction::LocalGet(remaining));
+            func.instruction(&Instruction::I32Const(1));
+            func.instruction(&Instruction::I32Sub);
+            func.instruction(&Instruction::LocalTee(remaining));
+            func.instruction(&Instruction::BrIf(0));
+            func.instruction(&Instruction::End);
+            Ok(())
+        }
+        TypeInfoKind::Bool | TypeInfoKind::Number(_) | TypeInfoKind::Enum(_, _) => {
+            emit_branch_where_words_differ(func, element_size(kind), operands);
+            Ok(())
+        }
+        // None of these describes bytes, and the size boundary owns the refusal
+        // each of them gets.
+        TypeInfoKind::String
+        | TypeInfoKind::Unit
+        | TypeInfoKind::Generic(_)
+        | TypeInfoKind::Function(_)
+        | TypeInfoKind::Spec(_) => type_byte_size(kind, ctx, module_path).map(|_| ()),
+    }
+}
+
+/// How many scalars a value of `kind` holds: the number of comparisons an
+/// unrolled equality of it takes. Saturates rather than overflowing, since the
+/// only question asked of it is whether it is small.
+fn equality_leaf_count(
+    kind: &TypeInfoKind,
+    ctx: &TypedContext,
+    module_path: &[String],
+) -> Result<u64, CodegenError> {
+    match kind {
+        TypeInfoKind::Array(elem_type, length) => {
+            Ok(equality_leaf_count(&elem_type.kind, ctx, module_path)?
+                .saturating_mul(u64::from(*length)))
+        }
+        _ => match resolve_struct_with_defining_path(kind, ctx, module_path) {
+            Some((struct_info, defining_path)) => {
+                let (_, slots) = compute_struct_field_layout(&struct_info, ctx, &defining_path)?;
+                slots.iter().try_fold(0u64, |leaves, slot| {
+                    Ok(leaves.saturating_add(equality_leaf_count(
+                        &slot.type_kind,
+                        ctx,
+                        &defining_path,
+                    )?))
+                })
+            }
+            None => Ok(1),
+        },
+    }
+}
+
+/// Emits the comparison of one scalar of `bytes` bytes at the operands'
+/// addresses, branching to the "differ" block when the two disagree.
+///
+/// A scalar narrower than 32 bits is read zero-extended on both sides, so its
+/// stored bytes are what is compared; a 128-bit one is its two `i64` words.
+fn emit_branch_where_words_differ(func: &mut Function, bytes: u32, operands: EqualityOperands) {
+    let words: &[(u32, CopyWidth)] = match bytes {
+        1 => &[(0, CopyWidth::I8)],
+        2 => &[(0, CopyWidth::I16)],
+        4 => &[(0, CopyWidth::I32)],
+        8 => &[(0, CopyWidth::I64)],
+        wide::BYTES => &[(0, CopyWidth::I64), (8, CopyWidth::I64)],
+        _ => unreachable!("no scalar is {bytes} bytes wide"),
+    };
+    for &(displacement, width) in words {
+        for operand in [operands.left, operands.right] {
+            func.instruction(&Instruction::LocalGet(operand.local));
+            func.instruction(&width.load(operand.offset + displacement));
+        }
+        func.instruction(&match width {
+            CopyWidth::I64 => Instruction::I64Ne,
+            CopyWidth::I32 | CopyWidth::I16 | CopyWidth::I8 => Instruction::I32Ne,
+        });
+        func.instruction(&Instruction::BrIf(operands.differ_depth));
+    }
 }
 
 #[cfg(test)]

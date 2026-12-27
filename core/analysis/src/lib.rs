@@ -269,6 +269,14 @@
 //!   to negative numbers. A restriction is stated with `assume`. See
 //!   [`rules::negated_uzumaki`].
 //!
+//! ### Struct and array comparisons (A061)
+//!
+//! - A061: the right operand of a struct or array `==` or `!=` must not
+//!   contain a call. The comparison reads the left operand after the right one
+//!   is evaluated, so a call there could change the value being compared. The
+//!   call's result is bound with `let` first. See
+//!   [`rules::call_in_compound_comparison`].
+//!
 //! ### Arithmetic-Mode Annotations (A053, A054)
 //!
 //! - A053: `checked(e)` and `wrapping(e)` must contain an operator to govern.
@@ -557,6 +565,7 @@ mod tests {
             AnalysisDiagnostic::StaticDataExceedsMemory { data: errors::ConstantData { items: Vec::new(), total: 0 }, refusal: inference_compiler_interface::StaticDataError { data_bytes: 0, stack_bytes: 0, stack_requested: false, pages: 1 }, chain_bytes: 0, layout: MemoryLayout::default(), location: dummy_location() },
             AnalysisDiagnostic::ConversionAlwaysTraps { expression: "X as u8".to_string(), operand_source: "X".to_string(), value: 300.into(), from: inference_type_checker::type_info::NumberType::U16, to: inference_type_checker::type_info::NumberType::U8, wrapped: 44.into(), location: dummy_location() },
             AnalysisDiagnostic::NegatedUzumaki { op: "-", restriction: "x < 0", location: dummy_location() },
+            AnalysisDiagnostic::CallInCompoundComparison { operator: "==", location: dummy_location() },
         ];
 
         let rules = rules::all_rules();

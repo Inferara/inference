@@ -27,6 +27,7 @@ mod cast;
 mod cast_examples;
 mod checked_arith;
 mod checked_link;
+mod compound_equality;
 mod div_overflow;
 mod enum_abi;
 mod export_abi_descriptor;

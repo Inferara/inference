@@ -818,6 +818,10 @@ pub enum AnalysisDiagnostic {
     #[error("`{op}@` draws the same values as `@`, so the `{op}` changes nothing; write `@`, and to restrict the drawn value bind it with `let x: T = @;` and state the condition, as in `assume {{ assert({restriction}); }}`")]
     NegatedUzumaki { op: &'static str, restriction: &'static str, location: Location },
 
+    /// `operator` is `==` or `!=` as written.
+    #[error("a call in the right operand of a struct or array `{operator}` runs after the left operand is named and before it is compared, so it could change the value being compared; bind the call's result with `let` before the comparison and use the binding here")]
+    CallInCompoundComparison { operator: &'static str, location: Location },
+
     #[error("enum `{name}` has no variants")]
     EmptyEnumDefinition { name: String, location: Location },
 
@@ -1293,7 +1297,8 @@ impl AnalysisDiagnostic {
             | AnalysisDiagnostic::ArrayIndexNotProvenInBounds { location, .. }
             | AnalysisDiagnostic::AssertAlwaysFails { location }
             | AnalysisDiagnostic::ConversionAlwaysTraps { location, .. }
-            | AnalysisDiagnostic::NegatedUzumaki { location, .. } => location,
+            | AnalysisDiagnostic::NegatedUzumaki { location, .. }
+            | AnalysisDiagnostic::CallInCompoundComparison { location, .. } => location,
         }
     }
 
@@ -1361,6 +1366,7 @@ impl AnalysisDiagnostic {
             AnalysisDiagnostic::StaticDataExceedsMemory { .. } => "A058",
             AnalysisDiagnostic::ConversionAlwaysTraps { .. } => "A059",
             AnalysisDiagnostic::NegatedUzumaki { .. } => "A060",
+            AnalysisDiagnostic::CallInCompoundComparison { .. } => "A061",
         }
     }
 }

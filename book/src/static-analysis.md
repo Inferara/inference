@@ -364,6 +364,7 @@ is rejected rather than silently mis-lowered.
 | A015 | compound literals appear only in supported positions |
 | A016 | compound-returning function calls appear only in `let` or `return` |
 | A017 | assignment from a compound-returning function call is rejected |
+| A061 | the right operand of a struct or array `==` or `!=` contains no call |
 | A018 | method-call chains on compound-returning function calls are rejected |
 | A026 | nested compound type depth must not exceed the maximum |
 | A029 | compound literals in compound assignments are rejected |
@@ -379,6 +380,13 @@ bytes, so it fences off every position that would need to hold *a* value of
 it — literal, binding, parameter, return, field, `self` receiver — rather
 than one unsupported expression shape. Declaring such a struct, and using it
 as a pure method namespace, stays legal.
+
+A061 protects an order rather than a position. `a == b` over two structs or
+two arrays reads the bytes of `a` after `b` has been evaluated, so a call
+inside `b` runs in between, and a call can write to a compound it is handed.
+The comparison would then be of the `a` the call left behind. The rule refuses
+any call in the right operand; binding its result with `let` first gives the
+order the source shows.
 
 ### Values and indexing
 

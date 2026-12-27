@@ -7,6 +7,7 @@ pub mod array_uzumaki_as_argument;
 pub mod assert_always_fails;
 pub mod compound_literal_as_argument;
 pub mod break_inside_nondet_block;
+pub mod call_in_compound_comparison;
 pub mod break_outside_loop;
 pub mod combined_unary_operators;
 pub mod compound_literal_member_assign;
@@ -69,6 +70,7 @@ use assert_always_fails::AssertAlwaysFails;
 use compound_literal_as_argument::CompoundLiteralAsArgument;
 use break_inside_nondet_block::BreakInsideNonDetBlock;
 use break_outside_loop::BreakOutsideLoop;
+use call_in_compound_comparison::CallInCompoundComparison;
 use combined_unary_operators::CombinedUnaryOperators;
 use compound_literal_member_assign::CompoundLiteralMemberAssign;
 use compound_literal_position::CompoundLiteralPosition;
@@ -183,5 +185,6 @@ pub fn all_rules() -> &'static [&'static dyn crate::rule::Rule] {
         &StaticDataExceedsMemory,
         &ConversionAlwaysTraps,
         &NegatedUzumaki,
+        &CallInCompoundComparison,
     ]
 }
