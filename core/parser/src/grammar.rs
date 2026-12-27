@@ -974,20 +974,50 @@ mod tests {
         }
     }
 
+    /// A parameter and a struct field take the contextual keywords `type`,
+    /// `from` and `spec` as names, as a `let` and a function name do (#395).
     #[test]
-    fn the_type_identifier_in_a_parameter_or_field_reports_no_alias() {
-        // Both positions dispatch on the bare `Ident` token and so refuse every
-        // contextual keyword. The cascade that follows is pre-existing, but the
-        // parameter one re-enters this file's item dispatch and reaches the alias
-        // rule; an alias claim inside it would blame a declaration nobody wrote.
-        // The field position is pinned beside it as the other half of the pair
-        // the `IDENT_LIKE` documentation names.
-        for src in ["fn f(type: i32) -> i32 { return 1; }", "struct S { type: i32; }"] {
+    fn a_contextual_keyword_names_a_parameter_or_a_field() {
+        for word in ["type", "from", "spec"] {
+            for src in [
+                format!("fn f({word}: i32) -> i32 {{ return {word}; }}"),
+                format!("fn f(a: i32, mut {word}: i32) -> i32 {{ return a + {word}; }}"),
+                format!("external fn f({word}: i32) -> i32;"),
+                format!("struct S {{ {word}: i32; other: bool; }}"),
+                format!(
+                    "struct S {{ {word}: i32; }} fn g() -> i32 {{ let s: S = S {{ {word}: 42 }}; return s.{word}; }}"
+                ),
+            ] {
+                assert_clean(&src);
+            }
+        }
+        let src = "fn f(type: i32) -> i32 { return type; }";
+        let decl = first(src, SyntaxKind::ArgumentDeclaration);
+        assert_eq!(
+            decl.child(SyntaxKind::Identifier).map(|n| n.text(src)),
+            Some("type")
+        );
+        let src = "struct S { spec: i32; }";
+        let field = first(src, SyntaxKind::StructField);
+        assert_eq!(
+            field.child(SyntaxKind::Identifier).map(|n| n.text(src)),
+            Some("spec")
+        );
+    }
+
+    /// `self` stays the receiver in a parameter list and no field name, and a
+    /// keyword spelling with no `:` after it is no name: each is reported, and
+    /// none of them as an alias nobody wrote.
+    #[test]
+    fn a_keyword_that_names_no_parameter_or_field_is_still_an_error() {
+        for src in [
+            "fn f(self: i32) -> i32 { return 1; }",
+            "struct S { self: i32; }",
+            "struct S { type; }",
+            "struct S { spec x: i32; }",
+        ] {
             let (_root, msgs) = parse_messages(src);
-            assert!(
-                !msgs.is_empty(),
-                "{src:?} is expected to stay a parse error"
-            );
+            assert!(!msgs.is_empty(), "{src:?} is expected to stay a parse error");
             assert!(
                 !msgs.iter().any(|m| m == TYPE_ALIAS_MESSAGE),
                 "{src:?} declares no alias, so it must not report one; got {msgs:?}"

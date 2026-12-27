@@ -44,7 +44,7 @@ const MUT_PARAMETER_MISSING_TYPE_MESSAGE: &str = "a `mut` parameter needs a type
 /// the `mut` before it is not a second fault.
 fn mut_qualifies_a_binding(p: &Parser) -> bool {
     p.nth_at(1, SyntaxKind::SelfKw)
-        || (types::PLAIN_NAME_START.contains(p.nth(1)) && p.nth_at(2, SyntaxKind::Colon))
+        || (types::at_declared_member_name(p, 1) && p.nth_at(2, SyntaxKind::Colon))
 }
 
 /// Which diagnostic a non-qualifying `mut` at the cursor earns. Reached only
@@ -67,7 +67,9 @@ fn stray_mut_message(p: &Parser) -> &'static str {
 /// - `mut ident :` → `argument_declaration`
 /// - `_ :` → `ignore_argument`
 /// - `ident :` → `argument_declaration`, and `unit :` too, so a parameter
-///   named with the reserved word is refused as a name rather than as a type
+///   named with the reserved word is refused as a name rather than as a type;
+///   the contextual keywords `type`, `from` and `spec` name a parameter the
+///   same way
 /// - otherwise → a bare `_type` (the `TypeOnly` arm)
 ///
 /// A `mut` qualifying none of the binding forms is reported and dropped before
@@ -94,7 +96,7 @@ fn argument(p: &mut Parser) {
             }
         }
         SyntaxKind::Underscore if p.nth_at(1, SyntaxKind::Colon) => ignore_argument(p),
-        kind if types::PLAIN_NAME_START.contains(kind) && p.nth_at(1, SyntaxKind::Colon) => {
+        _ if types::at_declared_member_name(p, 0) && p.nth_at(1, SyntaxKind::Colon) => {
             argument_declaration(p);
         }
         _ => {

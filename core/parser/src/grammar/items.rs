@@ -280,7 +280,8 @@ pub(crate) fn struct_definition(p: &mut Parser) {
         match p.current() {
             // A field named `unit` is still a field: routing it here is what
             // lets the name be refused as one instead of as a stray member.
-            kind if types::PLAIN_NAME_START.contains(kind) => {
+            // So is one named with a contextual keyword (`type: i32;`).
+            _ if types::at_declared_member_name(p, 0) => {
                 struct_field(p);
                 p.expect(SyntaxKind::Semi);
             }

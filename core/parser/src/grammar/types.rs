@@ -58,12 +58,13 @@ pub(crate) fn at_type_start(p: &Parser) -> bool {
 /// declaration's own name is such a position too, so `fn type() { }` and
 /// `let type: i32 = 5;` both bind the keyword spelling.
 ///
-/// This set widens the identifier *rule*, not every identifier *position*. Two
-/// positions are decided by a dispatch on the bare `Ident` token before
-/// [`identifier`] is ever reached, and so reject all four spellings: a parameter
-/// name (`argument` routes on `Ident` followed by `:`) and a struct-field name
-/// (the struct body loop routes on `Ident`). `fn f(type: i32)` and
-/// `struct S { type: i32; }` are parse errors, and always have been.
+/// A parameter name and a struct-field name are decided by a dispatch on the
+/// token before [`identifier`] is reached. That dispatch takes `type`, `from`
+/// and `spec` when a `:` follows (see [`at_declared_member_name`]), so
+/// `fn f(type: i32)` and `struct S { type: i32; }` bind the spelling as
+/// `let type: i32 = 5;` does. `self` is the one spelling those two positions
+/// refuse: in a parameter list it is the receiver, and a field of that name
+/// would be read through `self.self`.
 ///
 /// The leading-keyword dispatch in items/statements (`item`, `definition`,
 /// `statement`) routes a `spec`/`type` at the head of a definition or statement
@@ -116,6 +117,23 @@ pub(crate) fn at_name_start(p: &Parser) -> bool {
 /// one would leave it to be read as whatever the position expects next.
 pub(crate) const PLAIN_NAME_START: TokenSet =
     TokenSet::new(&[SyntaxKind::Ident, SyntaxKind::UnitKw]);
+
+/// The contextual keywords a parameter or a struct field may be named with:
+/// the [`IDENT_LIKE`] spellings other than `self`.
+const MEMBER_NAME_KEYWORDS: TokenSet =
+    TokenSet::new(&[SyntaxKind::TypeKw, SyntaxKind::FromKw, SyntaxKind::SpecKw]);
+
+/// Whether the token `n` ahead names a parameter or a struct field: a
+/// [`PLAIN_NAME_START`] token, or one of the contextual keywords `type`, `from`
+/// and `spec` with the `:` of the declaration after it.
+///
+/// The `:` is what makes a keyword spelling a name here. Without it the token
+/// is left to the position's own diagnostic, so a stray `type` in a struct body
+/// or a parameter list is reported as it was.
+pub(crate) fn at_declared_member_name(p: &Parser, n: usize) -> bool {
+    PLAIN_NAME_START.contains(p.nth(n))
+        || (MEMBER_NAME_KEYWORDS.contains(p.nth(n)) && p.nth_at(n + 1, SyntaxKind::Colon))
+}
 
 /// Parses a `_type`: an embedded type, a bracketed generic name, or a name
 /// (`_type`). Hidden rule: emits no node of its own.
