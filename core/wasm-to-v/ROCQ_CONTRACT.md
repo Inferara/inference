@@ -2434,7 +2434,7 @@ entries are matched by name, not position.
   declaration. The check is purely lexical (mode-independent) and fires
   in both compile and proof modes, so no Inference-compiled program can
   reach the codegen stage with non-det syntax outside a spec.
-- **P001–P022** (fatal, `core/wasm-codegen/src/hassert/diag.rs`): a
+- **P001–P023** (fatal, `core/wasm-codegen/src/hassert/diag.rs`): a
   specification function that cannot be encoded as an obligation — or
   whose obligation says nothing — aborts code generation
   (`CodegenError::UntranslatableSpec`) rather than silently emitting an
@@ -2464,7 +2464,7 @@ entries are matched by name, not position.
   | P019 | A `let … = @;` inside an `if` arm, an `assume` block or a plain nested block of a `unique` block or of a `unique`-quantified function body. A `unique` scope compares the values drawn directly in it; one drawn deeper is unconstrained on the path that skips it, or simply left out of the comparison |
   | P020 | A `unique` block, or a `unique`-quantified function, that draws no value of its own (empty, asserts only, or drawing only under nested quantifiers): it would claim no more than a plain block, or an `exists` function |
   | P021 | `unique` blocks nested more than three deep, in any kind of body: each level states its block twice, so the obligation doubles per level |
-  | P022 | A specification function whose obligation is over `SPEC_FN_MAX_OBLIGATION_NODES` (65536) `hassert` and term constructors. A `let` is not a binder of the emitted claim: every read of the name is replaced by the term it was bound to, so a chain of `let`s that each read the one before twice doubles at every step. Copies are counted before they are made, so a chain of any length is refused at once; reported once, at the function's name. Bind the repeated value with a quantified variable (`let v: T = @; assume { assert(v == (<expr>)); }`), which the claim then reads as one variable, or state the property in several spec functions |
+  | P023 | A specification function whose obligation is over `SPEC_FN_MAX_OBLIGATION_NODES` (65536) `hassert` and term constructors. A `let` is not a binder of the emitted claim: every read of the name is replaced by the term it was bound to, so a chain of `let`s that each read the one before twice doubles at every step. Copies are counted before they are made, so a chain of any length is refused at once; reported once, at the function's name. Bind the repeated value with a quantified variable (`let v: T = @; assume { assert(v == (<expr>)); }`), which the claim then reads as one variable, or state the property in several spec functions |
 
 - **The reachability pre-scan's no-return rule** (fatal,
   `core/wasm-codegen/src/hassert/reach.rs`): an `exists`/`unique` body

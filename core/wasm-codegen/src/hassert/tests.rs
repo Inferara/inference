@@ -97,7 +97,7 @@ fn translate_under(ctx: &TypedContext, default: ArithMode) -> (HSpecMap, Vec<Str
     let budget = super::SPEC_FN_MAX_OBLIGATION_NODES / NODE_BUDGET_MARGIN;
     let (map, diagnostics) = translate_within(ctx, default, budget);
     assert!(
-        !diagnostics.iter().any(|d| d.contains("error[P022]")),
+        !diagnostics.iter().any(|d| d.contains("error[P023]")),
         "{NODE_BUDGET_MARGIN_ADVICE}: {diagnostics:?}"
     );
     (map, diagnostics)

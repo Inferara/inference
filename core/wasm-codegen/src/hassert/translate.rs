@@ -447,7 +447,7 @@ impl Env {
 }
 
 /// How many nodes one specification function's obligation may hold —
-/// [`PCode::P022`] past it.
+/// [`PCode::P023`] past it.
 ///
 /// A node is one [`HAssert`] or [`HTerm`] constructor, as
 /// [`HAssert::node_count`] counts them; a 128-bit operand counts by the terms
@@ -882,7 +882,7 @@ pub(super) struct SpecFnTranslator<'a> {
     /// Nodes this function's translation has copied so far; see
     /// [`Self::charge_nodes`].
     nodes_copied: usize,
-    /// Set once the obligation has passed `node_budget` and [`PCode::P022`] is
+    /// Set once the obligation has passed `node_budget` and [`PCode::P023`] is
     /// recorded. Nothing is copied and no statement is translated from then on.
     oversized: bool,
     /// What a `let … = @;` is bound to when a `unique` block has already
@@ -5836,7 +5836,7 @@ impl<'a> SpecFnTranslator<'a> {
     /// first: such copies are the only way an obligation outgrows its source,
     /// and a doubling chain is only cheap to refuse while its last copies have
     /// not been made. The caller that gets `false` answers with its usual error
-    /// sentinel. [`PCode::P022`] is recorded by the charge that crosses the
+    /// sentinel. [`PCode::P023`] is recorded by the charge that crosses the
     /// budget, and only by that one.
     ///
     /// A copy is charged when it is made, whether or not the obligation keeps
@@ -5852,14 +5852,14 @@ impl<'a> SpecFnTranslator<'a> {
         !self.oversized
     }
 
-    /// Records [`PCode::P022`] at the specification function, once.
+    /// Records [`PCode::P023`] at the specification function, once.
     fn refuse_oversized(&mut self) {
         if self.oversized {
             return;
         }
         self.oversized = true;
         let message = oversized_obligation_message(&self.fn_name, self.node_budget);
-        self.error(PCode::P022, self.fn_location, message);
+        self.error(PCode::P023, self.fn_location, message);
     }
 
     /// One more copy of `term`, or the zero sentinel once the budget is spent.
@@ -6498,7 +6498,7 @@ fn operand_may_fail(operand: &HWideOperand) -> bool {
     operand.terms().any(term_may_fail)
 }
 
-/// The [`PCode::P022`] message for the specification function `name`.
+/// The [`PCode::P023`] message for the specification function `name`.
 ///
 /// The parentheses around `<expr>` are part of the remedy: `==` binds tighter
 /// than `&`, `|` and `^`, so without them `v == a ^ b` compares `v` with `a`.
@@ -7790,7 +7790,7 @@ mod tests {
         assert_eq!(translator.repeat_term(&term), zero_sentinel());
         let diagnostics = translator.take_diagnostics();
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert!(diagnostics[0].to_string().contains("error[P022]"));
+        assert!(diagnostics[0].to_string().contains("error[P023]"));
     }
 
     /// `i8` and `i16` are read at `i32` width, so a value that overflows the

@@ -533,7 +533,7 @@ function.
   So the worst case is existential, at 192 of 256, leaving 64 levels for the
   claim. The executable unrolling's own cap is far larger; the two measure different things
   (instruction count versus obligation nesting depth).
-- **65536 nodes per obligation** (**P022**), where a node is one constructor of the emitted
+- **65536 nodes per obligation** (**P023**), where a node is one constructor of the emitted
   assertion or of a term in it, and a 128-bit operand counts by the terms it holds. A `let`
   in a specification names a term rather than storing a value, so every read of the name is
   one more copy of the term, and a chain of `let`s that each read the one before twice doubles
@@ -609,7 +609,7 @@ function.
 | P019 | a `let … = @;` inside an `if` arm, an `assume` block or a plain block of a `unique` block or `unique` body | a `unique` scope compares only the values drawn directly in it |
 | P020 | a `unique` block or `unique` body that draws no value of its own | with nothing to single out it claims no more than a plain block, or an `exists` function |
 | P021 | `unique` blocks nested more than three deep | each level states its block twice, so the obligation doubles per level |
-| P022 | an obligation over `SPEC_FN_MAX_OBLIGATION_NODES` nodes, reported at the function's name | a `let` is inlined at every read, so a chain of `let`s can double at every step; bind the repeated value once with a quantified variable, or split the claim |
+| P023 | an obligation over `SPEC_FN_MAX_OBLIGATION_NODES` nodes, reported at the function's name | a `let` is inlined at every read, so a chain of `let`s can double at every step; bind the repeated value once with a quantified variable, or split the claim |
 
 Memory-content assertions — addresses, points-to, iterated heaps — are out of scope entirely.
 The surface language cannot express them, and the properties this encoding *can* state are
@@ -619,7 +619,7 @@ scalar leaves express exactly.
 ## Related Documents
 
 - [`core/wasm-to-v/ROCQ_CONTRACT.md`](../../wasm-to-v/ROCQ_CONTRACT.md) — the emitted `.v`
-  contract, including the full `P001`–`P022` registry
+  contract, including the full `P001`–`P023` registry
 - [`docs/arrays-and-memory.md`](arrays-and-memory.md) — the executable lowering of the same
   aggregates, including `compute_struct_field_layout`, whose order the leaf enumeration
   shares

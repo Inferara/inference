@@ -290,7 +290,7 @@ pub(crate) enum PCode {
     /// crossed the limit: that read is no more at fault than the ones before
     /// it. It ends the translation of its function, whose later statements are
     /// not judged.
-    P022,
+    P023,
 }
 
 impl fmt::Display for PCode {
@@ -317,7 +317,7 @@ impl fmt::Display for PCode {
             PCode::P019 => "P019",
             PCode::P020 => "P020",
             PCode::P021 => "P021",
-            PCode::P022 => "P022",
+            PCode::P023 => "P023",
         };
         f.write_str(code)
     }
