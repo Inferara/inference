@@ -1822,4 +1822,100 @@ fn touch_array(a: [i32; 2]) -> i32 {
             );
         }
     }
+
+    /// Issue #387: a compound an `external fn` returns is a value, not the
+    /// address the foreign body happened to hand back.
+    ///
+    /// The library's two functions return their argument's address, which is
+    /// correct under the raw interface: the bytes there are the value asked
+    /// for. Binding that address as the new variable made it an alias of the
+    /// argument, so the write to `q.x` below also changed `p.x` and `probe`
+    /// returned `99099`. Each probe packs both variables into one number, so
+    /// the value states that the copy holds what was returned and that the
+    /// original kept what it had.
+    #[test]
+    fn a_compound_returned_by_an_extern_is_copied_into_its_binding() {
+        cov_mark::check_count!(wasm_codegen_extern_compound_return_copied, 3);
+        let lib_wasm = wat::parse_str(
+            r#"
+            (module
+              (func (export "identity") (param i32) (result i32)
+                local.get 0)
+              (func (export "same") (param i32) (result i32)
+                local.get 0))
+            "#,
+        )
+        .expect("aliaslib WAT assembles");
+        let lib_dir = TempLibDir::new("extern_return_alias");
+        lib_dir.write_module(Path::new("aliaslib.wasm"), &lib_wasm);
+
+        let main_source = "\
+struct Pair {
+    x: i32;
+    y: i32;
+}
+
+external fn identity(p: Pair) -> Pair;
+external fn same(xs: [i32; 3]) -> [i32; 3];
+use { identity, same } from aliaslib;
+
+pub fn probe() -> i32 {
+    let p: Pair = Pair { x: 1, y: 2 };
+    let mut q: Pair = identity(p);
+    q.x = 99;
+    return p.x * 1000 + q.x;
+}
+
+pub fn probe_source_written() -> i32 {
+    let mut p: Pair = Pair { x: 1, y: 2 };
+    let q: Pair = identity(p);
+    p.y = 77;
+    return q.x * 10000 + q.y * 1000 + p.y;
+}
+
+pub fn probe_array() -> i32 {
+    let a: [i32; 3] = [1, 2, 3];
+    let mut b: [i32; 3] = same(a);
+    b[0] = 99;
+    return a[0] * 100000 + b[0] * 100 + b[1] * 10 + b[2];
+}
+";
+
+        let (unified, _rocq) = compile_and_link(main_source, lib_dir.path(), "extern_return_alias");
+        inf_wasmparser::validate(&unified).expect("unified module is valid wasm");
+
+        let engine = Engine::default();
+        let module = Module::new(&engine, &unified)
+            .unwrap_or_else(|e| panic!("merged module rejected: {e}"));
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[])
+            .unwrap_or_else(|e| panic!("merged module failed to instantiate: {e}"));
+        let mut call = |name: &str| -> i32 {
+            let probe: TypedFunc<(), i32> = instance
+                .get_typed_func(&mut store, name)
+                .unwrap_or_else(|e| panic!("merged module must export `{name}`: {e}"));
+            probe
+                .call(&mut store, ())
+                .unwrap_or_else(|e| panic!("`{name}` failed: {e}"))
+        };
+
+        assert_eq!(
+            call("probe"),
+            1099,
+            "`q` is its own Pair: the write to `q.x` leaves `p.x` at 1. 99099 is \
+             the #387 bug, where `q` held `p`'s address"
+        );
+        assert_eq!(
+            call("probe_source_written"),
+            12077,
+            "and the other way round: a later write to `p.y` does not reach the \
+             `q` copied from it (12077, not 17777)"
+        );
+        assert_eq!(
+            call("probe_array"),
+            109_923,
+            "an array returned by an external is copied the same way (109923, \
+             not 9909923)"
+        );
+    }
 }

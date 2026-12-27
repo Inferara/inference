@@ -4972,9 +4972,22 @@ impl Compiler {
         let is_sret_call =
             is_compound_type && self.is_sret_function_call(arena, value_expr_id, ctx);
 
-        let reads_a_place = Self::reads_compound_place(arena, value_expr_id, ctx);
-        let is_array_copy = is_array_type && reads_a_place;
-        let is_struct_copy = is_struct_type && reads_a_place;
+        // A compound-returning call that is not an sret call is a call to an
+        // `external fn`, which hands back the address of its result instead of
+        // writing through a result pointer. That address is the foreign
+        // module's to choose — one of its arguments, for instance — so the
+        // binding takes a copy of the bytes, as it does of a place's. Keeping
+        // the address would make the binding an alias of whatever it points
+        // into, and a write through one would change the other (#387).
+        let is_extern_compound_call =
+            is_compound_type && !is_sret_call && Self::is_function_call(arena, value_expr_id);
+        if is_extern_compound_call {
+            cov_mark::hit!(wasm_codegen_extern_compound_return_copied);
+        }
+        let copies_its_source =
+            is_extern_compound_call || Self::reads_compound_place(arena, value_expr_id, ctx);
+        let is_array_copy = is_array_type && copies_its_source;
+        let is_struct_copy = is_struct_type && copies_its_source;
 
         if is_sret_call {
             self.lower_sret_var_init(arena, value_expr_id, slot.single(), name, ctx);
@@ -4994,6 +5007,15 @@ impl Compiler {
             self.lower_expression(arena, value_expr_id, ctx, Some(name));
             self.init_zero_elision = false;
             self.emit_local_set(slot);
+        }
+    }
+
+    /// Whether an expression is a function call, seen through parentheses and
+    /// arithmetic-mode annotations.
+    fn is_function_call(arena: &AstArena, expr_id: ExprId) -> bool {
+        match arena.transparent_inner(expr_id) {
+            Some(inner) => Self::is_function_call(arena, inner),
+            None => matches!(arena[expr_id].kind, Expr::FunctionCall { .. }),
         }
     }
 
