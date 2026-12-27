@@ -3411,6 +3411,115 @@ fn atomic_op_into_memoryless_main_is_rejected_not_silently() {
     }
 }
 
+/// Issue #389: an import is satisfied only by an export of the same signature.
+///
+/// The main module imports `a::f` as `() -> i32` and only re-exports it, so no
+/// call site in the output would fail validation if the provider's `() -> i64`
+/// body took its place: the merge used to return a valid module that exports
+/// `f` as `() -> i64`, a different interface from the one the main module
+/// declared.
+#[test]
+fn a_provider_whose_signature_differs_from_the_import_is_rejected() {
+    let main = wasm(
+        r#"
+        (module
+          (type (func (result i32)))
+          (import "a" "f" (func (type 0)))
+          (export "f" (func 0)))
+        "#,
+    );
+    let provider = wasm(
+        r#"
+        (module
+          (func (export "f") (result i64)
+            i64.const 4294967297))
+        "#,
+    );
+
+    let err = link(&main, &[&provider]).expect_err("a mismatched provider must be rejected");
+
+    match &err {
+        LinkError::ImportSignatureMismatch { module, field, expected, found } => {
+            assert_eq!((module.as_str(), field.as_str()), ("a", "f"));
+            assert_eq!((expected.as_str(), found.as_str()), ("() -> i32", "() -> i64"));
+        }
+        other => panic!("expected ImportSignatureMismatch, got {other:?}"),
+    }
+    assert_eq!(
+        err.to_string(),
+        "import `a::f` is declared as `() -> i32`, but the function external module `a` \
+         exports as `f` is `() -> i64`"
+    );
+}
+
+/// The check compares parameters as well as results, and a provider of the
+/// declared signature still links.
+#[test]
+fn a_provider_is_matched_on_parameters_and_results() {
+    let main = wasm(
+        r#"
+        (module
+          (type (func (param i32 i64) (result i32)))
+          (import "a" "f" (func (type 0)))
+          (export "f" (func 0)))
+        "#,
+    );
+    let swapped = wasm(
+        r#"
+        (module
+          (func (export "f") (param i64 i32) (result i32)
+            local.get 1))
+        "#,
+    );
+    let matching = wasm(
+        r#"
+        (module
+          (func (export "f") (param i32 i64) (result i32)
+            local.get 0))
+        "#,
+    );
+
+    match link(&main, &[&swapped]).expect_err("swapped parameters must be rejected") {
+        LinkError::ImportSignatureMismatch { expected, found, .. } => {
+            assert_eq!(expected, "(i32, i64) -> i32");
+            assert_eq!(found, "(i64, i32) -> i32");
+        }
+        other => panic!("expected ImportSignatureMismatch, got {other:?}"),
+    }
+    let linked = link(&main, &[&matching]).expect("a matching provider links");
+    inf_wasmparser::validate(&linked).expect("the merged module validates");
+}
+
+/// A provider whose export is one of its own imports, at another signature
+/// than the main module declares, does not get past the check either: whatever
+/// the link says about such a provider, it is not a module that exports `f`
+/// at the provider's signature.
+#[test]
+fn a_provider_re_exporting_its_own_import_at_another_signature_is_rejected() {
+    let main = wasm(
+        r#"
+        (module
+          (type (func (result i32)))
+          (import "a" "f" (func (type 0)))
+          (export "f" (func 0)))
+        "#,
+    );
+    let provider = wasm(
+        r#"
+        (module
+          (type (func (result i64)))
+          (import "b" "g" (func (type 0)))
+          (export "f" (func 0)))
+        "#,
+    );
+
+    let err = link(&main, &[&provider]).expect_err("the re-exported import must not link");
+    assert!(
+        matches!(err, LinkError::ImportSignatureMismatch { .. }),
+        "expected ImportSignatureMismatch, got {err:?}"
+    );
+}
+
 #[test]
 fn ambiguous_import_across_two_externals_is_rejected() {
     // Defensive: two externals both export a signature-matching `sum`. The

@@ -39,6 +39,24 @@ impl FuncSig {
     }
 }
 
+impl std::fmt::Display for FuncSig {
+    /// The signature as `(i32, i64) -> i32`, with `()` for no results.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |types: &[ValType]| {
+            types
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        write!(f, "({}) -> ", list(&self.params))?;
+        match self.results.as_slice() {
+            [only] => write!(f, "{only}"),
+            results => write!(f, "({})", list(results)),
+        }
+    }
+}
+
 /// A type-section entry. Non-function composite types are retained as `Other`
 /// so that type indices stay aligned with the section they came from; the
 /// merge pass only ever copies function types into the output.

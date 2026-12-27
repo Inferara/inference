@@ -368,6 +368,28 @@ pub enum LinkError {
     )]
     AmbiguousImport { module: String, field: String },
 
+    /// The function an external module exports under the imported name does
+    /// not have the signature the import declares.
+    ///
+    /// Imports are resolved by `(module, field)`, and the merge replaces the
+    /// import with the provider's body under the provider's own type. Without
+    /// this check a mismatched provider is not an error the output's
+    /// validation can see: a main module that only re-exports the import
+    /// validates with the provider's signature, and its public interface has
+    /// changed.
+    #[error(
+        "import `{module}::{field}` is declared as `{expected}`, but the function \
+         external module `{module}` exports as `{field}` is `{found}`"
+    )]
+    ImportSignatureMismatch {
+        module: String,
+        field: String,
+        /// The signature the main module imports the function at.
+        expected: String,
+        /// The signature of the exported function.
+        found: String,
+    },
+
     /// The merged module failed structural validation. This is a guard against
     /// every effect-scanner gap that would otherwise persist a silently-invalid
     /// artifact: rather than write WASM no runtime accepts, the merge fails with
