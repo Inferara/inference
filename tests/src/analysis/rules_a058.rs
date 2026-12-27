@@ -59,11 +59,12 @@ mod rules_a058_tests {
         MemoryLayout::resolve(
             MemoryRequest {
                 pages: request.pages.or(Some(layout.pages())),
-                // A fixed memory's maximum follows its size, as the build's own
-                // request leaves it; only a growable one keeps its cap.
+                // A maximum the build never asked for follows the size, as the
+                // build's own request leaves it; one it asked for stays in the
+                // request, pinned to the size or above it.
                 max_pages: request
                     .max_pages
-                    .or(layout.is_growable().then_some(layout.max_pages())),
+                    .or(layout.is_max_requested().then_some(layout.max_pages())),
                 stack_size: request
                     .stack_size
                     .or(layout.is_stack_requested().then_some(layout.stack_size())),
@@ -214,5 +215,137 @@ mod rules_a058_tests {
                 .to_string()
                 .contains("400 bytes for `lib::t::BIG`")
         );
+    }
+
+    /// A page of constant data beside a frame deeper than the default stack:
+    /// both rules fire on the default layout (#532).
+    const DEEP_AND_FULL: &str = r#"
+        const FULL: [u8; 65536] = [1; 65536];
+        pub fn f() -> u8 {
+            let a: [u8; 80000] = [2; 80000];
+            return a[0] + FULL[0];
+        }
+    "#;
+
+    /// The one finding `rule` reports, and the request its help names.
+    fn suggestion(ctx: &TypedContext, layout: MemoryLayout, rule: &str) -> (String, MemoryRequest) {
+        let found = findings(ctx, layout, rule);
+        let [finding] = found.as_slice() else {
+            panic!("expected one {rule}, got {found:?}");
+        };
+        let request = finding
+            .diagnostic
+            .suggested_memory_request()
+            .unwrap_or_else(|| panic!("{rule} suggests a layout"));
+        (finding.diagnostic.to_string(), request)
+    }
+
+    fn assert_clears_both(ctx: &TypedContext, layout: MemoryLayout) {
+        let a036 = findings(ctx, layout, "A036");
+        let a058 = findings(ctx, layout, "A058");
+        assert!(a036.is_empty(), "A036 still fires: {a036:?}");
+        assert!(a058.is_empty(), "A058 still fires: {a058:?}");
+    }
+
+    /// When the chain is too deep and the data does not fit, each rule's help
+    /// names the layout that holds both, so following either one clears both.
+    /// Before #532, A036 asked for two pages (which A058 refuses) and A058 for
+    /// three pages with the default stack (which A036 refuses).
+    #[test]
+    fn a036_and_a058_on_one_program_suggest_the_same_layout_and_it_clears_both() {
+        let ctx = type_check(DEEP_AND_FULL);
+        let default = MemoryLayout::default();
+        let (a036_text, a036) = suggestion(&ctx, default, "A036");
+        let (a058_text, a058) = suggestion(&ctx, default, "A058");
+        let joint = MemoryRequest {
+            pages: Some(3),
+            max_pages: None,
+            stack_size: Some(80_016),
+            import: false,
+        };
+        assert_eq!(a036, joint);
+        assert_eq!(a058, joint);
+        assert!(
+            a036_text.contains("`--stack-size 80016 --memory-pages 3`"),
+            "{a036_text}"
+        );
+        assert!(
+            a058_text.contains(
+                "help: raise the memory to 3 pages and give the stack the 80016 bytes the \
+                 deepest call chain needs: `stack-size = 80016` and `pages = 3` under \
+                 `[memory]`, or `--stack-size 80016 --memory-pages 3`"
+            ),
+            "{a058_text}"
+        );
+        assert_clears_both(&ctx, follow(default, a036));
+        assert_clears_both(&ctx, follow(default, a058));
+    }
+
+    /// The same program under a stack the build asked for that is too small
+    /// for the chain: both rules still name one layout, and it clears both.
+    #[test]
+    fn a_requested_stack_too_small_for_the_chain_gets_the_same_layout_from_both_rules() {
+        let ctx = type_check(DEEP_AND_FULL);
+        let requested = layout(None, Some(32_768));
+        let (_, a036) = suggestion(&ctx, requested, "A036");
+        let (_, a058) = suggestion(&ctx, requested, "A058");
+        assert_eq!(a036, a058);
+        assert_eq!(a036.stack_size, Some(80_016));
+        assert_eq!(a036.pages, Some(3));
+        assert_clears_both(&ctx, follow(requested, a036));
+    }
+
+    /// A maximum the build pinned to the size is raised with the size. Before
+    /// #532 the help said `--memory-pages 2` alone, and the build refused it:
+    /// two pages under `--max-memory-pages 1`.
+    #[test]
+    fn a_pinned_maximum_is_raised_with_the_pages() {
+        let ctx = type_check(
+            "const FULL: [u8; 65536] = [1; 65536];\npub fn f() -> u8 { return FULL[0]; }",
+        );
+        let pinned = MemoryLayout::resolve(
+            MemoryRequest {
+                pages: Some(1),
+                max_pages: Some(1),
+                stack_size: None,
+                import: false,
+            },
+            MemoryLayoutSource::Flag,
+        )
+        .expect("one page with its maximum pinned to one");
+        let (text, request) = suggestion(&ctx, pinned, "A058");
+        assert_eq!(request.pages, Some(2));
+        assert_eq!(request.max_pages, Some(2));
+        assert!(
+            text.contains("`--memory-pages 2 --max-memory-pages 2`"),
+            "{text}"
+        );
+        // `follow` resolves the request as the build would: a suggestion that
+        // left the maximum at one would be refused there.
+        assert_clears_both(&ctx, follow(pinned, request));
+    }
+
+    /// A growable memory keeps its cap when the suggestion fits under it, and
+    /// the joint layout still clears both rules.
+    #[test]
+    fn a_growable_memory_keeps_its_cap_under_the_joint_layout() {
+        let ctx = type_check(DEEP_AND_FULL);
+        let growable = MemoryLayout::resolve(
+            MemoryRequest {
+                pages: Some(1),
+                max_pages: Some(8),
+                stack_size: None,
+                import: false,
+            },
+            MemoryLayoutSource::Flag,
+        )
+        .expect("one page that may grow to eight");
+        let (_, a036) = suggestion(&ctx, growable, "A036");
+        let (_, a058) = suggestion(&ctx, growable, "A058");
+        assert_eq!(a036, a058);
+        assert_eq!(a036.max_pages, None, "eight pages already admit three");
+        let followed = follow(growable, a036);
+        assert_eq!(followed.max_pages(), 8);
+        assert_clears_both(&ctx, followed);
     }
 }

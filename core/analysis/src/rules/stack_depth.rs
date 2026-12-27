@@ -152,12 +152,15 @@ crate::rule! {
         // The stack the module declares is the one left once the static data
         // is placed. When the data does not fit at all, A058 reports that, and
         // the chain is measured against the stack as the build asked for it.
+        // The data is carried beside the layout either way, so the layout the
+        // finding suggests holds it.
+        let data_bytes = ctx.static_data().size();
         let layout = options
             .layout
-            .with_static_data(ctx.static_data().size())
+            .with_static_data(data_bytes)
             .unwrap_or(options.layout);
         let nodes = build_call_graph(ctx);
-        check_stack_depth(ctx, &nodes, layout, options.target)
+        check_stack_depth(ctx, &nodes, layout, data_bytes, options.target)
     }
 }
 
@@ -169,6 +172,7 @@ fn check_stack_depth(
     ctx: &TypedContext,
     nodes: &[FnNode],
     layout: MemoryLayout,
+    data_bytes: u64,
     target: TargetName,
 ) -> Vec<LabeledDiagnostic> {
     let Some((chain, first)) = deepest_chain_of(ctx, nodes, target) else {
@@ -182,6 +186,7 @@ fn check_stack_depth(
         AnalysisDiagnostic::StackDepthExceeded {
             chain,
             layout,
+            data_bytes,
             location: nodes[first].location,
         },
     )]

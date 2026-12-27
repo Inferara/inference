@@ -713,7 +713,11 @@ the result. A036 counts those as a frame ahead of the method's, named
 [Compilation Targets](compilation_targets.md#stellar)).
 
 The suggested layout is computed by `MemoryLayout` itself, so it is never one
-the build would refuse, and following it clears the finding. A036's frame
+the build would refuse, and following it clears the finding. When a program
+draws both A036 and A058, each names the same layout, sized for the deepest
+call chain and the constant data together, so following either help clears
+both. A maximum the build asked for is raised with the pages when the memory
+has to grow past it, including one pinned to the size (`max-pages = 1`). A036's frame
 sizes are upper bounds of the frames code generation allocates, so a
 suggestion can over-ask but never under-ask. A058 is anchored at the first
 constant that no longer fits, in the file that declares it, and names the

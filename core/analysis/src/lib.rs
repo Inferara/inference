@@ -532,7 +532,7 @@ mod tests {
             AnalysisDiagnostic::CombinedUnaryOperators { op_outer: "-", op_inner: "~", location: dummy_location() },
             AnalysisDiagnostic::VisibilityInsideSpec { spec_name: "S".to_string(), def_name: "f".to_string(), def_kind: "fn", location: dummy_location() },
             AnalysisDiagnostic::RecursionDetected { cycle: "f -> f".to_string(), location: dummy_location() },
-            AnalysisDiagnostic::StackDepthExceeded { chain: errors::StackChain { frames: Vec::new() }, layout: MemoryLayout::default(), location: dummy_location() },
+            AnalysisDiagnostic::StackDepthExceeded { chain: errors::StackChain { frames: Vec::new() }, layout: MemoryLayout::default(), data_bytes: 0, location: dummy_location() },
             AnalysisDiagnostic::ArrayIndexConstOutOfBounds { index: "3".to_string(), length: 3, location: dummy_location() },
             AnalysisDiagnostic::UzumakiOnCompoundField { field: "i".to_string(), ty: "Inner".to_string(), location: dummy_location() },
             AnalysisDiagnostic::StructUzumakiAsArgument { location: dummy_location() },
