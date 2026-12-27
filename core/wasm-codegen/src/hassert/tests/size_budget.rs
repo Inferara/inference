@@ -458,6 +458,71 @@ fn a_symbolic_index_is_charged_once_per_case() {
     );
 }
 
+/// An aggregate that has no name is built to be read: each of its components
+/// is charged once for the literal, and the one the chain reads once more.
+#[test]
+fn a_component_of_an_unnamed_aggregate_is_charged_with_the_literal() {
+    let source = |claim: &str| {
+        format!(
+            "struct P {{ a: u64; w: u128; }}\n\
+             spec S {{ fn f() forall {{ let x: u64 = @; let big: u64 = {}; \
+             assert({claim} > 0); }} }}",
+            vec!["x"; 50].join(" + ")
+        )
+    };
+    let big = 99;
+    let cases = [
+        ("an element of an array literal", "[big, big][0]"),
+        ("a field of a struct literal", "P { a: big, w: big as u128 }.a"),
+    ];
+    for (case, claim) in cases {
+        let source = source(claim);
+        assert_eq!(nodes_counted(&source), 3 * big, "{case}");
+        let nodes = sole_obligation(&translate_as_built(&source).0, "S").node_count();
+        assert!(nodes < 3 * big, "{case}: the claim holds the one component it reads");
+    }
+
+    // A non-constant index into a literal reads every element once more.
+    let symbolic = source("[big, big][i]").replace("assert(", "let i: i32 = @; assert(");
+    assert_eq!(nodes_counted(&symbolic), 2 * big + 2 * (big + 1), "a symbolic index");
+}
+
+/// A 128-bit component extended from a one-word term repeats that term like any
+/// other component: in a comparison of two aggregates, in a copy, and in every
+/// case of a non-constant index.
+#[test]
+fn a_128_bit_component_is_charged_for_the_term_it_extends() {
+    let source = |tail: &str| {
+        format!(
+            "struct P {{ a: u64; w: u128; }}\n\
+             spec S {{ fn f() forall {{ let x: u64 = @; let big: u64 = {}; \
+             let a: [u128; 4] = [big as u128, big as u128, big as u128, big as u128]; \
+             {tail} }} }}",
+            vec!["x"; 50].join(" + ")
+        )
+    };
+    let big = 99;
+    let compared = nodes_counted(&source("assert(a == a);"));
+    assert_eq!(compared, 12 * big, "four elements, and four on each side");
+    let in_a_struct = nodes_counted(&source(
+        "let p: P = P { a: big, w: big as u128 }; let q: P = p; assert(p == q);",
+    ));
+    assert_eq!(in_a_struct, 4 * big + 8 * big, "the array, then two fields four times over");
+
+    let indexed = source("let i: i32 = @; assert(a[i] > 0);");
+    let counted = nodes_counted(&indexed);
+    assert_eq!(counted, 4 * big + 4 * (big + 1), "four elements, then one case for each");
+
+    // A budget that covers the array and not its cases refuses the function
+    // while the cases are being charged, before any of them is built.
+    for budget in [4 * big + 1, 5 * big, 6 * big, counted - 1] {
+        let (map, diagnostics) = translate_at(&indexed, budget);
+        assert_eq!(diagnostics.len(), 1, "budget {budget}: {diagnostics:?}");
+        assert!(diagnostics[0].contains("error[P022]"), "budget {budget}: {diagnostics:?}");
+        assert!(map.is_empty(), "budget {budget}");
+    }
+}
+
 /// The two arms of an `if`, and the two of a term-position `&&`, each restate
 /// the condition.
 #[test]
