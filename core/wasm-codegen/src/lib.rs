@@ -437,18 +437,7 @@ fn check_proof_mode_support(
     target: Target,
     layout: MemoryLayout,
 ) -> anyhow::Result<()> {
-    if mode == CompilationMode::Proof && !target.supports_proof_mode() {
-        cov_mark::hit!(wasm_codegen_proof_mode_rejected_non_wasm32);
-        let name = target.as_str();
-        let proof_target = Target::Wasm32.as_str();
-        return Err(anyhow::anyhow!(
-            "Proof mode requires the `{proof_target}` target. Proof mode emits custom \
-             0xfc non-deterministic instructions that only `{proof_target}` accepts; the \
-             `{name}` runtime rejects a module carrying them. Build the proof at \
-             `--target {proof_target}`: code generation is target-blind, so the module a \
-             `{name}` build starts from is the `{proof_target}` build's."
-        ));
-    }
+    check_proof_target_support(mode, target)?;
 
     // The proof contract instantiates a module with an empty import list, so an
     // imported memory leaves every obligation over code that touches memory a
@@ -466,6 +455,33 @@ fn check_proof_mode_support(
              would be a theorem no proof can discharge. Build the proof without \
              `[memory] import` / `--import-memory`, or build this program with \
              `--mode compile`."
+        ));
+    }
+
+    Ok(())
+}
+
+/// Refuses `proof` mode at a target whose runtime cannot carry it.
+///
+/// The mode and the target decide this on their own, before anything is
+/// compiled, so a driver asks it ahead of the first step that touches the
+/// output directory: a build refused here has removed nothing an earlier build
+/// wrote. [`codegen`] asks it again as the backstop for every other caller.
+///
+/// # Errors
+///
+/// Returns the refusal, naming the target that does carry the mode.
+pub fn check_proof_target_support(mode: CompilationMode, target: Target) -> anyhow::Result<()> {
+    if mode == CompilationMode::Proof && !target.supports_proof_mode() {
+        cov_mark::hit!(wasm_codegen_proof_mode_rejected_non_wasm32);
+        let name = target.as_str();
+        let proof_target = Target::Wasm32.as_str();
+        return Err(anyhow::anyhow!(
+            "Proof mode requires the `{proof_target}` target. Proof mode emits custom \
+             0xfc non-deterministic instructions that only `{proof_target}` accepts; the \
+             `{name}` runtime rejects a module carrying them. Build the proof at \
+             `--target {proof_target}`: code generation is target-blind, so the module a \
+             `{name}` build starts from is the `{proof_target}` build's."
         ));
     }
 
