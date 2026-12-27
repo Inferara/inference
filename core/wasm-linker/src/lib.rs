@@ -97,6 +97,7 @@
 mod bounds_elided;
 mod checked;
 mod closure;
+mod containment;
 mod func_list;
 mod merge;
 mod parse;
@@ -431,6 +432,31 @@ pub enum LinkError {
         param_index: u32,
     },
 
+    /// A merged external may read or write memory outside what its
+    /// `external fn` declaration grants.
+    ///
+    /// An array or struct parameter is an address, and its declared type says
+    /// how many bytes stand behind it; a scalar parameter grants none. The
+    /// containment analysis could not show that every access of the merged
+    /// closure stays inside one of those regions, even under a condition on the
+    /// scalar arguments that an entry guard could enforce. `reason` names the
+    /// first access it could not place.
+    ///
+    /// This is a refusal to prove, not a demonstrated escape: the analysis is
+    /// sound and incomplete. See the `containment` module for what it models.
+    #[error(
+        "merged external `{module}::{field}` is not proven to stay inside the memory its \
+         `external fn` declaration grants: {reason}. An array or struct parameter grants the bytes \
+         of its declared type and a scalar parameter grants none, so a foreign body must keep \
+         every load and store inside one of those regions, under at most a bound on its scalar \
+         arguments"
+    )]
+    ExternEscapesDeclaredRegion {
+        module: String,
+        field: String,
+        reason: String,
+    },
+
     /// The caller's contract list holds more than one entry for the same
     /// `(module, field)` pair.
     ///
@@ -495,6 +521,37 @@ pub enum LinkError {
         symbol: String,
         /// One line per carrier, in output-index order.
         carriers: Vec<String>,
+    },
+
+    /// A reachability specification the program declares reaches a merged
+    /// external that carries a containment entry guard
+    /// ([`LinkWarning::ContainmentGuardInserted`]).
+    ///
+    /// The guard is a trap the library did not ship. Under an `exists` or
+    /// `unique` obligation it changes which runs succeed, so the emitted
+    /// theorem would be about a function the user did not write. This is the
+    /// counterpart of [`Self::CheckedGuardUnderReachabilitySpec`], whose
+    /// documentation explains the judgment both protect.
+    #[error(
+        "the reachability specification function `{spec_function}` reaches {guarded_function}, a \
+         function linked module `{external}` supplies and the merge guarded on entry so that it \
+         stays inside the memory its `external fn` declaration grants. That guard traps for the \
+         arguments outside it, which the library's own body did not. An `exists`- or \
+         `unique`-quantified obligation is a claim about running the specification body, so a \
+         trap the linker added removes successful runs the program as written has: an `exists` \
+         claim can lose its witness, and a `unique` claim can come to hold by accident. Claim the \
+         property from a `forall`-bodied specification instead, declare the parameter with a \
+         type whose bytes cover what the library touches so that no guard is needed, or keep the \
+         specification off that call path"
+    )]
+    ContainmentGuardUnderReachabilitySpec {
+        /// The obligation's own `fn_symbol`.
+        spec_function: String,
+        /// The guarded function as the merged module's `name` section spells
+        /// it, or its index when the section does not name it.
+        guarded_function: String,
+        /// The logical module the guarded body was linked under.
+        external: String,
     },
 
     /// A reachability specification the program declares reaches, through
@@ -1034,6 +1091,31 @@ pub struct ImportWriteSet {
     /// in an unnamed form, which cannot carry `mut` at all — a rejection quotes
     /// this to teach the name-it-first repair.
     pub param_names: Vec<Option<String>>,
+    /// The memory each parameter's declared type grants, positionally: the
+    /// byte size of an array or struct parameter, which the callee receives as
+    /// an address, and `None` for a scalar, which is a number and grants
+    /// nothing. A merged body is refused unless every byte it reads or writes
+    /// provably lies inside one of these regions; see [`GuardedParam`] for the
+    /// condition such a proof may rest on. A position past the end of the
+    /// list is read as `None`.
+    pub param_regions: Vec<Option<u32>>,
+}
+
+pub use containment::GuardedParam;
+
+/// Renders the condition an entry guard enforces on one parameter.
+fn render_guarded_param(guard: &GuardedParam, names: &[Option<String>]) -> String {
+    let subject = match names.get(guard.param as usize).cloned().flatten() {
+        Some(name) => format!("`{name}`"),
+        None => format!("parameter {}", guard.param),
+    };
+    match (guard.min, guard.max) {
+        (Some(min), Some(max)) if min == max => format!("{subject} == {min}"),
+        (Some(min), Some(max)) => format!("{min} <= {subject} <= {max}"),
+        (Some(min), None) => format!("{subject} >= {min}"),
+        (None, Some(max)) => format!("{subject} <= {max}"),
+        (None, None) => format!("{subject} is any value"),
+    }
 }
 
 /// Something a *successful* link owes the user: the merge produced a valid
@@ -1054,17 +1136,70 @@ pub struct ImportWriteSet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkWarning {
     /// One or more externals were admitted at Tier B — their memory accesses
-    /// are proven to *derive from* the caller's pointers — into an output
-    /// reserving more than one 64 KiB page.
+    /// are proven to *derive from* the caller's pointers — with no
+    /// `external fn` declaration to hold them to (the unchecked mode), into an
+    /// output reserving more than one 64 KiB page.
     ///
-    /// Tier B carries no sizes, so it cannot show an access *stays within* the
-    /// buffer the caller granted (see the `provenance` module). With a single
-    /// page, an address past that buffer is usually past the memory too and
-    /// traps; that backstop is incidental, and a larger memory removes it.
+    /// Without a declaration the linker knows no sizes, so it cannot show an
+    /// access *stays within* the buffer the caller granted (see the
+    /// `provenance` module). With a single page, an address past that buffer is
+    /// usually past the memory too and traps; that backstop is incidental, and
+    /// a larger memory removes it. An external linked under its declaration is
+    /// held to the `containment` proof instead and never appears here.
     ///
     /// `fields` names the satisfied import fields, which is how the user knows
     /// these functions.
     TierBInMultiPageMemory { fields: Vec<String>, pages: u64 },
+
+    /// A merged external stays inside the memory its declaration grants only
+    /// for some values of its scalar arguments, and the merge made it trap on
+    /// entry for every other value.
+    ///
+    /// `sum_n(p: [i32; 16], n: i32)` reading `p[0..n)` is inside its 64 bytes
+    /// exactly when `n <= 16`. The containment analysis finds that bound, and
+    /// the merge prepends a check of it to the merged body. The warning says
+    /// so because the guarded function is no longer the bytes the library
+    /// shipped: a call outside the stated range now traps before the body
+    /// runs.
+    ///
+    /// The range is sufficient for containment and may be narrower than
+    /// necessary. One body shared by several imports carries the conjunction
+    /// of their conditions.
+    ContainmentGuardInserted {
+        /// Logical module the import was bound under.
+        module: String,
+        /// Export field the import names.
+        field: String,
+        /// The enforced range of each constrained parameter, ascending by
+        /// parameter index.
+        conditions: Vec<GuardedParam>,
+        /// Declared parameter names, positionally, for rendering.
+        param_names: Vec<Option<String>>,
+    },
+
+    /// A merged external calls, inside its own library, a function that the
+    /// merge guarded for another import, so it traps wherever that call
+    /// passes arguments outside the guard.
+    ///
+    /// The guard of [`Self::ContainmentGuardInserted`] sits at the entry of
+    /// the one merged body, and a library function calling that body meets it
+    /// like any caller. `big(p: [i32; 16], i)` that checks `i < 16` and then
+    /// calls `set(p, i)` is contained on its own terms and needs no guard,
+    /// yet with `set` also imported as `set(p: [i32; 4], i)` and guarded to
+    /// `i <= 3`, `big(p, 10)` traps. Nothing escapes; the warning exists
+    /// because this import's own declaration does not explain the trap.
+    ContainmentGuardReached {
+        /// Logical module the import was bound under.
+        module: String,
+        /// Export field the import names.
+        field: String,
+        /// The import whose guarded body this one's closure calls.
+        through: String,
+        /// The range that body enforces, ascending by parameter index.
+        conditions: Vec<GuardedParam>,
+        /// Declared parameter names of `through`, positionally.
+        param_names: Vec<Option<String>>,
+    },
 
     /// One or more linked libraries ship proof obligations of their own that
     /// this merge did not carry into the output.
@@ -1262,13 +1397,55 @@ impl fmt::Display for LinkWarning {
                 write!(
                     f,
                     "merged {subject} {names} {verb} linear memory through caller-supplied \
-                     pointers: the merge proves every address derives from a parameter of the \
-                     call, not that it stays within the buffer that parameter points into — the \
-                     analysis carries no sizes. The reconciled memory reserves {pages} pages, so \
+                     pointers, and this link carries no `external fn` declarations: the merge \
+                     proves every address derives from a parameter of the call, not that it \
+                     stays within the buffer that parameter points into, because nothing told it \
+                     how large that buffer is. The reconciled memory reserves {pages} pages, so \
                      an address past the caller's buffer lands in valid memory, possibly a region \
                      another merged module owns, where a single page would usually have trapped. \
                      This states the limit of what the merge proves, not a fault found in the \
-                     merged code; issue #420 tracks the containment analysis that would close it."
+                     merged code; linking with the declarations holds each access to the declared \
+                     type's bytes."
+                )
+            }
+            LinkWarning::ContainmentGuardInserted {
+                module,
+                field,
+                conditions,
+                param_names,
+            } => {
+                let rendered = conditions
+                    .iter()
+                    .map(|c| render_guarded_param(c, param_names))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                write!(
+                    f,
+                    "merged external `{module}::{field}` stays inside the memory its declaration \
+                     grants only when {rendered}, so the merge added that check to its entry: a \
+                     call with any other argument now traps before the body runs. This is the \
+                     condition under which the merge proved containment, not a fault found in \
+                     the library"
+                )
+            }
+            LinkWarning::ContainmentGuardReached {
+                module,
+                field,
+                through,
+                conditions,
+                param_names,
+            } => {
+                let rendered = conditions
+                    .iter()
+                    .map(|c| render_guarded_param(c, param_names))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                write!(
+                    f,
+                    "merged external `{module}::{field}` calls the body of `{module}::{through}`, \
+                     which the merge guards on entry to {rendered}: a call of `{field}` that \
+                     reaches it with any other argument traps there, although `{field}` stays \
+                     inside the memory its own declaration grants"
                 )
             }
             LinkWarning::ExternalSpecsDropped { modules } => {

@@ -4079,6 +4079,31 @@ impl Compiler {
     /// [`Self::assert_assign_target_has_slot`] would then read its missing slot
     /// as a failed write scan and abort a program that compiles, and
     /// `has_memory` would be set for a parameter with nothing to load.
+    /// The bytes of linear memory a parameter of type `ty_id` grants the
+    /// function it is passed to, or `None` when the type is a scalar.
+    ///
+    /// A compound parameter is passed as the address of its storage, and the
+    /// storage is exactly as large as the type lays out to; a scalar is passed
+    /// by value and denotes no memory at all. This is the same compound test and
+    /// the same layout computation the calling convention itself uses, so the
+    /// size stated here is the size of the slot a caller actually hands over.
+    ///
+    /// A type that cannot be resolved or laid out answers `None`: it grants
+    /// nothing, which is the conservative reading for a consumer deciding what a
+    /// callee may touch.
+    pub(crate) fn param_pointee_size(
+        arena: &AstArena,
+        ty_id: TypeId,
+        ctx: &TypedContext,
+        module_path: &[String],
+    ) -> Option<u32> {
+        let kind = TypeInfo::from_type_id(arena, ty_id).kind;
+        match Self::param_type_is_compound(&kind, ctx, module_path) {
+            Ok(true) => memory::type_byte_size(&kind, ctx, module_path).ok(),
+            _ => None,
+        }
+    }
+
     fn param_type_is_compound(
         type_kind: &TypeInfoKind,
         ctx: &TypedContext,

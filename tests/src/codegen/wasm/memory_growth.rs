@@ -323,13 +323,20 @@ pub fn run() -> i32 {
 
     /// Libraries for the declaration-order cases, each exporting one function of
     /// `(i32) -> i32` over a memory of its own: `grow*` grows memory by its
-    /// argument (returning the page count before, or -1), `peek*` loads at its
-    /// argument.
+    /// argument (returning the page count before, or -1), `peek*` says whether
+    /// its argument exceeds the memory's size in pages.
+    ///
+    /// `peek*` measures the memory and does not address it. A parameter of type
+    /// `i32` grants a linked body no memory to load from, and these cases are
+    /// about whose limits the shared memory takes, which needs a library that
+    /// uses memory, not one that reads a particular byte.
+    const PEEK: &str = "memory.size\n i32.gt_u";
+
     const PROVIDERS: [(&str, &str, &str, &str); 4] = [
         ("a", "growA", "1 10", "memory.grow"),
         ("b", "growB", "1 2", "memory.grow"),
-        ("d", "peekD", "10 10", "i32.load"),
-        ("e", "peekE", "1 10", "i32.load"),
+        ("d", "peekD", "10 10", PEEK),
+        ("e", "peekE", "1 10", PEEK),
     ];
 
     /// A library directory holding every [`PROVIDERS`] module as `<module>.wasm`.
@@ -443,7 +450,7 @@ pub fn run() -> i32 {
         assert_eq!(
             linked,
             Ok((Some((1, Some(2))), -1, vec![])),
-            "growB(2) must fail as it does in b alone, peekE(0) reads 0, and a memoryless \
+            "growB(2) must fail as it does in b alone, peekE(0) is 0, and a memoryless \
              program never warns of a replaced maximum"
         );
     }

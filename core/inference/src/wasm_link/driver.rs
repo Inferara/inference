@@ -832,11 +832,26 @@ fn record_write_set(
                     field: origin.export_field.clone(),
                     mut_params: lowered.mut_params.clone(),
                     param_names: lowered.param_names.clone(),
+                    param_regions: lowered.param_regions.clone(),
                 },
             });
             Ok(())
         }
-        Entry::Occupied(slot) if slot.get().write_set.mut_params == lowered.mut_params => Ok(()),
+        Entry::Occupied(mut slot) if slot.get().write_set.mut_params == lowered.mut_params => {
+            // Two declarations of one import may give a parameter different
+            // types that lower to the same value type: `[i32; 2]` in one file
+            // and `[i32; 4]` in another. One merged body serves both, so it is
+            // held to the smaller grant, and to no grant at all where either
+            // declaration passes a scalar.
+            let regions = &mut slot.get_mut().write_set.param_regions;
+            for (have, new) in regions.iter_mut().zip(&lowered.param_regions) {
+                *have = match (*have, *new) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    _ => None,
+                };
+            }
+            Ok(())
+        }
         Entry::Occupied(slot) => Err(ExternalResolutionError::ConflictingWriteSet {
             logical_module: origin.logical_module.clone(),
             export_field: origin.export_field.clone(),

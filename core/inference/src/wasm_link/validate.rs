@@ -224,6 +224,11 @@ pub struct LoweredExtern {
     /// Declared parameter names, positionally. `None` for an argument written in
     /// an unnamed form, which the linker quotes to teach the name-it-first fix.
     pub param_names: Vec<Option<String>>,
+    /// The memory each parameter's declared type grants the foreign body,
+    /// positionally: the laid-out byte size of an array or struct, `None` for a
+    /// scalar. The linker's containment analysis holds the merged body to these
+    /// regions, so they are produced by the same walk as the indices above.
+    pub param_regions: Vec<Option<u32>>,
 }
 
 /// Lowers an `external fn`'s declared arguments and return type into WASM value
@@ -259,6 +264,7 @@ pub fn lower_extern_signature(
     let mut params = Vec::with_capacity(args.len());
     let mut mut_params = Vec::new();
     let mut param_names = Vec::with_capacity(args.len());
+    let mut param_regions = Vec::with_capacity(args.len());
     for arg in args {
         let (ty, is_mut, name) = match arg.kind {
             ArgKind::Named { ty, is_mut, name } => (ty, is_mut, Some(arena[name].name.clone())),
@@ -288,6 +294,11 @@ pub fn lower_extern_signature(
                 }
                 params.push(val);
                 param_names.push(name);
+                param_regions.push(inference_wasm_codegen::extern_param_pointee_size(
+                    typed_context,
+                    module_path,
+                    ty,
+                ));
             }
             None => return Err(LowerSignatureError::UnitParameter),
         }
@@ -304,6 +315,7 @@ pub fn lower_extern_signature(
         signature: DeclaredSignature { params, results },
         mut_params,
         param_names,
+        param_regions,
     })
 }
 

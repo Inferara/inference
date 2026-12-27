@@ -516,6 +516,74 @@ mod checked_link_tests {
         assert!(error.contains("`mathlib::double`"), "{error}");
     }
 
+    /// A foreign library whose `peek(p, n)` returns 0 for every `n` and loads
+    /// through `p` only when `n > 0`. Declared `peek(p: i32, n: i32)`, the
+    /// address is granted no bytes, so the merge guards the body to `n <= 0`.
+    fn peeking_library() -> Vec<u8> {
+        wat::parse_str(
+            r#"(module
+                 (memory 1)
+                 (func (export "peek") (param i32 i32) (result i32)
+                   local.get 1
+                   i32.const 0
+                   i32.gt_s
+                   if
+                     local.get 0
+                     i32.load
+                     drop
+                   end
+                   i32.const 0))"#,
+        )
+        .expect("the library assembles")
+    }
+
+    /// A specification over `peek(0, x)` for `0 <= x <= 1`. As the library
+    /// ships it both choices return 0; behind the containment guard `x = 1`
+    /// traps and only one run is left.
+    fn peeking_program(kind: &str) -> String {
+        format!(
+            "external fn peek(p: i32, n: i32) -> i32;
+             use {{ peek }} from mathlib;
+             pub fn probe(x: i32) -> i32 {{ return peek(0, x); }}
+             spec Peeking {{
+               fn always_zero() {kind} {{
+                 let x: i32 = @;
+                 assume {{ assert(x >= 0); assert(x <= 1); }}
+                 assert(peek(0, x) == 0);
+               }}
+             }}"
+        )
+    }
+
+    #[test]
+    fn a_unique_specification_reaching_a_containment_guard_is_refused() {
+        let dir = LibDir::with("mathlib", &peeking_library());
+        let error = link_against(&peeking_program("unique"), dir.path()).expect_err(
+            "the guard the merge added leaves one successful run where the library has two",
+        );
+        assert!(error.contains("Peeking.always_zero"), "{error}");
+        assert!(error.contains("`mathlib::peek`"), "{error}");
+        assert!(
+            error.contains("guarded on entry"),
+            "the rejection must say the trap is the merge's containment guard: {error}"
+        );
+    }
+
+    #[test]
+    fn an_exists_specification_reaching_a_containment_guard_is_refused() {
+        let dir = LibDir::with("mathlib", &peeking_library());
+        let error = link_against(&peeking_program("exists"), dir.path())
+            .expect_err("an added trap can remove the witness an `exists` claim rests on");
+        assert!(error.contains("Peeking.always_zero"), "{error}");
+    }
+
+    #[test]
+    fn a_forall_specification_reaching_a_containment_guard_links() {
+        let dir = LibDir::with("mathlib", &peeking_library());
+        link_against(&peeking_program("forall"), dir.path())
+            .expect("a universal obligation is not a claim about which runs succeed");
+    }
+
     #[test]
     fn a_specification_reaching_a_guarded_library_through_its_own_function_is_refused() {
         // Two hops: the specification calls a function of the program, and that

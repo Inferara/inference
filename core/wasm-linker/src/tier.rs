@@ -17,12 +17,16 @@
 //!   frame of the closure — a closure that fabricates an
 //!   address from a constant or its own state would alias the host program's
 //!   memory and is rejected as Tier C instead.
-//!   Tier B admission proves *derivation*, not *containment*: the addresses are
-//!   shown to flow from caller parameters, not to stay inside the region the
-//!   caller granted. `p + 1048576` and `p + q` are both admitted, and a
-//!   loop may walk a caller pointer off the end of any buffer. See the "What
-//!   this proves, and what it does not" section of [`crate::provenance`] before
-//!   relying on Tier B for a bounds property; issue #420 tracks closing it.
+//!   Derivation is not containment: `p + 1048576` and `p + q` both flow from
+//!   caller parameters. So a Tier-B closure linked under its `external fn`
+//!   declaration is also held to [`crate::containment`]: every load and store
+//!   outside the closure's own frames must stay inside the bytes of the
+//!   declared type of the pointer parameter it derives from, a scalar
+//!   parameter grants none, and a closure that may leave them is rejected with
+//!   [`crate::LinkError::ExternEscapesDeclaredRegion`]. Where the proof needs a
+//!   bound on a scalar argument (a length), the merge enforces it with an
+//!   entry guard and reports [`crate::LinkWarning::ContainmentGuardInserted`].
+//!   Only the unchecked mode, which has no declarations, stops at derivation.
 //! - **Tier C** — own static data, table/element use, or a memory address that
 //!   neither comes from the caller nor lies in a stack frame: merging would
 //!   require relocating data and rewriting absolute addresses, which needs
@@ -93,8 +97,8 @@
 //! What merging globals changes is how often the shape occurs: a stack-pointer
 //! global is standard in the artifacts this feature exists to accept, whereas a
 //! bare address constant is not. Closing it needs the callee-side counterpart of
-//! the pointee-size channel issue #420 tracks — a claim about what a returned
-//! integer *means* — and neither exists today.
+//! the pointee-size channel the containment proof reads — a claim about what a
+//! returned integer *means* — and no declaration carries one today.
 //!
 //! # Merging globals excludes placing external data segments
 //!
@@ -121,8 +125,9 @@
 
 use crate::LinkError;
 use crate::closure::{Closure, ClosureEffects};
+use crate::containment::{self, ContainmentError, EntryGuard};
 use crate::parse::ParsedModule;
-use crate::provenance::{self, RootWriteSet};
+use crate::provenance::{self, FramedSites, RootWriteSet};
 
 /// What a closure's may-write set is checked against.
 ///
@@ -139,6 +144,9 @@ pub(crate) enum WriteContract<'a> {
         mut_params: &'a [u32],
         /// Declared parameter names, positionally; `None` for an unnamed form.
         param_names: &'a [Option<String>],
+        /// The byte size each parameter's declared type grants, positionally;
+        /// `None` for a scalar.
+        param_regions: &'a [Option<u32>],
     },
     /// The checked mode's contract list holds no entry for this import.
     ///
@@ -152,9 +160,13 @@ pub(crate) enum WriteContract<'a> {
 }
 
 /// What the merge must know about an admitted closure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Admission {
     pub tier: Tier,
+    /// The condition on the root's scalar parameters the containment proof
+    /// rests on, which the merge must enforce at entry. Empty when containment
+    /// holds for every argument or was not checked.
+    pub guard: EntryGuard,
     /// Whether some function of the closure has a frame on the shared stack, so
     /// that the merged module needs one stack pointer and a check that every
     /// frame fits.
@@ -242,9 +254,21 @@ pub(crate) fn classify(
     let uses_stack =
         closure.effects.uses_globals && provenance::uses_shared_stack(module, funcs, field)?;
 
+    let mut guard = EntryGuard::default();
     let tier = if closure.effects.uses_memory {
         let addressing = provenance::verify_param_addressing(module, funcs, root, field)?;
         check_write_contract(&addressing.write_set, logical_module, field, contract)?;
+        // The accesses proven to stay inside the closure's own frames are set
+        // aside: no declaration grants or withholds a library's own stack.
+        guard = check_containment(
+            module,
+            closure,
+            root,
+            logical_module,
+            field,
+            contract,
+            &addressing.framed,
+        )?;
         if uses_stack && addressing.stays_in_frames {
             Tier::A
         } else {
@@ -260,7 +284,56 @@ pub(crate) fn classify(
         // `tier_a_closure_satisfies_every_contract` pins it.
         Tier::A
     };
-    Ok(Admission { tier, uses_stack })
+    Ok(Admission {
+        tier,
+        uses_stack,
+        guard,
+    })
+}
+
+/// Holds a memory-using closure to the memory its `external fn` declaration
+/// grants. Accesses inside the closure's own stack frames (`framed`) are not
+/// the declaration's business and are skipped.
+///
+/// Derivation ([`provenance`]) shows every address flows from a parameter;
+/// this shows every access stays inside the region the parameter's declared
+/// type grants, which is the property a caller actually relies on. The modes
+/// follow the write-set check:
+///
+/// * [`WriteContract::Unchecked`] — no declaration governs the import, so no
+///   region is known and nothing is checked. The merge reports such an import
+///   through [`crate::LinkWarning::TierBInMultiPageMemory`] instead.
+/// * [`WriteContract::Declared`] — every access must lie inside the region of
+///   one declared pointer parameter.
+/// * [`WriteContract::Unmentioned`] — no declaration reached the linker, so no
+///   parameter grants anything and any access is refused.
+///
+/// The returned guard is the condition on the root's scalar parameters the
+/// proof rests on. It is empty when containment holds for every argument, and
+/// the caller must enforce it otherwise.
+fn check_containment(
+    module: &ParsedModule,
+    closure: &Closure,
+    root: u32,
+    logical_module: &str,
+    field: &str,
+    contract: &WriteContract<'_>,
+    framed: &FramedSites,
+) -> Result<EntryGuard, LinkError> {
+    let regions: Option<&[Option<u32>]> = match contract {
+        WriteContract::Unchecked => return Ok(EntryGuard::default()),
+        WriteContract::Declared { param_regions, .. } => Some(param_regions),
+        WriteContract::Unmentioned => None,
+    };
+    containment::verify_containment(module, &closure.local_func_indices, root, regions, framed)
+        .map_err(|error| match error {
+            ContainmentError::Link(e) => e,
+            ContainmentError::Escape(reason) => LinkError::ExternEscapesDeclaredRegion {
+                module: logical_module.to_string(),
+                field: field.to_string(),
+                reason,
+            },
+        })
 }
 
 /// Holds a memory-using closure's may-write set to what the `external fn` declaration
@@ -309,6 +382,7 @@ fn check_write_contract(
         WriteContract::Declared {
             mut_params,
             param_names,
+            ..
         } => (*mut_params, *param_names),
         WriteContract::Unmentioned => {
             if write_set.never_stores() {

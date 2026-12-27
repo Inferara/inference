@@ -1386,8 +1386,9 @@ fn a_tier_b_external_in_a_multi_page_memory_warns() {
         "the warning must state the derivation claim and the page count: {rendered}"
     );
     assert!(
-        rendered.contains("#420"),
-        "the warning must point at the issue tracking containment analysis: {rendered}"
+        rendered.contains("no `external fn` declarations")
+            && rendered.contains("linking with the declarations"),
+        "the warning must say why nothing was held to a size here, and what does: {rendered}"
     );
 }
 
@@ -8108,6 +8109,8 @@ mod declared_write_sets {
             field: "store_at".to_string(),
             mut_params: mut_params.to_vec(),
             param_names: param_names.iter().map(|n| n.map(str::to_string)).collect(),
+            // `store_at` and its reading twin touch the four bytes at `ptr`.
+            param_regions: vec![Some(4), None],
         }]
     }
 
@@ -8283,6 +8286,7 @@ mod declared_write_sets {
             field: "load_at".to_string(),
             mut_params: vec![0],
             param_names: vec![Some("ptr".to_string())],
+            param_regions: vec![Some(4)],
         }];
         let err = raw_link(
             &main_calling_store_at(),
@@ -8314,6 +8318,7 @@ mod declared_write_sets {
             field: "load_at".to_string(),
             mut_params: vec![0],
             param_names: vec![Some("ptr".to_string())],
+            param_regions: vec![Some(4)],
         }];
         let err = raw_link(
             &main_calling_store_at(),
@@ -8359,24 +8364,72 @@ mod declared_write_sets {
         );
     }
 
-    #[test]
-    fn a_read_only_closure_satisfies_an_unmentioned_import() {
-        // The other half: an unmentioned import is held to writing nothing, and a
-        // body that only loads meets that claim. Without this, the rejection
-        // above could be a blanket refusal of every unmentioned import rather
-        // than the write-set check it is meant to be.
-        let contracts = vec![ImportWriteSet {
+    /// The same signature again, touching no memory at all.
+    fn silent_lib() -> Vec<u8> {
+        wasm(
+            r#"
+            (module
+              (type (;0;) (func (param i32 i32)))
+              (memory (;0;) 1)
+              (func (;0;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                i32.add
+                drop)
+              (export "store_at" (func 0)))
+            "#,
+        )
+    }
+
+    fn unrelated_contract() -> Vec<ImportWriteSet> {
+        vec![ImportWriteSet {
             module: "memlib".to_string(),
             field: "load_at".to_string(),
             mut_params: vec![0],
             param_names: vec![Some("ptr".to_string())],
-        }];
+            param_regions: vec![Some(4)],
+        }]
+    }
+
+    #[test]
+    fn a_closure_touching_no_memory_satisfies_an_unmentioned_import() {
+        // The other half: an unmentioned import is held to writing nothing and
+        // to being granted nothing, and a body that neither loads nor stores
+        // meets both. Without this, the rejections around it could be a blanket
+        // refusal of every unmentioned import rather than the checks they are
+        // meant to be.
         raw_link(
             &main_calling_store_at(),
-            &[("memlib", &reading_lib())],
-            Some(&contracts),
+            &[("memlib", &silent_lib())],
+            Some(&unrelated_contract()),
         )
-        .expect("a closure that never stores writes nothing, which is what nothing declared says");
+        .expect("a closure that touches no memory needs no grant and writes nothing");
+    }
+
+    #[test]
+    fn a_read_only_closure_is_granted_nothing_by_an_unmentioned_import() {
+        // Writing nothing is not enough. A load is an access too, and an import
+        // no declaration describes has no declared pointee to read inside.
+        let err = raw_link(
+            &main_calling_store_at(),
+            &[("memlib", &reading_lib())],
+            Some(&unrelated_contract()),
+        )
+        .expect_err("an unmentioned import grants no memory, so a load must be refused");
+        assert!(
+            matches!(
+                &err,
+                LinkError::ExternEscapesDeclaredRegion { module, field, .. }
+                    if module == "memlib" && field == "store_at"
+            ),
+            "the unmentioned import must be the one rejected, got {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("describes no such import")
+                && !text.contains("whose declared type is a scalar"),
+            "the message must not describe a declaration that does not exist, got: {text}"
+        );
     }
 
     /// A contract list is a map written as a slice, so two entries for one
@@ -8394,6 +8447,7 @@ mod declared_write_sets {
             field: "store_at".to_string(),
             mut_params: vec![0],
             param_names: vec![Some("ptr".to_string()), Some("val".to_string())],
+            param_regions: vec![Some(4), None],
         };
         let restrictive = ImportWriteSet {
             mut_params: Vec::new(),
@@ -8435,12 +8489,14 @@ mod declared_write_sets {
                 field: "store_at".to_string(),
                 mut_params: vec![0],
                 param_names: vec![Some("ptr".to_string()), Some("val".to_string())],
+                param_regions: vec![Some(4), None],
             },
             ImportWriteSet {
                 module: "memlib".to_string(),
                 field: "load_at".to_string(),
                 mut_params: vec![0],
                 param_names: vec![Some("ptr".to_string())],
+                param_regions: vec![Some(4)],
             },
         ];
         raw_link(
@@ -9938,4 +9994,335 @@ fn an_adopted_symbol_pushed_past_the_name_cap_reports_adoption() {
         message.contains("adopting external obligations"),
         "the message must name the edit that caused it, got {message}"
     );
+}
+
+/// Containment of a merged external in the memory its declaration grants.
+///
+/// The analysis has its own verdict tests beside it. These hold the *merge* to
+/// what it does with a verdict: reject the link, or emit the guard the proof
+/// rests on and say so, with the emitted module run to show the guard is
+/// really in the bytes.
+mod declared_regions {
+    use super::*;
+    use inference_wasm_linker::{GuardedParam, ImportWriteSet};
+    use wasmtime::{Engine, Instance, Module, Store};
+
+    /// A main that owns one page and forwards `(p, i)` to `veclib::<field>`.
+    fn main_calling(field: &str) -> Vec<u8> {
+        wasm(&format!(
+            r#"
+            (module
+              (type (;0;) (func (param i32 i32)))
+              (import "veclib" "{field}" (func (;0;) (type 0)))
+              (memory (;0;) 1 1)
+              (func (;1;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                call 0)
+              (export "memory" (memory 0))
+              (export "run" (func 1)))
+            "#
+        ))
+    }
+
+    /// `set(p, i)`: `p[i] = -1` over 32-bit elements, with no check of `i`,
+    /// exported twice so two imports can resolve to the one body.
+    fn indexing_lib() -> Vec<u8> {
+        wasm(
+            r#"
+            (module
+              (type (;0;) (func (param i32 i32)))
+              (memory (;0;) 1)
+              (func (;0;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                i32.const 2
+                i32.shl
+                i32.add
+                i32.const -1
+                i32.store)
+              (export "set" (func 0))
+              (export "put" (func 0)))
+            "#,
+        )
+    }
+
+    fn contract(field: &str, bytes: u32) -> ImportWriteSet {
+        ImportWriteSet {
+            module: "veclib".to_string(),
+            field: field.to_string(),
+            mut_params: vec![0, 1],
+            param_names: vec![Some("p".to_string()), Some("i".to_string())],
+            param_regions: vec![Some(bytes), None],
+        }
+    }
+
+    /// Runs `run(p, i)` and returns the offsets it left non-zero, or `None`
+    /// when the call trapped.
+    fn written(linked: &[u8], p: i32, i: i32) -> Option<Vec<usize>> {
+        let engine = Engine::default();
+        let module = Module::new(&engine, linked).expect("the linked module compiles");
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[]).expect("instantiates");
+        let run = instance
+            .get_typed_func::<(i32, i32), ()>(&mut store, "run")
+            .expect("exports run");
+        run.call(&mut store, (p, i)).ok()?;
+        let memory = instance.get_memory(&mut store, "memory").expect("memory");
+        Some(
+            memory
+                .data(&store)
+                .iter()
+                .enumerate()
+                .filter(|&(_, &b)| b != 0)
+                .map(|(at, _)| at)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn an_unbounded_index_links_behind_a_guard_the_bytes_carry() {
+        let contracts = [contract("set", 16)];
+        let out = raw_link_with_warnings(
+            &main_calling("set"),
+            &[("veclib", &indexing_lib())],
+            Some(&contracts),
+        )
+        .expect("an index a bound repairs must link");
+        assert_valid(&out.wasm);
+
+        assert_eq!(
+            out.warnings,
+            vec![LinkWarning::ContainmentGuardInserted {
+                module: "veclib".to_string(),
+                field: "set".to_string(),
+                conditions: vec![GuardedParam {
+                    param: 1,
+                    min: Some(0),
+                    max: Some(3),
+                }],
+                param_names: vec![Some("p".to_string()), Some("i".to_string())],
+            }],
+            "the guard is the only thing this link owes a warning for: a declared external is \
+             held to its region, so the derivation-only warning does not apply"
+        );
+        let rendered = out.warnings[0].to_string();
+        assert!(
+            rendered.contains("`veclib::set`") && rendered.contains("`i`"),
+            "the warning must name the external and the guarded parameter: {rendered}"
+        );
+
+        // Every admitted index writes inside the sixteen bytes at `p`.
+        for i in 0..4 {
+            let at = 256 + 4 * usize::try_from(i).expect("small");
+            assert_eq!(
+                written(&out.wasm, 256, i),
+                Some((at..at + 4).collect()),
+                "index {i} must store its four bytes and nothing else"
+            );
+        }
+        // Each index just outside traps before the store. Without the guard
+        // both would land in valid memory: one page holds them easily.
+        for i in [4, -1, 1000, i32::MIN, i32::MAX] {
+            assert_eq!(
+                written(&out.wasm, 256, i),
+                None,
+                "index {i} is outside the declared array and must trap at entry"
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_body_without_declarations_is_not_guarded() {
+        // The control for the test above: the trap comes from the guard the
+        // declaration bought, not from anything in the library.
+        let linked = raw_link(&main_calling("set"), &[("veclib", &indexing_lib())], None)
+            .expect("the unchecked mode merges on derivation alone");
+        assert_eq!(
+            written(&linked, 256, 4),
+            Some((272..276).collect()),
+            "with no declared size the store past the array goes through"
+        );
+    }
+
+    #[test]
+    fn a_store_past_the_declared_bytes_is_refused() {
+        let lib = wasm(
+            r#"
+            (module
+              (type (;0;) (func (param i32 i32)))
+              (memory (;0;) 1)
+              (func (;0;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                i32.store offset=12)
+              (export "set" (func 0)))
+            "#,
+        );
+        let refused = |bytes: u32| {
+            raw_link(
+                &main_calling("set"),
+                &[("veclib", &lib)],
+                Some(&[contract("set", bytes)]),
+            )
+        };
+        let err = refused(8).expect_err("bytes 12..16 are outside an 8-byte grant");
+        assert!(
+            matches!(
+                &err,
+                LinkError::ExternEscapesDeclaredRegion { module, field, .. }
+                    if module == "veclib" && field == "set"
+            ),
+            "got {err:?}"
+        );
+        refused(15).expect_err("one byte short is still outside");
+        refused(16).expect("the same store inside a 16-byte grant links");
+    }
+
+    #[test]
+    fn a_body_two_imports_share_is_guarded_for_the_smaller_grant() {
+        // `set` and `put` are one function. Declared over sixteen and eight
+        // bytes, each needs its own bound, and the one body must enforce both.
+        let main = wasm(
+            r#"
+            (module
+              (type (;0;) (func (param i32 i32)))
+              (import "veclib" "set" (func (;0;) (type 0)))
+              (import "veclib" "put" (func (;1;) (type 0)))
+              (memory (;0;) 1 1)
+              (func (;2;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                call 0)
+              (func (;3;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                call 1)
+              (export "memory" (memory 0))
+              (export "run" (func 2))
+              (export "run_put" (func 3)))
+            "#,
+        );
+        let contracts = [contract("set", 16), contract("put", 8)];
+        let out = raw_link_with_warnings(&main, &[("veclib", &indexing_lib())], Some(&contracts))
+            .expect("both imports link");
+        assert_valid(&out.wasm);
+
+        assert_eq!(written(&out.wasm, 256, 1), Some((260..264).collect()));
+        assert_eq!(
+            written(&out.wasm, 256, 2),
+            None,
+            "index 2 fits `set`'s sixteen bytes but not `put`'s eight, and the body they share \
+             cannot tell which import a call came through"
+        );
+    }
+
+    #[test]
+    fn an_external_calling_a_guarded_sibling_is_named_in_a_warning_of_its_own() {
+        // `big` checks its index against sixteen elements and hands the store
+        // to `set`. Over a sixty-four byte array `big` is contained with no
+        // guard; `set`, imported over sixteen bytes, is guarded to `i <= 3`.
+        // The one merged `set` body serves both, so `big(p, 10)` traps there.
+        let lib = wasm(
+            r#"
+            (module
+              (type (;0;) (func (param i32 i32)))
+              (memory (;0;) 1)
+              (func (;0;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                i32.const 2
+                i32.shl
+                i32.add
+                i32.const -1
+                i32.store)
+              (func (;1;) (type 0) (param i32 i32)
+                local.get 1
+                i32.const 16
+                i32.lt_u
+                if
+                  local.get 0
+                  local.get 1
+                  call 0
+                end)
+              (export "set" (func 0))
+              (export "big" (func 1)))
+            "#,
+        );
+        let main = wasm(
+            r#"
+            (module
+              (type (;0;) (func (param i32 i32)))
+              (import "veclib" "set" (func (;0;) (type 0)))
+              (import "veclib" "big" (func (;1;) (type 0)))
+              (memory (;0;) 1 1)
+              (func (;2;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                call 1)
+              (func (;3;) (type 0) (param i32 i32)
+                local.get 0
+                local.get 1
+                call 0)
+              (export "memory" (memory 0))
+              (export "run" (func 2))
+              (export "run_set" (func 3)))
+            "#,
+        );
+        let names = vec![Some("p".to_string()), Some("i".to_string())];
+        let conditions = vec![GuardedParam {
+            param: 1,
+            min: Some(0),
+            max: Some(3),
+        }];
+
+        // On its own `big` owes nothing: no guard, no warning, all sixteen
+        // indices store.
+        let alone = raw_link_with_warnings(
+            &main_calling("big"),
+            &[("veclib", &lib)],
+            Some(&[contract("big", 64)]),
+        )
+        .expect("big links alone");
+        assert_eq!(alone.warnings, vec![]);
+        assert_eq!(written(&alone.wasm, 256, 10), Some((296..300).collect()));
+
+        let contracts = [contract("set", 16), contract("big", 64)];
+        let out = raw_link_with_warnings(&main, &[("veclib", &lib)], Some(&contracts))
+            .expect("both imports link");
+        assert_valid(&out.wasm);
+        assert_eq!(
+            out.warnings,
+            vec![
+                LinkWarning::ContainmentGuardInserted {
+                    module: "veclib".to_string(),
+                    field: "set".to_string(),
+                    conditions: conditions.clone(),
+                    param_names: names.clone(),
+                },
+                LinkWarning::ContainmentGuardReached {
+                    module: "veclib".to_string(),
+                    field: "big".to_string(),
+                    through: "set".to_string(),
+                    conditions,
+                    param_names: names,
+                },
+            ],
+            "`big` meets a guard its own declaration does not explain, so it is named too"
+        );
+        let rendered = out.warnings[1].to_string();
+        assert!(
+            rendered.contains("`veclib::big`")
+                && rendered.contains("`veclib::set`")
+                && rendered.contains("0 <= `i` <= 3"),
+            "{rendered}"
+        );
+
+        assert_eq!(written(&out.wasm, 256, 3), Some((268..272).collect()));
+        assert_eq!(
+            written(&out.wasm, 256, 10),
+            None,
+            "this is the trap the second warning is about"
+        );
+    }
 }

@@ -23,6 +23,7 @@ use inf_wasmparser::{BinaryReader, FunctionBody, Operator, ValType};
 use wasm_encoder::{Encode, Function, Instruction};
 
 use crate::LinkError;
+use crate::containment::EntryGuard;
 use crate::safety::{MAX_CONTROL_DEPTH, check_operator, is_verification_only, opens_control_frame};
 
 /// Where a body being re-encoded comes from, which decides how the
@@ -102,11 +103,50 @@ pub(crate) fn reencode_body(
     map: &IndexMap,
     origin: BodyOrigin,
 ) -> Result<Function, LinkError> {
+    reencode_body_guarded(body, map, origin, &EntryGuard::default())
+}
+
+/// Emits the check of `guard` at the start of a function: one trap per bound,
+/// so the body that follows runs only when every guarded parameter is inside
+/// its range. The parameters are read, never written, and the operand stack is
+/// left as it was found.
+fn emit_entry_guard(function: &mut Function, guard: &EntryGuard) {
+    for condition in &guard.params {
+        let bounds = [
+            (condition.min, Instruction::I32LtS),
+            (condition.max, Instruction::I32GtS),
+        ];
+        for (bound, violates) in bounds {
+            let Some(bound) = bound else { continue };
+            function.instruction(&Instruction::LocalGet(condition.param));
+            function.instruction(&Instruction::I32Const(bound));
+            function.instruction(&violates);
+            function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+            function.instruction(&Instruction::Unreachable);
+            function.instruction(&Instruction::End);
+        }
+    }
+}
+
+/// [`reencode_body`], with the containment entry guard of a closure root
+/// prepended to the re-encoded operators.
+///
+/// The guard is what the containment proof of the closure rests on (see
+/// [`crate::containment`]), so it must run before any instruction of the
+/// original body. An empty guard emits nothing and leaves the body exactly as
+/// [`reencode_body`] produces it.
+pub(crate) fn reencode_body_guarded(
+    body: &[u8],
+    map: &IndexMap,
+    origin: BodyOrigin,
+    guard: &EntryGuard,
+) -> Result<Function, LinkError> {
     let reader = BinaryReader::new(body, 0);
     let func_body = FunctionBody::new(reader);
 
     let locals = read_locals(&func_body)?;
     let mut function = Function::new(locals);
+    emit_entry_guard(&mut function, guard);
 
     // Collect operators with their start offsets so each operator's byte span
     // can be sliced for verbatim copying. The reader starts at 0, so offsets

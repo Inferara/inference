@@ -2562,6 +2562,7 @@ fn summary_with_access(param_count: usize, kind: AccessKind, prov: Prov) -> Func
             prov,
             region: Region::UNKNOWN,
             copies_with: None,
+            site: None,
         }],
         ..FunctionSummary::default()
     }
@@ -2670,12 +2671,14 @@ fn w22_one_unattributed_store_widens_even_beside_an_attributed_one() {
                     prov: Prov::Param(Linear::of_param(0)),
                     region: Region::UNKNOWN,
                     copies_with: None,
+                    site: None,
                 },
                 Access {
                     kind: AccessKind::Store,
                     prov: Prov::NotParam,
                     region: Region::UNKNOWN,
                     copies_with: None,
+                    site: None,
                 },
             ],
             ..FunctionSummary::default()

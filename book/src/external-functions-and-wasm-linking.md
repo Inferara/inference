@@ -39,13 +39,12 @@ is a function of two `i32` parameters returning an `i32`.
 A named parameter may be declared `mut`:
 
 ```inference
-external fn store_at(mut ptr: i32, val: i32);
+external fn store_at(mut cell: [i32; 1], val: i32);
 ```
 
 `mut` on a **linked** `external fn` parameter declares that the foreign body
-may **store** through the address that parameter denotes — for a compound
-parameter that is the pointer the caller hands over, for a scalar it is the
-integer's own value. This is a claim about the linked library, not a request:
+may **store** through the address that parameter denotes, which for a compound
+parameter is the pointer the caller hands over. This is a claim about the linked library, not a request:
 the linker derives, from the merged `.wasm` bytes, which parameters the body
 actually stores through, and rejects the link when that set is not covered by
 the declaration. An external whose body stores through an *undeclared*
@@ -56,8 +55,42 @@ permission the body is not obliged to exercise.
 `mut` covers stores through an address you pass. A library's stores into its own
 stack frame need no `mut`; the linker proves they stay inside that frame.
 
-The linker's side of this check — including exactly what it does and does not
-prove about *where* a declared store lands — is the subject of
+The declared *type* is a second claim, and the linker checks it too. An array
+or struct parameter grants the foreign body the bytes of that type and no
+more; a scalar parameter grants no memory at all. A linked body that may load
+or store outside what its parameters grant fails to link with
+`ExternEscapesDeclaredRegion`:
+
+```inference
+external fn poke(mut p: [i32; 2]);   // grants 8 bytes
+use { poke } from pokelib;
+```
+
+```text
+(func (export "poke") (param i32)
+  local.get 0  i32.const 7  i32.store offset=12)   ;; rejected: bytes 12..16
+```
+
+This is why a memory-touching external takes an array or a struct and not an
+`i32` address. `external fn load_at(ptr: i32) -> i32;` bound to a body that
+loads through `ptr` does not link, because nothing in the declaration says how
+many bytes that address is good for. (A body that reaches such a load only for
+some arguments links guarded to the rest, which is rarely what was meant: the
+warning names the condition.)
+
+A routine that takes a buffer and a length is safe only when the length fits
+the buffer. For that shape the linker proves containment under a bound on the
+length and enforces the bound itself:
+
+```inference
+external fn sum_n(p: [i32; 16], n: i32) -> i32;
+use { sum_n } from rustlib;
+```
+
+links with a warning that `sum_n` stays inside its sixteen elements only when
+`n <= 16`, and that the merge added that check to the function's entry. A call
+with a larger `n` traps there instead of reading past the array. Both checks,
+and exactly what each proves, are the subject of
 [The WASM Linker](the-wasm-linker.md).
 
 The word *linked* carries the whole of what makes this a check rather than a
@@ -70,8 +103,8 @@ itself denotes the address" suggests. Attribution is affine: a store's
 address is attributed to *every* parameter that may contribute a term to it,
 not only the one playing the role of base pointer. The ordinary scaled-index
 write `mem[ptr + (idx << 2)] = val` attributes to both `ptr` and `idx`, so
-`external fn set_elem(ptr: i32, idx: i32, val: i32);` bound to a body that
-writes this way must declare `set_elem(mut ptr: i32, mut idx: i32, val:
+`external fn set_elem(ptr: [i32; 4], idx: i32, val: i32);` bound to a body that
+writes this way must declare `set_elem(mut ptr: [i32; 4], mut idx: i32, val:
 i32);` — `idx` included, even though `idx` never itself denotes a location
 the body writes to; it only scales `ptr`'s. Narrowing the attribution to the
 one operand that "looks like" a base pointer would need the linker to tell a
@@ -84,8 +117,8 @@ own address computation: a *read*-only pointer, such as the source of a
 is never forced `mut` merely for being touched by the same instruction that
 writes `dest`.
 
-`mut` is required on every parameter a linked external's body stores through,
-compound or scalar alike — there is no exemption for a pointer-shaped `i32`.
+`mut` is required on every parameter that contributes to an address a linked
+external's body stores through, compound or scalar alike.
 Passing a *compound* argument (a struct or an array) to a `mut` position
 additionally requires the argument to be rooted at a `mut` binding, enforced
 at the call site by analysis rule A047 (see
@@ -94,9 +127,8 @@ ordinary assignment through that binding would carry, since a foreign store
 through a `mut` parameter is otherwise the one write in the language invisible
 at the call site. A *scalar* argument is not checked by A047 — it passes a
 value, not a region, so there is no binding at the call site for the rule to
-root — which keeps the check honest rather than complete: a foreign store
-through an undeclared caller-supplied integer is still possible and is closed
-only by a future containment analysis (issue #420).
+root. Nothing is lost by that: a scalar grants no memory, so a linked body
+that uses one as an address on its own is refused by the containment check.
 
 Parameter names are optional in the declaration, for a parameter no merged
 body writes through:
@@ -810,18 +842,20 @@ table of `Inference.toml`, or with `infc --stack-size`. The rules are in
   `as` on the Inference side"*, tracked in issue #565.
 - Only one version of each logical module is resolved per build. Multi-version
   dependency resolution is deferred to a future manifest update.
+- A linked external cannot take a raw address. A scalar parameter grants no
+  memory, so `external fn store_at(mut ptr: i32, val: i32);` bound to a body
+  that stores through `ptr` is rejected at link; declare the pointee as an
+  array or a struct instead. There is no way yet to declare a buffer whose
+  size is only known at run time: the declared type fixes the size, and a
+  length argument is held to it by an entry guard.
+- The containment proof is conservative. A foreign body that is safe for a
+  reason the linker does not model, such as a walk that stops on a sentinel
+  stored in memory, is rejected. An entry guard is sufficient and not
+  necessary, so it can trap a call that would have stayed in bounds. See
+  [The WASM Linker](the-wasm-linker.md#containment-in-the-declared-region).
 - A `mut` scalar parameter's argument is not checked by analysis rule A047: a
   scalar carries no region for the rule to root a binding in, so a call
-  passing a plain `i32` has nothing at the call site to reject. This is an
-  accepted, documented gap, not an absence of risk — the shadow stack occupies
-  `[0, stack_size)` of the same linear memory a scalar `i32` addresses, and
-  under the default layout (one page, entirely stack) a caller's own frame
-  sits just below address 65536, so `store_at(65528, 7)` overwrites that
-  caller's own locals through a plain `i32.store`, admitted by the linker
-  because Tier-B admission proves only that the address *derives from* a
-  parameter, not where it lands — see
-  [The WASM Linker](the-wasm-linker.md) for what that proof does and does not
-  bound. Closing it is tracked in issue #420.
+  passing a plain `i32` has nothing at the call site to reject.
 
 A program that binds host imports (see [Host Imports](#host-imports)) meets
 restrictions of its own:
@@ -863,14 +897,14 @@ restrictions of its own:
 ## Example: Two Libraries, One Module
 
 ```inference
-external fn sort(mut ptr: i32, len: i32);
-external fn checksum(ptr: i32, len: i32) -> i32;
+external fn sort(mut items: [i32; 8], len: i32);
+external fn checksum(items: [i32; 8], len: i32) -> i32;
 use { sort } from collections;
 use { checksum } from crypto;
 
-pub fn process(ptr: i32, len: i32) -> i32 {
-    sort(ptr, len);
-    return checksum(ptr, len);
+pub fn process(mut items: [i32; 8], len: i32) -> i32 {
+    sort(items, len);
+    return checksum(items, len);
 }
 ```
 
