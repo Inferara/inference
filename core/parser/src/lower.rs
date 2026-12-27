@@ -4050,6 +4050,27 @@ mod tests {
         assert_eq!((span.start_line, span.start_column), (1, 22));
     }
 
+    /// The length is required inside a function type too, whose parameter and
+    /// return types are lowered on their own path (#385, #392).
+    #[test]
+    fn an_array_type_without_a_length_in_a_function_type_is_an_error() {
+        for source in [
+            "fn main(cb: fn([i32]) -> i32) {}",
+            "fn main(cb: fn(i32) -> [i32]) {}",
+            "fn main(cb: fn(x: [i32]) -> i32) {}",
+        ] {
+            let result = parse(source);
+            let messages: Vec<&str> = result.errors.iter().map(|e| e.message.as_str()).collect();
+            assert_eq!(
+                messages,
+                ["Array type is missing its length: an array type is written `[T; N]` with a \
+                  positive length, such as `[i32; 4]`"],
+                "{source}"
+            );
+        }
+        assert!(parse("fn main(cb: fn([i32; 2]) -> [i32; 2]) {}").errors.is_empty());
+    }
+
     /// A well-formed array type draws no error, and a type with no element is
     /// reported once, as a missing element.
     #[test]
