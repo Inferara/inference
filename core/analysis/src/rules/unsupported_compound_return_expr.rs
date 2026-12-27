@@ -29,13 +29,34 @@ crate::rule! {
     }
 }
 
-fn has_compound_return_type(ctx: &TypedContext, arena: &AstArena, returns: Option<TypeId>) -> bool {
+/// Whether a function declared in the file at `module_path` with this return
+/// type returns through the hidden result pointer: an array, or a struct.
+///
+/// The struct is resolved from the declaring file, as code generation resolves
+/// it when it picks the calling convention. A bare name means the struct that
+/// file sees, which in an imported file is not the entry file's struct of that
+/// name, and a `::`-qualified path names a struct as well as a bare name does.
+fn has_compound_return_type(
+    ctx: &TypedContext,
+    arena: &AstArena,
+    module_path: &[String],
+    returns: Option<TypeId>,
+) -> bool {
     let Some(type_id) = returns else {
         return false;
     };
-    match &arena[type_id].kind {
+    let ty = &arena[type_id].kind;
+    match ty {
         TypeNode::Array { .. } => true,
-        TypeNode::Custom(ident_id) => ctx.lookup_struct(&arena[*ident_id].name).is_some(),
+        TypeNode::Custom(ident_id) => ctx
+            .lookup_struct_in(&arena[*ident_id].name, module_path)
+            .is_some(),
+        TypeNode::Qualified { .. } | TypeNode::QualifiedName { .. } => ty
+            .qualified_segments(arena)
+            .is_some_and(|path| {
+                ctx.lookup_struct_by_qualified_path(&path, module_path)
+                    .is_some()
+            }),
         _ => false,
     }
 }
@@ -69,7 +90,7 @@ fn check_defs(
         match &arena[def_id].kind {
             Def::Function {
                 returns, body, ..
-            } if has_compound_return_type(ctx, arena, *returns) => {
+            } if has_compound_return_type(ctx, arena, module_path, *returns) => {
                 check_block_for_returns(ctx, arena, module_path, *body, errors);
             }
             Def::Struct { methods, .. } => {
@@ -77,7 +98,7 @@ fn check_defs(
                     if let Def::Function {
                         returns, body, ..
                     } = &arena[method_id].kind
-                        && has_compound_return_type(ctx, arena, *returns)
+                        && has_compound_return_type(ctx, arena, module_path, *returns)
                     {
                         check_block_for_returns(ctx, arena, module_path, *body, errors);
                     }

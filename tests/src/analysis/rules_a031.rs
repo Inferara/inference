@@ -231,4 +231,68 @@ mod analysis_rules_tests {
             "uzumaki as return expr in compound-returning function should be rejected by A031, got: {errors:?}"
         );
     }
+
+    fn analyze_files(files: &[(Vec<&str>, &str)]) -> Result<AnalysisResult, AnalysisErrors> {
+        let ctx = crate::utils::try_type_check_multi_file(files)
+            .expect("type checking should succeed for analysis test input");
+        inference_analysis::analyze(&ctx)
+    }
+
+    /// The A031 findings for a multi-file program, each as the text it points
+    /// at in `reported_in`, the source of the file the findings belong to.
+    fn a031_in(files: &[(Vec<&str>, &str)], reported_in: &str) -> Vec<String> {
+        match analyze_files(files) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors
+                .errors()
+                .iter()
+                .filter(|e| e.rule_id() == "A031")
+                .map(|e| {
+                    let at = e.location();
+                    reported_in[at.offset_start as usize..at.offset_end as usize].to_string()
+                })
+                .collect(),
+        }
+    }
+
+    const MAIN: &str = "use lib::geom::{Point, passthrough}; \
+                        pub fn main() -> i32 { let p: Point = Point { x: 7 }; \
+                        let q: Point = passthrough(p); return q.x; }";
+
+    /// A struct declared in an imported file is a compound return type there as
+    /// it is in the entry file, so the unsupported return form is refused by
+    /// A031 and never reaches code generation (#391).
+    #[test]
+    fn a031_sees_a_struct_return_type_in_an_imported_file() {
+        let geom = "pub struct Point { x: i32; } \
+                    pub fn passthrough(p: Point) -> Point { return (p); }";
+        let found = a031_in(&[(vec![], MAIN), (vec!["lib", "geom"], geom)], geom);
+        assert_eq!(found, ["(p)"]);
+    }
+
+    /// The same for a method of the imported file's struct, and for a return
+    /// type written as a `::`-qualified path.
+    #[test]
+    fn a031_sees_a_struct_return_type_in_a_method_and_through_a_path() {
+        let geom = "pub struct Point { x: i32; fn same(self) -> Point { return (self); } } \
+                    pub fn passthrough(p: Point) -> Point { return p; }";
+        let found = a031_in(&[(vec![], MAIN), (vec!["lib", "geom"], geom)], geom);
+        assert_eq!(found, ["(self)"]);
+
+        let entry = "use lib::geom; \
+                     fn relay(p: geom::Point) -> geom::Point { return (p); } \
+                     pub fn main() -> i32 { return 0; }";
+        let geom = "pub struct Point { x: i32; }";
+        let found = a031_in(&[(vec![], entry), (vec!["lib", "geom"], geom)], entry);
+        assert_eq!(found, ["(p)"]);
+    }
+
+    /// The supported forms stay accepted in an imported file.
+    #[test]
+    fn a031_accepts_a_supported_return_in_an_imported_file() {
+        let geom = "pub struct Point { x: i32; } \
+                    pub fn passthrough(p: Point) -> Point { return p; }";
+        let result = analyze_files(&[(vec![], MAIN), (vec!["lib", "geom"], geom)]);
+        assert!(result.is_ok(), "{result:?}");
+    }
 }
