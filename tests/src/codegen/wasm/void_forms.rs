@@ -16,7 +16,7 @@
 mod void_forms_tests {
     use crate::utils::{
         assert_wasms_modules_equivalence, assert_wat_equivalence, get_test_file_path,
-        get_test_wasm_path, wasm_codegen,
+        get_test_wasm_path, proof_wasm_codegen_multi_file, wasm_codegen,
     };
 
     /// Reads a fixture, generates its module, and byte-compares it against the
@@ -117,10 +117,8 @@ mod void_forms_tests {
     /// golden, because that equality is the claim: code generation reads the
     /// two as one declaration, so nothing in the emitted module may tell them
     /// apart. `unit` is no third spelling — the parser refuses it — so these
-    /// two are the whole set. The claim is code generation's alone: proof
-    /// mode's reachability specs refuse any declared return type on an
-    /// `exists` or `unique` spec function, `-> ()` included, where they accept
-    /// the omitted one.
+    /// two are the whole set. Proof mode holds the same equality for an
+    /// `exists` or `unique` spec function; see the test below.
     #[test]
     fn unit_return_type_spelled_parens_is_an_omitted_return_type() {
         let parens = wasm_codegen(
@@ -131,6 +129,26 @@ mod void_forms_tests {
             .unwrap_or_else(|e| panic!("Generated Wasm module is invalid: {e}"));
         assert_wasms_modules_equivalence(&omitted, &parens);
         assert_main_returns(&parens, 9);
+    }
+
+    /// The same equality in proof mode, where it was refused: an `exists` or
+    /// `unique` spec function declared `-> ()` compiles to the module its
+    /// no-arrow spelling compiles to (#477).
+    #[test]
+    fn unit_return_type_spelled_parens_is_an_omitted_one_on_a_reachability_spec() {
+        for word in ["exists", "unique"] {
+            let program = |arrow: &str| {
+                format!(
+                    "spec S {{ fn ex(x: i32){arrow} {word} {{ let n: i32 = @; assert(n == x); }} }}\n\
+                     pub fn main() -> i32 {{ return 9; }}"
+                )
+            };
+            let parens = proof_wasm_codegen_multi_file(&[(vec![], &program(" -> ()"))]);
+            let omitted = proof_wasm_codegen_multi_file(&[(vec![], &program(""))]);
+            inf_wasmparser::validate(&parens)
+                .unwrap_or_else(|e| panic!("Generated Wasm module is invalid: {e}"));
+            assert_wasms_modules_equivalence(&omitted, &parens);
+        }
     }
 }
 
