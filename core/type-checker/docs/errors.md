@@ -162,6 +162,26 @@ fn test() {
 
 **Solution**: Define the function, import it, or check for typos.
 
+### `CalleeNotAFunction`
+
+The callee of a call is an expression that names no function: a literal, a parenthesized
+expression, or the result of another call. The error is reported at the callee.
+
+**Example**:
+
+```rust
+fn test() -> i32 {
+    let mut i: i32 = 8;
+    i = 0();
+    // Error: this expression cannot be called; a call names its function directly,
+    // by a name, a `::` path to one, or a method on a value, and not through
+    // parentheses or another call's result
+    return i;
+}
+```
+
+A callee that is a name which resolves to nothing is `UndefinedFunction` instead.
+
 ### `UndefinedStruct`
 
 Struct literal or field access references a struct that is not defined.
