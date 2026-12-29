@@ -125,9 +125,16 @@
 //! each read of a name is one more copy of its term, and a chain of `let`s that
 //! each read the one before twice doubles at every step while growing only one
 //! level deeper. [`SPEC_FN_MAX_OBLIGATION_NODES`] bounds the nodes of one
-//! function's obligation (`P023`), counting a copy before it is made: by the
-//! time such a term could be measured, building it would have used the memory
-//! the limit is there to protect.
+//! function's obligation (`P023`) and of any one term copied into it, measuring
+//! the term before the copy is made: by the time a doubled term could be
+//! measured whole, building it would have used the memory the limit is there
+//! to protect.
+//!
+//! The copies a function makes are also added up, against a limit
+//! `translate::SPEC_FN_COPY_FACTOR` times higher. A copy made for a `let` that
+//! only another `let` reads never reaches the obligation, so that sum bounds
+//! the work of the translation rather than the size of its result, and `P023`
+//! reports it in words of its own.
 
 mod claim;
 mod diag;
@@ -272,9 +279,10 @@ impl CalleeIndex {
 /// judgment needs. A universal body never reaches a plan at all, which is what
 /// makes its payload structurally independent of the compiled frame.
 ///
-/// Each obligation may hold `node_budget` nodes. A build passes
-/// [`SPEC_FN_MAX_OBLIGATION_NODES`]; a test passes a fraction of it to say how
-/// far from the limit a specification is.
+/// Each obligation may hold `node_budget` nodes, as may each term copied into
+/// one, and the copies of one function may add up to sixteen times as many. A
+/// build passes [`SPEC_FN_MAX_OBLIGATION_NODES`]; a test passes a fraction of
+/// it to say how far from the limit a specification is.
 pub(crate) fn translate_spec_fns<'a>(
     ctx: &'a TypedContext,
     buckets: &EmittableFunctions,

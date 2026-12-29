@@ -545,11 +545,25 @@ function.
   let v3: u64 = v2 ^ v2;   // v0 eight times
   ```
 
-  The translation counts the nodes it copies as it goes and refuses before making the copy
-  that would pass the budget, so the cost of a refusal does not depend on the length of the
-  chain; the finished obligation is counted once more, which adds what the source spelled out
-  itself. That chain is cut at its fourteenth step. The remedy is to give the repeated value a
-  variable of its own, which costs one node to read:
+  Three numbers are bounded, and the budget sets all three:
+
+  - **One copy.** A term about to be copied is measured first and refused if it is larger
+    than the budget, so the cost of a refusal does not depend on the length of the chain.
+    The chain above is 2^(n+1) − 1 nodes at its step `n`; its first value over the budget,
+    `v16`, is built from two copies that fit and is never read.
+  - **The finished obligation.** It is counted once at the end, which adds what the source
+    spelled out itself. Fourteen steps are the longest such chain that translates, to 32775
+    nodes; the fifteenth value fits as a copy and puts the obligation over the budget.
+  - **All the copies together**, against sixteen times the budget (1048576 nodes). A copy
+    made for a `let` that only another `let` reads costs memory and time without reaching
+    the obligation: a chain of `n` `let`s that each read the one before *once*, adding `k`
+    nodes, copies about `k·n²/2` nodes for an obligation of `k·n`. This bound is on the work
+    of the translation, not on the size of its result.
+
+  The first two are reported as an obligation that is too large. The third has a wording of
+  its own, "the translation of `f` copies too much", because the obligation such a function
+  leaves may be small. The remedy for all three is to give the repeated value a variable of
+  its own, which is one node to read and no copy at all:
 
   ```inference
   let v1: u64 = @; assume { assert(v1 == (v0 ^ v0)); }
@@ -610,7 +624,7 @@ function.
 | P020 | a `unique` block or `unique` body that draws no value of its own | with nothing to single out it claims no more than a plain block, or an `exists` function |
 | P021 | `unique` blocks nested more than three deep | each level states its block twice, so the obligation doubles per level |
 | P022 | an `if` in an `exists` block or an `exists`/`unique` body with no `assert` in either branch | its disjunction `Hor (nz c) (eqz c)` is not `HA_true`, so **P010** misses it, yet it states only that the condition has a value |
-| P023 | an obligation over `SPEC_FN_MAX_OBLIGATION_NODES` nodes, reported at the function's name | a `let` is inlined at every read, so a chain of `let`s can double at every step; bind the repeated value once with a quantified variable, or split the claim |
+| P023 | an obligation, or one term copied into it, over `SPEC_FN_MAX_OBLIGATION_NODES` nodes; or, in a wording of its own, copies that add up to more than sixteen times as many; reported at the function's name | a `let` is inlined at every read, so a chain of `let`s can double at every step, and one that does not still copies each value into the next; bind the repeated value once with a quantified variable, or split the claim |
 
 Memory-content assertions — addresses, points-to, iterated heaps — are out of scope entirely.
 The surface language cannot express them, and the properties this encoding *can* state are
@@ -620,7 +634,6 @@ scalar leaves express exactly.
 ## Related Documents
 
 - [`core/wasm-to-v/ROCQ_CONTRACT.md`](../../wasm-to-v/ROCQ_CONTRACT.md) — the emitted `.v`
-  contract, including the full `P001`–`P022` registry
   contract, including the full `P001`–`P023` registry
 - [`docs/arrays-and-memory.md`](arrays-and-memory.md) — the executable lowering of the same
   aggregates, including `compute_struct_field_layout`, whose order the leaf enumeration

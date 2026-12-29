@@ -82,17 +82,18 @@ const NODE_BUDGET_MARGIN: usize = 16;
 
 /// What to do about a specification that eats into [`NODE_BUDGET_MARGIN`].
 const NODE_BUDGET_MARGIN_ADVICE: &str = "a specification in the test suite now takes more than a \
-     sixteenth of `SPEC_FN_MAX_OBLIGATION_NODES`. If it is that large on purpose, raise the \
-     constant to at least sixteen times what the specification takes and update the measurement \
-     beside it; if not, find what repeats a term it did not repeat before";
+     sixteenth of what `SPEC_FN_MAX_OBLIGATION_NODES` allows: in its obligation, in one term it \
+     copies, or in its copies together, as the diagnostic says. If it is that large on purpose, \
+     raise the constant to at least sixteen times what the specification takes and update the \
+     measurement beside it; if not, find what repeats a term it did not repeat before";
 
 /// [`translate`] with the language's default arithmetic mode set to `default`,
 /// for the diagnostics whose text depends on what an unmarked operator means.
 ///
 /// Every source is translated under a sixteenth of the size budget a build
-/// uses, so that each of them is also evidence that the budget is nowhere near
-/// what a specification takes. A test about the budget itself passes its own to
-/// [`translate_within`].
+/// uses, which scales all three of its bounds, so that each of them is also
+/// evidence that the budget is nowhere near what a specification takes. A test
+/// about the budget itself passes its own to [`translate_within`].
 fn translate_under(ctx: &TypedContext, default: ArithMode) -> (HSpecMap, Vec<String>) {
     let budget = super::SPEC_FN_MAX_OBLIGATION_NODES / NODE_BUDGET_MARGIN;
     let (map, diagnostics) = translate_within(ctx, default, budget);
@@ -103,7 +104,9 @@ fn translate_under(ctx: &TypedContext, default: ArithMode) -> (HSpecMap, Vec<Str
     (map, diagnostics)
 }
 
-/// [`translate_under`] with the size of one obligation capped at `node_budget`.
+/// [`translate_under`] with the size of one obligation, and of one term copied
+/// into it, capped at `node_budget`, and the copies together at sixteen times
+/// that.
 fn translate_within(
     ctx: &TypedContext,
     default: ArithMode,

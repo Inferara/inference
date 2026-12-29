@@ -2,14 +2,17 @@
 //!
 //! A `let` in a specification names a term, so a name read twice repeats the
 //! term and a chain of such `let`s doubles it at every step. These tests pin
-//! where the budget falls, that the refusal comes before the copies it refuses
-//! are made, that every construct able to repeat a term is charged for it, and
-//! that no specification in the tree is near the limit.
+//! where each of the budget's three bounds falls — on one copy, on the finished
+//! obligation, and on all the copies together — that the refusal comes before
+//! the copies it refuses are made, that every construct able to repeat a term
+//! is charged for it, and that no specification in the tree is near a limit.
 
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::hassert::SPEC_FN_MAX_OBLIGATION_NODES;
+use crate::hassert::overflow_reach::GuardReach;
+use crate::hassert::translate::{SPEC_FN_COPY_FACTOR, SpecFnTranslator};
+use crate::hassert::{CalleeIndex, SPEC_FN_MAX_OBLIGATION_NODES, reach};
 
 /// Steps no translation can finish by building the terms: the last value of a
 /// doubling chain this long has more than 2^60 nodes, so a test over one ends
@@ -17,7 +20,10 @@ use crate::hassert::SPEC_FN_MAX_OBLIGATION_NODES;
 const ENDLESS: usize = 60;
 
 /// The steps the issue's chain may take before the budget cuts it.
-const LONGEST_CHAIN: usize = 13;
+const LONGEST_CHAIN: usize = 14;
+
+/// The nodes the copies of one function may add up to in a build.
+const COPY_LIMIT: usize = SPEC_FN_COPY_FACTOR * SPEC_FN_MAX_OBLIGATION_NODES;
 
 /// A corpus program: its root file, and each of its files with its module path.
 type Program = (PathBuf, Vec<(Vec<String>, PathBuf)>);
@@ -28,6 +34,17 @@ fn chain(ty: &str, steps: usize, step: impl Fn(&str) -> String) -> String {
         .map(|n| format!("let v{n}: {ty} = {};\n", step(&format!("v{}", n - 1))))
         .collect::<Vec<_>>()
         .concat()
+}
+
+/// A sum of `reads` as a balanced tree, so that neither the source nor the term
+/// nests deeper than their number's logarithm: `2 * reads - 1` nodes when each
+/// read is one node.
+fn balanced_sum(reads: &[&str]) -> String {
+    if let [read] = reads {
+        return (*read).to_string();
+    }
+    let (left, right) = reads.split_at(reads.len() / 2);
+    format!("({} + {})", balanced_sum(left), balanced_sum(right))
 }
 
 /// The issue's chain: each `let` reads the one before it twice.
@@ -53,8 +70,9 @@ fn translate_as_built(source: &str) -> (HSpecMap, Vec<String>) {
     translate_at(source, SPEC_FN_MAX_OBLIGATION_NODES)
 }
 
-/// The smallest budget `source` translates under: what the pass counts for it.
-fn nodes_counted(source: &str) -> usize {
+/// The smallest budget `source` translates under: the largest of its
+/// obligation, the largest term it copies, and a sixteenth of all it copies.
+fn smallest_budget(source: &str) -> usize {
     let mut refused = 0;
     let mut accepted = SPEC_FN_MAX_OBLIGATION_NODES;
     assert_eq!(translate_at(source, accepted).1, Vec::<String>::new());
@@ -69,7 +87,41 @@ fn nodes_counted(source: &str) -> usize {
     accepted
 }
 
-/// The whole diagnostic for the function `name` at `line:column`.
+/// The nodes the translation of the one specification function of `source`
+/// copies, whether or not its obligation keeps them. Read off the translator
+/// itself, under a budget nothing reaches, so that the count does not depend
+/// on where a bound falls.
+fn copies_made(source: &str) -> usize {
+    let ctx = type_check(source);
+    let buckets = buckets_of(&ctx);
+    let choice_plans = crate::choice::plan_choice_lowering(&ctx, &buckets);
+    let reach_plans = reach::reachability_plans(&ctx, &buckets, &choice_plans)
+        .expect("the reachability view should accept every translation-test body");
+    let callee = CalleeIndex::build(ctx.arena(), &buckets);
+    let externs = ctx.extern_index();
+    let guard_reach =
+        GuardReach::build(&ctx, &callee, externs, ArithMode::DEFAULT, &reach_plans);
+    let [entry] = &buckets.spec_funcs[..] else {
+        panic!("expected one specification function, got {}", buckets.spec_funcs.len());
+    };
+    let mut translator = SpecFnTranslator::new(
+        &ctx,
+        &entry.module_path,
+        &entry.spec_name,
+        &callee,
+        externs,
+        &guard_reach,
+        ArithMode::DEFAULT,
+    )
+    .with_node_budget(usize::MAX);
+    translator.translate_fn(entry.def_id, reach_plans.get(entry.def_id));
+    let diagnostics = translator.take_diagnostics();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    translator.nodes_copied()
+}
+
+/// The whole diagnostic for the function `name` at `line:column` whose
+/// obligation, or one term copied into it, is over the budget a build uses.
 fn p023(line: usize, column: usize, name: &str) -> String {
     format!(
         "{line}:{column}: error[P023]: the obligation of `{name}` is too large: a specification \
@@ -82,9 +134,33 @@ fn p023(line: usize, column: usize, name: &str) -> String {
     )
 }
 
-/// The diagnostics of `source`, expected to be one `P023` and nothing else.
-fn assert_refused_once(case: &str, source: &str) {
-    let (map, diagnostics) = translate_as_built(source);
+/// The whole diagnostic for the function `name` at `line:column` whose
+/// translation copies more than `limit` nodes in all.
+fn p023_copies(line: usize, column: usize, name: &str, limit: usize) -> String {
+    format!(
+        "{line}:{column}: error[P023]: the translation of `{name}` copies too much: a \
+         specification `let` names a term rather than storing a value, so every read of the name \
+         copies the whole term, and the copies made for this function add up to more than the \
+         limit of {limit} variables, constants, operators, comparisons, conversions, calls and \
+         arguments, however small the obligation they leave; bind the repeated value once with a \
+         quantified variable, as in `let v: T = @; assume {{ assert(v == (<expr>)); }}`, or state \
+         the property in several spec functions"
+    )
+}
+
+/// Which of its two wordings a `P023` is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The obligation, or one term copied into it, is over the budget.
+    TooLarge,
+    /// The copies together are over their own limit.
+    CopiesTooMuch,
+}
+
+/// How `source` is refused under `budget`: by one `P023` and nothing else, in
+/// exactly one of its wordings, and with no obligation left behind.
+fn refusal_at(case: &str, source: &str, budget: usize) -> Refusal {
+    let (map, diagnostics) = translate_at(source, budget);
     assert_eq!(diagnostics.len(), 1, "{case}: {diagnostics:?}");
     assert!(
         diagnostics[0].contains("error[P023]"),
@@ -94,18 +170,37 @@ fn assert_refused_once(case: &str, source: &str) {
         map.is_empty(),
         "{case}: a refused function contributes no obligation"
     );
+    let too_large = diagnostics[0].contains("is too large:");
+    let copies = diagnostics[0].contains("copies too much:");
+    match (too_large, copies) {
+        (true, false) => Refusal::TooLarge,
+        (false, true) => Refusal::CopiesTooMuch,
+        _ => panic!("{case}: a `P023` in both wordings or in neither: {diagnostics:?}"),
+    }
+}
+
+/// `source` is refused in a build as an obligation that is too large. Every
+/// chain these tests refuse this way doubles, and what stops a doubling chain
+/// is the size of one copy, long before its copies add up to their limit.
+fn assert_refused_once(case: &str, source: &str) {
+    assert_eq!(
+        refusal_at(case, source, SPEC_FN_MAX_OBLIGATION_NODES),
+        Refusal::TooLarge,
+        "{case}"
+    );
 }
 
 // ----- where the budget falls ---------------------------------------------
 
-/// The longest chain that fits translates to the whole term, and one more step
+/// The longest chain that fits translates to the whole term. One more step
+/// still fits as a copy and puts the finished obligation over the budget, and
 /// is refused, once, at the function's name.
 #[test]
 fn the_doubling_chain_is_cut_one_step_past_the_budget() {
     let (map, diagnostics) = translate_as_built(&doubling_program(LONGEST_CHAIN));
     assert_eq!(diagnostics, Vec::<String>::new());
     let obligation = sole_obligation(&map, "Chain");
-    assert!(obligation.node_count() > 1 << (LONGEST_CHAIN + 1));
+    assert_eq!(obligation.node_count(), 2 + 1 + 5 + ((1 << (LONGEST_CHAIN + 1)) - 1));
     assert!(obligation.node_count() <= SPEC_FN_MAX_OBLIGATION_NODES);
 
     let (map, diagnostics) = translate_as_built(&doubling_program(LONGEST_CHAIN + 1));
@@ -117,32 +212,34 @@ fn the_doubling_chain_is_cut_one_step_past_the_budget() {
 /// refusal is the same diagnostic at each.
 #[test]
 fn a_chain_past_the_budget_is_refused_the_same_way_at_any_length() {
-    for steps in [18, 22, ENDLESS, 200] {
+    for steps in [16, 18, 22, ENDLESS, 200] {
         let (map, diagnostics) = translate_as_built(&doubling_program(steps));
         assert_eq!(diagnostics, vec![p023(2, 6, "doubling")], "{steps} steps");
         assert!(map.is_empty(), "{steps} steps");
     }
 }
 
-/// The budget is a number of nodes: a specification translates under exactly
-/// what it takes and not under one node less.
+/// The obligation and the copies are two counts, and the budget a specification
+/// needs is its obligation's, however the copies compare with it.
 ///
 /// `v0` is a slot, so reading it copies nothing. `v1` is 3 nodes, read twice by
 /// `v2`; `v2` is 7 and the claim reads it once. The obligation itself is the
 /// typing guard (2), the implication (1), and `¬(v2 == 0 = 0)`: the negation,
 /// the equation and its zero, the comparison, `v2` and the source's zero.
 #[test]
-fn the_count_is_the_larger_of_the_copies_made_and_the_obligation_built() {
+fn the_obligation_and_the_copies_are_counted_apart() {
     let source = doubling_program(2);
     let obligation = sole_obligation(&translate_as_built(&source).0, "Chain");
     assert_eq!(obligation.node_count(), 2 + 1 + 5 + 7);
-    assert_eq!(nodes_counted(&source), 15);
+    assert_eq!(copies_made(&source), 3 + 3 + 7);
+    assert_eq!(smallest_budget(&source), 15);
 
     // One step on, the copies are the larger number: 3 + 3, 7 + 7 and 15.
     let source = doubling_program(3);
     let obligation = sole_obligation(&translate_as_built(&source).0, "Chain");
     assert_eq!(obligation.node_count(), 2 + 1 + 5 + 15);
-    assert_eq!(nodes_counted(&source), 35);
+    assert_eq!(copies_made(&source), 3 + 3 + 7 + 7 + 15);
+    assert_eq!(smallest_budget(&source), 23);
 }
 
 /// An obligation that copies nothing is still held to the budget: what the
@@ -150,14 +247,69 @@ fn the_count_is_the_larger_of_the_copies_made_and_the_obligation_built() {
 #[test]
 fn an_obligation_written_out_in_full_counts_too() {
     let source = "spec S { fn f() forall { let x: u64 = @; assert(x + 1 + 2 + 3 > 0); } }";
+    assert_eq!(copies_made(source), 0);
     let nodes = sole_obligation(&translate_as_built(source).0, "S").node_count();
     assert_eq!(translate_at(source, nodes).1, Vec::<String>::new());
     let refused = translate_at(source, nodes - 1).1;
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(
-        refused[0].starts_with("1:13: error[P023]"),
+        refused[0].starts_with("1:13: error[P023]: the obligation of `f` is too large:"),
         "{refused:?}"
     );
+    assert_eq!(refusal_at("written out", source, nodes - 1), Refusal::TooLarge);
+}
+
+/// One copy may be as large as the budget and no larger.
+///
+/// `big` is 99 nodes, fifty reads of a slot and the forty-nine sums over them,
+/// and it is read once, into a value the claim does not read. The obligation
+/// is then a handful of nodes and the copies are those 99, a sixteenth of what
+/// they may add up to under a budget of 98: the size of the one copy is the
+/// only bound in reach.
+#[test]
+fn one_copy_may_be_as_large_as_the_budget_and_no_larger() {
+    let source = format!(
+        "spec S {{ fn f() forall {{ let x: u64 = @; let big: u64 = {}; let t: u64 = big; \
+         assert(x > 0); }} }}",
+        vec!["x"; 50].join(" + ")
+    );
+    assert_eq!(copies_made(&source), 99);
+    let (map, diagnostics) = translate_at(&source, 99);
+    assert_eq!(diagnostics, Vec::<String>::new());
+    assert!(sole_obligation(&map, "S").node_count() < 16);
+    assert_eq!(refusal_at("one copy", &source, 98), Refusal::TooLarge);
+    assert_eq!(smallest_budget(&source), 99);
+}
+
+/// What stops a doubling chain is the size of one copy, at the first read of
+/// the first value over the budget. That value is built, from copies that fit,
+/// and nothing larger ever is.
+///
+/// The claim reads `v0` alone, so the obligation stays a handful of nodes
+/// whatever the chain builds. Under a budget of 15 nodes the values are 3, 7,
+/// 15 and 31 nodes: four steps copy the first three twice each, 50 nodes of
+/// the 240 the copies may add up to, and the fifth reads the 31-node `v4`.
+#[test]
+fn a_doubling_chain_is_stopped_by_the_size_of_one_copy() {
+    let unread = |steps: usize| {
+        format!(
+            "spec S {{ fn f() forall {{ let v0: u64 = @;\n{}assert(v0 == 0); }} }}",
+            doubling(steps)
+        )
+    };
+    let (map, diagnostics) = translate_at(&unread(4), 15);
+    assert_eq!(diagnostics, Vec::<String>::new());
+    assert!(sole_obligation(&map, "S").node_count() < 15);
+    assert_eq!(copies_made(&unread(4)), 2 * (3 + 7 + 15));
+
+    assert_eq!(refusal_at("five steps", &unread(5), 15), Refusal::TooLarge);
+    assert!(copies_made(&unread(5)) < SPEC_FN_COPY_FACTOR * 15);
+    assert_eq!(translate_at(&unread(5), 31).1, Vec::<String>::new());
+    assert_eq!(refusal_at("any length", &unread(ENDLESS), 15), Refusal::TooLarge);
+
+    // In a build: `v16` is the first value over the budget, at 131071 nodes.
+    assert_eq!(translate_as_built(&unread(16)).1, Vec::<String>::new());
+    assert_eq!(translate_as_built(&unread(17)).1, vec![p023(1, 13, "f")]);
 }
 
 /// A `let` that reads the one before it once builds a term as long as its
@@ -170,6 +322,108 @@ fn a_chain_that_reads_each_name_once_is_not_what_the_budget_is_about() {
     let (map, diagnostics) = translate_as_built(&source);
     assert_eq!(diagnostics, Vec::<String>::new());
     assert!(sole_obligation(&map, "S").node_count() < 500);
+}
+
+/// Sixty-four `let`s that each read the one before once and add a sum of
+/// sixteen reads translate in a build, to an obligation of some two thousand
+/// nodes: a thirtieth of the budget.
+///
+/// Every `let` copies the value before it and is itself read only by the next,
+/// so the copies add up to more than the budget while the obligation, which
+/// holds the last value alone, grows by thirty-two nodes a step. They are held
+/// to a limit of their own for that reason, and are far under it here.
+#[test]
+fn a_long_chain_of_wide_steps_translates_at_the_budget_a_build_uses() {
+    let sum = balanced_sum(&["x", "y"].repeat(8));
+    let body = chain("u64", 64, |v| format!("{v} + {sum}"));
+    let source = format!(
+        "spec S {{ fn f() forall {{ let x: u64 = @; let y: u64 = @; let v0: u64 = @;\n{body}\
+         assert(v64 == 1); }} }}"
+    );
+    let (map, diagnostics) = translate_as_built(&source);
+    assert_eq!(diagnostics, Vec::<String>::new());
+    // Three typing guards and the implications under them, the claim's five
+    // nodes, and `v64`: the slot `v0` and thirty-two nodes for each step.
+    assert_eq!(sole_obligation(&map, "S").node_count(), 9 + 5 + (1 + 64 * 32));
+
+    // `v0` is a slot and free to read. Each of `v1` to `v64` is copied once:
+    // by the `let` after it, or by the claim.
+    let copies: usize = (1..=64).map(|n| 1 + n * 32).sum();
+    assert_eq!(copies_made(&source), copies);
+    assert!(copies_made(&source) > SPEC_FN_MAX_OBLIGATION_NODES);
+    assert!(copies_made(&source) < COPY_LIMIT / 15);
+}
+
+/// The copies of one function may add up to sixteen times the budget, to the
+/// node, and one node more is refused in words of its own: the obligation is
+/// not what is too large.
+///
+/// `big` is 2047 nodes, 1024 reads and the sums over them, and `rest` is 2559;
+/// 511 reads of the one and a read of the other are 1048576 nodes. The claim
+/// reads none of them, so the obligation is a handful of nodes and no copy is
+/// a twentieth of the budget: the sum is the only bound in reach.
+#[test]
+fn the_copies_may_add_up_to_sixteen_times_the_budget_and_no_more() {
+    let source = |last: &str| {
+        let reads = (0..511)
+            .map(|n| format!("let t{n}: u64 = big;\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        format!(
+            "spec S {{ fn f() forall {{ let x: u64 = @; let one: u64 = 1;\n\
+             let big: u64 = {};\nlet rest: u64 = {};\n{reads}let r: u64 = rest; {last}\n\
+             assert(x > 0); }} }}",
+            balanced_sum(&vec!["x"; 1024]),
+            balanced_sum(&vec!["x"; 1280])
+        )
+    };
+    assert_eq!(COPY_LIMIT, 1_048_576);
+
+    let at_the_limit = source("");
+    assert_eq!(copies_made(&at_the_limit), COPY_LIMIT);
+    let (map, diagnostics) = translate_as_built(&at_the_limit);
+    assert_eq!(diagnostics, Vec::<String>::new());
+    assert!(sole_obligation(&map, "S").node_count() < 16);
+
+    let one_node_over = source("let u: u64 = one;");
+    assert_eq!(copies_made(&one_node_over), COPY_LIMIT + 1);
+    let (map, diagnostics) = translate_as_built(&one_node_over);
+    assert_eq!(diagnostics, vec![p023_copies(1, 13, "f", COPY_LIMIT)]);
+    assert!(map.is_empty());
+    assert_eq!(
+        refusal_at("one node over", &one_node_over, SPEC_FN_MAX_OBLIGATION_NODES),
+        Refusal::CopiesTooMuch
+    );
+}
+
+/// The limit on the copies follows the budget: under 99 nodes it is 1584,
+/// which sixteen reads of the 99-node `big` fill exactly.
+#[test]
+fn the_limit_on_the_copies_is_sixteen_times_whatever_the_budget_is() {
+    let source = |last: &str| {
+        let reads = (0..16)
+            .map(|n| format!("let t{n}: u64 = big; "))
+            .collect::<Vec<_>>()
+            .concat();
+        format!(
+            "spec S {{ fn f() forall {{ let x: u64 = @; let one: u64 = 1; let big: u64 = {}; \
+             {reads}{last} assert(x > 0); }} }}",
+            vec!["x"; 50].join(" + ")
+        )
+    };
+    let at_the_limit = source("");
+    assert_eq!(copies_made(&at_the_limit), 16 * 99);
+    assert_eq!(translate_at(&at_the_limit, 99).1, Vec::<String>::new());
+
+    let one_node_over = source("let u: u64 = one;");
+    assert_eq!(copies_made(&one_node_over), 16 * 99 + 1);
+    assert_eq!(
+        translate_at(&one_node_over, 99).1,
+        vec![p023_copies(1, 13, "f", 1584)]
+    );
+    assert_eq!(refusal_at("one node over", &one_node_over, 99), Refusal::CopiesTooMuch);
+    // One node of budget is sixteen of copies.
+    assert_eq!(translate_at(&one_node_over, 100).1, Vec::<String>::new());
 }
 
 // ----- every way a term is repeated ----------------------------------------
@@ -209,9 +463,9 @@ fn every_construct_that_repeats_a_name_is_charged_for_it() {
     }
 }
 
-/// What each construct is charged, to the node. The value built is never read,
-/// so the obligation stays small and the count is the copies alone — which is
-/// what has to be right for the refusal to come before a copy is made.
+/// What each construct is charged, to the node, read off the translator's own
+/// count of the copies — which is what has to be right for the refusal to come
+/// before a copy is made.
 ///
 /// `big` is 99 nodes: fifty reads of a slot and the forty-nine sums over them.
 #[test]
@@ -295,7 +549,7 @@ fn each_construct_is_charged_exactly_the_copies_it_makes() {
              assert(x > 0); }} }}",
             vec!["x"; 50].join(" + ")
         );
-        assert_eq!(nodes_counted(&source), copies, "{case}");
+        assert_eq!(copies_made(&source), copies, "{case}");
     }
 }
 
@@ -402,7 +656,8 @@ fn an_aggregate_is_charged_for_the_components_a_read_repeats() {
 }
 
 /// Reading a constant element of a large aggregate costs that element, not the
-/// aggregate: the sixty-odd components the claim does not read are not copied.
+/// aggregate: the sixty-odd components a read does not name are not copied.
+/// Each of the sixty-three reads here is charged the one node of its element.
 #[test]
 fn a_component_read_is_not_charged_for_its_siblings() {
     let sum: Vec<String> = (0..63).map(|n| format!("a[{n}]")).collect();
@@ -410,8 +665,7 @@ fn a_component_read_is_not_charged_for_its_siblings() {
         "spec S {{ fn f() forall {{ let a: [u64; 63] = @; assert({} > 0); }} }}",
         sum.join(" + ")
     );
-    let nodes = sole_obligation(&translate_as_built(&source).0, "S").node_count();
-    assert_eq!(nodes_counted(&source), nodes);
+    assert_eq!(copies_made(&source), 63);
 }
 
 /// A copy of a whole aggregate, and a comparison of two, repeat every leaf.
@@ -425,11 +679,11 @@ fn a_whole_aggregate_read_is_charged_for_every_component() {
         )
     };
     let big = 99;
-    let once = nodes_counted(&source("assert(a[0] > 0);"));
+    let once = copies_made(&source("assert(a[0] > 0);"));
     assert_eq!(once, 5 * big, "four elements and the claim's own read");
-    let copied = nodes_counted(&source("let b: [u64; 4] = a; assert(b[0] > 0);"));
+    let copied = copies_made(&source("let b: [u64; 4] = a; assert(b[0] > 0);"));
     assert_eq!(copied, 9 * big);
-    let compared = nodes_counted(&source("assert(a == a);"));
+    let compared = copies_made(&source("assert(a == a);"));
     assert_eq!(compared, 12 * big);
 }
 
@@ -445,9 +699,10 @@ fn a_symbolic_index_is_charged_once_per_case() {
         )
     };
     // 99 nodes of index per case, and one for the element the case names.
-    assert!(nodes_counted(&source(40)) - nodes_counted(&source(20)) >= 20 * 100);
+    assert_eq!(copies_made(&source(20)), 20 * 100);
+    assert_eq!(copies_made(&source(40)), 40 * 100);
 
-    // Past the budget the cases are never built.
+    // The cases are charged in one sum, and over the budget none is built.
     let chain = chain("i32", 10, |v| format!("{v} ^ {v}"));
     assert_refused_once(
         "a symbolic index",
@@ -477,14 +732,14 @@ fn a_component_of_an_unnamed_aggregate_is_charged_with_the_literal() {
     ];
     for (case, claim) in cases {
         let source = source(claim);
-        assert_eq!(nodes_counted(&source), 3 * big, "{case}");
+        assert_eq!(copies_made(&source), 3 * big, "{case}");
         let nodes = sole_obligation(&translate_as_built(&source).0, "S").node_count();
         assert!(nodes < 3 * big, "{case}: the claim holds the one component it reads");
     }
 
     // A non-constant index into a literal reads every element once more.
     let symbolic = source("[big, big][i]").replace("assert(", "let i: i32 = @; assert(");
-    assert_eq!(nodes_counted(&symbolic), 2 * big + 2 * (big + 1), "a symbolic index");
+    assert_eq!(copies_made(&symbolic), 2 * big + 2 * (big + 1), "a symbolic index");
 }
 
 /// A 128-bit component extended from a one-word term repeats that term like any
@@ -502,29 +757,63 @@ fn a_128_bit_component_is_charged_for_the_term_it_extends() {
         )
     };
     let big = 99;
-    let compared = nodes_counted(&source("assert(a == a);"));
+    let compared = copies_made(&source("assert(a == a);"));
     assert_eq!(compared, 12 * big, "four elements, and four on each side");
-    let in_a_struct = nodes_counted(&source(
+    let in_a_struct = copies_made(&source(
         "let p: P = P { a: big, w: big as u128 }; let q: P = p; assert(p == q);",
     ));
     assert_eq!(in_a_struct, 4 * big + 8 * big, "the array, then two fields four times over");
 
     let indexed = source("let i: i32 = @; assert(a[i] > 0);");
-    let counted = nodes_counted(&indexed);
-    assert_eq!(counted, 4 * big + 4 * (big + 1), "four elements, then one case for each");
+    assert_eq!(
+        copies_made(&indexed),
+        4 * big + 4 * (big + 1),
+        "four elements, then one case for each"
+    );
+}
 
-    // A budget that covers the array and not its cases refuses the function
-    // while the cases are being charged, before any of them is built.
-    for budget in [4 * big + 1, 5 * big, 6 * big, counted - 1] {
-        let (map, diagnostics) = translate_at(&indexed, budget);
-        assert_eq!(diagnostics.len(), 1, "budget {budget}: {diagnostics:?}");
-        assert!(diagnostics[0].contains("error[P023]"), "budget {budget}: {diagnostics:?}");
-        assert!(map.is_empty(), "budget {budget}");
+/// The cases of a non-constant index are charged one at a time when the
+/// elements are 128 bits wide, and a limit passed part of the way through them
+/// refuses the function there, before the remaining cases are built.
+///
+/// Twelve elements of the 99-node `big` are 1188 nodes copied into the array,
+/// and their cases 1200 more. A budget from 99 to 149 nodes covers every single
+/// copy and the array, and its limit on the copies, sixteen times as many,
+/// falls among the cases. From 150 the copies all fit, and it is the finished
+/// obligation, 1347 nodes, that is over the budget.
+#[test]
+fn a_limit_passed_among_the_cases_of_an_index_refuses_the_rest() {
+    let big = 99;
+    let indexed = format!(
+        "spec S {{ fn f() forall {{ let x: u64 = @; let big: u64 = {}; \
+         let a: [u128; 12] = [{}]; let i: i32 = @; assert(a[i] > 0); }} }}",
+        vec!["x"; 50].join(" + "),
+        ["big as u128"; 12].join(", ")
+    );
+    assert_eq!(copies_made(&indexed), 12 * big + 12 * (big + 1));
+    let nodes = sole_obligation(&translate_as_built(&indexed).0, "S").node_count();
+    assert_eq!(nodes, 1347);
+
+    for budget in [big, 120, 149] {
+        assert_eq!(
+            refusal_at("among the cases", &indexed, budget),
+            Refusal::CopiesTooMuch,
+            "budget {budget}"
+        );
     }
+    for budget in [150, 1000, nodes - 1] {
+        assert_eq!(
+            refusal_at("the obligation", &indexed, budget),
+            Refusal::TooLarge,
+            "budget {budget}"
+        );
+    }
+    assert_eq!(translate_at(&indexed, nodes).1, Vec::<String>::new());
 }
 
 /// The two arms of an `if`, and the two of a term-position `&&`, each restate
-/// the condition.
+/// the condition, which is 101 nodes here: one copy of it is charged. A named
+/// `&&` or `||` is charged one node more, for the claim's read of the name.
 #[test]
 fn a_condition_is_charged_for_each_arm_that_restates_it() {
     let condition = vec!["x"; 50].join(" + ");
@@ -532,20 +821,18 @@ fn a_condition_is_charged_for_each_arm_that_restates_it() {
         format!("spec S {{ fn f() forall {{ let x: u64 = @; {body} }} }}")
     };
     let long = format!("{condition} > 0");
-    for body in [
-        format!("if {long} {{ assert(x > 1); }} else {{ assert(x < 1); }}"),
-        format!("exists {{ if {long} {{ assert(x > 1); }} }}"),
-        format!("let b: bool = {long} && x > 3; assert(b);"),
-        format!("let b: bool = {long} || x > 3; assert(b);"),
+    for (body, copies) in [
+        (format!("if {long} {{ assert(x > 1); }} else {{ assert(x < 1); }}"), 101),
+        (format!("exists {{ if {long} {{ assert(x > 1); }} }}"), 101),
+        (format!("let b: bool = {long} && x > 3; assert(b);"), 101 + 1),
+        (format!("let b: bool = {long} || x > 3; assert(b);"), 101 + 1),
     ] {
         let source = source(&body);
         let nodes = sole_obligation(&translate_as_built(&source).0, "S").node_count();
         assert!(nodes > 2 * 101, "{body}: {nodes}");
-        assert!(nodes_counted(&source) >= nodes, "{body}");
+        assert_eq!(copies_made(&source), copies, "{body}");
         // The second copy is refused before it is made, not after.
-        let refused = translate_at(&source, 100).1;
-        assert_eq!(refused.len(), 1, "{body}: {refused:?}");
-        assert!(refused[0].contains("error[P023]"), "{body}: {refused:?}");
+        assert_eq!(refusal_at(&body, &source, 100), Refusal::TooLarge);
     }
 }
 
@@ -603,7 +890,7 @@ fn entering_a_block_copies_nothing() {
             "{ assert(v0 >= 0); }".repeat(blocks)
         )
     };
-    assert_eq!(nodes_counted(&source(1)), nodes_counted(&source(50)));
+    assert_eq!(copies_made(&source(1)), copies_made(&source(50)));
 }
 
 // ----- one function at a time ----------------------------------------------
@@ -626,11 +913,12 @@ fn a_refused_function_leaves_its_neighbours_alone() {
     assert_eq!(map, alone);
 }
 
-/// The budget is each function's own: a specification whose functions pass it
-/// together, and none alone, translates.
+/// The budget is each function's own, and so is the limit on the copies: a
+/// specification whose functions pass both together, and none alone,
+/// translates.
 #[test]
 fn the_budget_is_not_shared_between_functions() {
-    let functions = (0..6)
+    let functions = (0..12)
         .map(|n| {
             format!(
                 "fn f{n}() forall {{ let v0: u64 = @; {} assert(v{LONGEST_CHAIN} == {n}); }}\n",
@@ -642,8 +930,9 @@ fn the_budget_is_not_shared_between_functions() {
     let (map, diagnostics) = translate_as_built(&format!("spec S {{\n{functions}}}"));
     assert_eq!(diagnostics, Vec::<String>::new());
     let total: usize = map["S"].iter().map(|entry| entry.hassert.node_count()).sum();
-    assert_eq!(map["S"].len(), 6);
+    assert_eq!(map["S"].len(), 12);
     assert!(total > SPEC_FN_MAX_OBLIGATION_NODES);
+    assert!(12 * copies_made(&doubling_program(LONGEST_CHAIN)) > COPY_LIMIT);
 }
 
 /// What was wrong ahead of the refusal is reported beside it, and nothing after
@@ -666,9 +955,10 @@ fn the_refusal_ends_the_function_and_invents_no_other_mistake() {
 
 // ----- the remedy -----------------------------------------------------------
 
-/// The rewrite the message offers does what it says: with every repeated value
-/// bound to a quantified variable, the chain the budget refuses translates, and
-/// its obligation grows by the same few nodes per step.
+/// The rewrite both wordings of the message offer does what it says: with
+/// every repeated value bound to a quantified variable, the chain the budget
+/// refuses translates, its obligation grows by the same few nodes per step, and
+/// nothing is copied at all.
 #[test]
 fn the_remedy_in_the_message_keeps_the_chain_linear() {
     let remedied = |quantifier: &str, steps: usize| {
@@ -696,6 +986,7 @@ fn the_remedy_in_the_message_keeps_the_chain_linear() {
         assert_eq!(long, short + per_step * (ENDLESS - 10), "{quantifier}");
         assert!(per_step <= 10, "{quantifier}: {per_step} nodes per step");
     }
+    assert_eq!(copies_made(&remedied("forall", ENDLESS)), 0);
     // The obligation also fits the section it is written to.
     proof_codegen(remedied("forall", ENDLESS)).expect("the remedied chain must compile");
 }
@@ -709,6 +1000,33 @@ fn code_generation_fails_with_the_budget_diagnostic() {
     match proof_codegen(doubling_program(ENDLESS)) {
         Err(CodegenError::UntranslatableSpec(details)) => {
             assert_eq!(details, p023(2, 6, "doubling"));
+        }
+        other => panic!("expected UntranslatableSpec carrying P023, got: {other:?}"),
+    }
+}
+
+/// A build reports copies past their limit in the words for that, and a chain
+/// just short of it compiles.
+///
+/// Each `let` reads the one before once and adds thirty-two nodes. The encoder
+/// takes such a chain to some 250 steps, a level of depth each; the copies of
+/// 250 steps are under their limit, and those of 256 are over it.
+#[test]
+fn code_generation_reports_copies_past_their_limit_in_their_own_words() {
+    let sum = balanced_sum(&["x", "y"].repeat(8));
+    let program = |steps: usize| {
+        format!(
+            "spec Chain {{\n  fn linear() forall {{\n    let x: u64 = @; let y: u64 = @; \
+             let v0: u64 = @;\n{}    assert(v{steps} == 1);\n  }}\n}}\n",
+            chain("u64", steps, |v| format!("{v} + {sum}"))
+        )
+    };
+    assert!(copies_made(&program(250)) > COPY_LIMIT - COPY_LIMIT / 20);
+    proof_codegen(program(250)).expect("a chain under the limit on the copies must compile");
+
+    match proof_codegen(program(256)) {
+        Err(CodegenError::UntranslatableSpec(details)) => {
+            assert_eq!(details, p023_copies(2, 6, "linear", COPY_LIMIT));
         }
         other => panic!("expected UntranslatableSpec carrying P023, got: {other:?}"),
     }
@@ -786,9 +1104,10 @@ fn corpus_programs() -> Vec<(String, TypedContext)> {
 /// No specification in the corpus takes a sixteenth of the budget, so the limit
 /// cannot be what changes a verdict on a specification anyone wrote by hand.
 ///
-/// Translating under that sixteenth asks the question of both counts the budget
-/// holds: the copies made and the obligation built. The inline sources of this
-/// suite are asked the same thing by [`translate_under`] as they are translated.
+/// Translating under that sixteenth asks the question of all three counts the
+/// budget holds: the obligation built, the largest term copied, and, against
+/// sixteen times as much, the copies together. The inline sources of this suite
+/// are asked the same thing by [`translate_under`] as they are translated.
 #[test]
 fn the_corpus_stays_a_sixteenth_of_the_budget() {
     let mut largest = (0, String::new());
