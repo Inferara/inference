@@ -76,14 +76,48 @@ fn translate(ctx: &TypedContext) -> (HSpecMap, Vec<String>) {
     translate_under(ctx, ArithMode::DEFAULT)
 }
 
+/// How far above every ordinary specification the obligation size budget has to
+/// stay.
+const NODE_BUDGET_MARGIN: usize = 16;
+
+/// What to do about a specification that eats into [`NODE_BUDGET_MARGIN`].
+const NODE_BUDGET_MARGIN_ADVICE: &str = "a specification in the test suite now takes more than a \
+     sixteenth of what `SPEC_FN_MAX_OBLIGATION_NODES` allows: in its obligation, in one term it \
+     copies, or in its copies together, as the diagnostic says. If it is that large on purpose, \
+     raise the constant to at least sixteen times what the specification takes and update the \
+     measurement beside it; if not, find what repeats a term it did not repeat before";
+
 /// [`translate`] with the language's default arithmetic mode set to `default`,
 /// for the diagnostics whose text depends on what an unmarked operator means.
+///
+/// Every source is translated under a sixteenth of the size budget a build
+/// uses, which scales all three of its bounds, so that each of them is also
+/// evidence that the budget is nowhere near what a specification takes. A test
+/// about the budget itself passes its own to [`translate_within`].
 fn translate_under(ctx: &TypedContext, default: ArithMode) -> (HSpecMap, Vec<String>) {
+    let budget = super::SPEC_FN_MAX_OBLIGATION_NODES / NODE_BUDGET_MARGIN;
+    let (map, diagnostics) = translate_within(ctx, default, budget);
+    assert!(
+        !diagnostics.iter().any(|d| d.contains("error[P023]")),
+        "{NODE_BUDGET_MARGIN_ADVICE}: {diagnostics:?}"
+    );
+    (map, diagnostics)
+}
+
+/// [`translate_under`] with the size of one obligation, and of one term copied
+/// into it, capped at `node_budget`, and the copies together at sixteen times
+/// that.
+fn translate_within(
+    ctx: &TypedContext,
+    default: ArithMode,
+    node_budget: usize,
+) -> (HSpecMap, Vec<String>) {
     let buckets = buckets_of(ctx);
     let choice_plans = crate::choice::plan_choice_lowering(ctx, &buckets);
     let reach_plans = super::reach::reachability_plans(ctx, &buckets, &choice_plans)
         .expect("the reachability view should accept every translation-test body");
-    let (map, diagnostics) = super::translate_spec_fns(ctx, &buckets, &reach_plans, default);
+    let (map, diagnostics) =
+        super::translate_spec_fns(ctx, &buckets, &reach_plans, default, node_budget);
     (map, diagnostics.iter().map(ToString::to_string).collect())
 }
 
@@ -7738,8 +7772,13 @@ fn no_reachability_fixture_reaches_an_overflow_guard() {
         };
 
         examined += 1;
-        let (map, diagnostics) =
-            super::translate_spec_fns(&ctx, &buckets, &reach_plans, ArithMode::Checked);
+        let (map, diagnostics) = super::translate_spec_fns(
+            &ctx,
+            &buckets,
+            &reach_plans,
+            ArithMode::Checked,
+            super::SPEC_FN_MAX_OBLIGATION_NODES,
+        );
         retained_bodies += map
             .values()
             .flatten()
@@ -9174,4 +9213,9 @@ fn a_claimless_if_outside_an_existential_claim_is_not_p022() {
                 assume { if x > 0 { } else { } } assert(x == x); } }");
 }
 
+
+// Safe code run at the size of the budget: Miri would spend minutes on it and
+// has nothing to find there.
+#[cfg(not(miri))]
+mod size_budget;
 mod wide;

@@ -1418,6 +1418,7 @@ fn traverse_t_ast_with_compiler(
             &buckets,
             &reach_plans,
             compiler.default_arith_mode(),
+            hassert::SPEC_FN_MAX_OBLIGATION_NODES,
         );
         if !diagnostics.is_empty() {
             let rendered = diagnostics

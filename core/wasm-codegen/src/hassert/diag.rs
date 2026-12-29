@@ -297,6 +297,26 @@ pub(crate) enum PCode {
     /// the disjunction is a hypothesis, and a hypothesis that says little
     /// weakens no claim.
     P022,
+    /// A specification function that passes its size budget
+    /// (`SPEC_FN_MAX_OBLIGATION_NODES`). A pure `let` is inlined as a term, so
+    /// every read of the name repeats the term, and a chain of `let`s that each
+    /// read the one before twice doubles at every step: thirty lines of source
+    /// would exhaust memory with nothing else wrong in them.
+    ///
+    /// Three things are bounded, in two wordings. An obligation over the
+    /// budget, and one term over it that is about to be copied, are reported as
+    /// an obligation that is too large; the second is what refuses a doubling
+    /// chain before its large copies are made. Copies that each fit and
+    /// together pass `SPEC_FN_COPY_FACTOR` times the budget are reported as a
+    /// translation that copies too much: a copy made for a `let` that only
+    /// another `let` reads is counted there, so that sum says how much work
+    /// the translation did and not how large its obligation is.
+    ///
+    /// Reported once, at the function's name rather than at the read that
+    /// crossed the limit: that read is no more at fault than the ones before
+    /// it. It ends the translation of its function, whose later statements are
+    /// not judged.
+    P023,
 }
 
 impl fmt::Display for PCode {
@@ -324,6 +344,7 @@ impl fmt::Display for PCode {
             PCode::P020 => "P020",
             PCode::P021 => "P021",
             PCode::P022 => "P022",
+            PCode::P023 => "P023",
         };
         f.write_str(code)
     }

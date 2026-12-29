@@ -118,6 +118,23 @@
 //! over-deep tree into a
 //! [`CodegenError::HspecTreeTooDeep`](crate::errors::CodegenError::HspecTreeTooDeep)
 //! naming the offending specification and function.
+//!
+//! ## Obligation size
+//!
+//! Depth does not bound size. A pure `let` is inlined as the term it names, so
+//! each read of a name is one more copy of its term, and a chain of `let`s that
+//! each read the one before twice doubles at every step while growing only one
+//! level deeper. [`SPEC_FN_MAX_OBLIGATION_NODES`] bounds the nodes of one
+//! function's obligation (`P023`) and of any one term copied into it, measuring
+//! the term before the copy is made: by the time a doubled term could be
+//! measured whole, building it would have used the memory the limit is there
+//! to protect.
+//!
+//! The copies a function makes are also added up, against a limit
+//! `translate::SPEC_FN_COPY_FACTOR` times higher. A copy made for a `let` that
+//! only another `let` reads never reaches the obligation, so that sum bounds
+//! the work of the translation rather than the size of its result, and `P023`
+//! reports it in words of its own.
 
 mod claim;
 mod diag;
@@ -141,6 +158,7 @@ use crate::EmittableFunctions;
 use claim::Claim;
 pub(crate) use diag::HassertDiagnostic;
 use diag::PCode;
+pub(crate) use translate::SPEC_FN_MAX_OBLIGATION_NODES;
 
 /// A map from a function's structured key to its definition, for every
 /// function compiled from Inference source a specification term may call.
@@ -260,11 +278,17 @@ impl CalleeIndex {
 /// entry carries the [`SpecKind`] and [`ReachMeta`] the downstream reachability
 /// judgment needs. A universal body never reaches a plan at all, which is what
 /// makes its payload structurally independent of the compiled frame.
+///
+/// Each obligation may hold `node_budget` nodes, as may each term copied into
+/// one, and the copies of one function may add up to sixteen times as many. A
+/// build passes [`SPEC_FN_MAX_OBLIGATION_NODES`]; a test passes a fraction of
+/// it to say how far from the limit a specification is.
 pub(crate) fn translate_spec_fns<'a>(
     ctx: &'a TypedContext,
     buckets: &EmittableFunctions,
     reach_plans: &reach::ReachPlans<'a>,
     default_arith_mode: ArithMode,
+    node_budget: usize,
 ) -> (HSpecMap, Vec<HassertDiagnostic>) {
     let arena = ctx.arena();
     let callee = CalleeIndex::build(arena, buckets);
@@ -287,7 +311,8 @@ pub(crate) fn translate_spec_fns<'a>(
             externs,
             &guard_reach,
             default_arith_mode,
-        );
+        )
+        .with_node_budget(node_budget);
         let hassert = translator.translate_fn(entry.def_id, plan);
         let fn_diagnostics = translator.take_diagnostics();
         if !fn_diagnostics.is_empty() {
