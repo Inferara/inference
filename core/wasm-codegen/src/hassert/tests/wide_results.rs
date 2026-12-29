@@ -12,6 +12,7 @@ use inference_hassert::HWideOp;
 
 use super::super::adapter::{AdapterRequest, AdapterWord};
 use super::aggregate_arguments::{refusals_in, requests};
+use super::aggregate_results::partial_element;
 use super::*;
 
 /// The functions and types the obligations below are about.
@@ -789,4 +790,62 @@ fn an_assumption_reads_a_result_but_does_not_compute_with_it() {
             && refused[0].contains("a value that can trap, as a call can"),
         "{refused:?}"
     );
+}
+
+/// An element of a 128-bit array a call returns is no different from a one-word
+/// one: at a drawn index inside an assumption it would be named by a definition
+/// of its own, which an input the call traps on fails. It is refused there
+/// whether it is compared, converted or computed with, and once only.
+#[test]
+fn an_element_of_a_128_bit_result_at_a_drawn_index_is_refused_in_an_assumption() {
+    let extra = "fn both(n: i128) -> [i128; 2] { return [n, n]; }";
+    for (ty, body) in [
+        (
+            "u128",
+            "forall { let n: u128 = @; let m: u128 = @; let i: u32 = @; \
+             let p: [u128; 2] = pair(n); assume { assert(p[i] > m); } assert(n > m); }",
+        ),
+        (
+            "u128",
+            "forall { let n: u128 = @; let m: u128 = @; let i: u32 = @; \
+             let p: [u128; 2] = pair(n); assume { assert(p[i] + 1 > m); } assert(n > m); }",
+        ),
+        (
+            "u128",
+            "forall { let n: u128 = @; let i: u32 = @; let p: [u128; 2] = pair(n); \
+             assume { assert(p[i] as u64 == 3); } assert(n == 3); }",
+        ),
+        (
+            "u128",
+            "forall { let n: u128 = @; let i: u32 = @; let p: [u128; 2] = pair(n); \
+             let q: [u128; 2] = p; assume { assert(!(q[i] == 3)); } assert(n != 3); }",
+        ),
+        (
+            "i128",
+            "forall { let n: i128 = @; let i: u32 = @; let p: [i128; 2] = both(n); \
+             assume { assert(p[i] < 0); } assert(n < 0); }",
+        ),
+    ] {
+        assert_eq!(refusals_with(extra, body), [partial_element(ty)], "{body}");
+    }
+}
+
+/// The same element is read outside an assumption, at a constant index inside
+/// one, and by a name it was given before one; and a drawn 128-bit array, every
+/// element of which exists, is indexed inside an assumption as before.
+#[test]
+fn a_128_bit_element_that_always_has_a_value_is_read_in_an_assumption() {
+    for body in [
+        "forall { let n: u128 = @; let m: u128 = @; let i: u32 = @; \
+         let p: [u128; 2] = pair(n); assert(p[i] > m); }",
+        "forall { let n: u128 = @; let m: u128 = @; let p: [u128; 2] = pair(n); \
+         assume { assert(p[0] > m); assert(p[1] > m); } assert(n > m); }",
+        "forall { let n: u128 = @; let m: u128 = @; let i: u32 = @; \
+         let p: [u128; 2] = pair(n); let v: u128 = p[i]; \
+         assume { assert(v > m); } assert(n > m); }",
+        "forall { let a: [u128; 2] = @; let m: u128 = @; let i: u32 = @; \
+         assume { assert(a[i] > m); } assert(i < 2); }",
+    ] {
+        assert_eq!(refusals(body), [""; 0], "{body}");
+    }
 }

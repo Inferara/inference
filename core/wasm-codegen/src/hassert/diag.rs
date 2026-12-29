@@ -288,7 +288,24 @@ pub(crate) enum PCode {
     /// block is stated twice — once for its own value and once for every rival
     /// — so each level of nesting doubles the obligation.
     P021,
-    /// A specification function whose obligation passes its size budget
+    /// An `if` read existentially — in an `exists` block, or in the body of an
+    /// `exists`/`unique`-quantified function — whose branches assert nothing.
+    ///
+    /// Such an `if` contributes `Hor (nz c) (eqz c)`. Neither operand is
+    /// `HA_true`, so the disjunction does not fold away and [`PCode::P010`]
+    /// never sees it, yet under the strict reading all it states is that the
+    /// condition `c` has a value. For a total condition that is discharged
+    /// without reading the program, so the author gets a green proof for a
+    /// claim that constrains nothing; for a partial one it is a definedness
+    /// side condition nobody wrote down. The rule is syntactic on purpose: it
+    /// looks at what the branches contribute, not at whether `c` is total,
+    /// which for a call is the very thing the verifier is asked to establish.
+    ///
+    /// An `if` in an `assume` filter of a universal body is left alone: there
+    /// the disjunction is a hypothesis, and a hypothesis that says little
+    /// weakens no claim.
+    P022,
+    /// A specification function that passes its size budget
     /// (`SPEC_FN_MAX_OBLIGATION_NODES`). A pure `let` is inlined as a term, so
     /// every read of the name repeats the term, and a chain of `let`s that each
     /// read the one before twice doubles at every step: thirty lines of source
@@ -297,11 +314,20 @@ pub(crate) enum PCode {
     /// the source, since every component of its result, and either half of the
     /// integer, is an application that spells out all the arguments.
     ///
+    /// Three things are bounded, in two wordings. An obligation over the
+    /// budget, and one term over it that is about to be copied, are reported as
+    /// an obligation that is too large; the second is what refuses a doubling
+    /// chain before its large copies are made. Copies that each fit and
+    /// together pass `SPEC_FN_COPY_FACTOR` times the budget are reported as a
+    /// translation that copies too much: a copy made for a `let` that only
+    /// another `let` reads is counted there, so that sum says how much work
+    /// the translation did and not how large its obligation is.
+    ///
     /// Reported once, at the function's name rather than at the read that
     /// crossed the limit: that read is no more at fault than the ones before
     /// it. It ends the translation of its function, whose later statements are
     /// not judged.
-    P022,
+    P023,
 }
 
 impl fmt::Display for PCode {
@@ -329,6 +355,7 @@ impl fmt::Display for PCode {
             PCode::P020 => "P020",
             PCode::P021 => "P021",
             PCode::P022 => "P022",
+            PCode::P023 => "P023",
         };
         f.write_str(code)
     }
@@ -345,6 +372,11 @@ pub(crate) struct HassertDiagnostic {
 }
 
 impl HassertDiagnostic {
+    /// The code this diagnostic was raised under.
+    pub(crate) fn code(&self) -> PCode {
+        self.code
+    }
+
     pub(crate) fn new(
         code: PCode,
         location: Location,

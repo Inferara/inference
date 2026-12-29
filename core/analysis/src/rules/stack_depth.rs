@@ -57,6 +57,12 @@
 //! in every build, whether it carries proofs or not, as everything else about a
 //! specification does here: a program does not become too deep by being proved.
 //!
+//! A function no obligation can apply has no adapter and is charged none: one
+//! with a parameter or a result a specification cannot take apart into scalars,
+//! or one whose parameters come to more scalars than a function may take. A proof build
+//! refuses a specification that calls such a function, so the frame is never
+//! emitted, and charging it would refuse a build for a stack nothing uses.
+//!
 //! # Soundness
 //!
 //! The per-function weight is a conservative **upper bound** on codegen's real
@@ -128,7 +134,9 @@ use crate::call_graph::{build_call_graph, resolve_adjacency, FnNode, BLACK, GRAY
 use crate::errors::{AnalysisDiagnostic, LabeledDiagnostic, StackChain, StackFrame};
 use crate::rule::TypedContext;
 use crate::walker;
-use inference_compiler_interface::{MemoryLayout, STELLAR_RESULT_SLOT_BYTES, TargetName};
+use inference_compiler_interface::{
+    MemoryLayout, MAX_WASM_PARAMS, STELLAR_RESULT_SLOT_BYTES, TargetName,
+};
 
 /// Stack frame alignment in bytes.
 ///
@@ -313,8 +321,9 @@ fn applies_adapters(ctx: &TypedContext, node: &FnNode) -> bool {
 }
 
 /// The frame of the scalar adapter of a function, or 0 for a function that has
-/// none: one of a specification, an instance method, or one whose parameters and
-/// result are all single scalars.
+/// none: one of a specification, an instance method, one whose parameters and
+/// result are all single scalars, or one no obligation can apply (see
+/// [`adapter_argument_count`]).
 ///
 /// Unlike [`estimate_frame_size`] this is the emitted frame exactly, because its
 /// shape is fixed: the region a result pointer addresses first, then every struct
@@ -333,23 +342,108 @@ fn adapter_frame_size(ctx: &TypedContext, node: &FnNode) -> u32 {
     let mut bytes = match &result {
         Some(TypeInfoKind::Number(NumberType::I128 | NumberType::U128)) => WIDE_RESULT_BYTES,
         Some(kind) if slot_bytes(ctx, kind, &node.module_path) > 0 => {
+            if adapter_argument_count(ctx, kind, &node.module_path).is_none() {
+                return 0;
+            }
             exact_byte_size(ctx, kind, &node.module_path)
         }
         _ => 0,
     };
+    let mut scalars = 0usize;
     for arg in args {
         let ty = match &arg.kind {
             ArgKind::Named { ty, .. } | ArgKind::Ignored { ty } | ArgKind::TypeOnly(ty) => *ty,
             ArgKind::SelfRef { .. } => return 0,
         };
         let kind = TypeInfo::from_type_id(arena, ty).kind;
+        let Some(count) = adapter_argument_count(ctx, &kind, &node.module_path) else {
+            return 0;
+        };
+        scalars = scalars.saturating_add(count);
         if slot_bytes(ctx, &kind, &node.module_path) > 0 {
             let alignment = alignment_of(ctx, &kind, &node.module_path, &mut HashSet::new());
             bytes = align_to(bytes, alignment)
                 .saturating_add(exact_byte_size(ctx, &kind, &node.module_path));
         }
     }
+    if scalars > MAX_WASM_PARAMS {
+        return 0;
+    }
     align_to(bytes, FRAME_ALIGNMENT)
+}
+
+/// How many scalars an obligation passes for one parameter of this type: one
+/// for a scalar, two for a 128-bit integer, and one per scalar leaf for a struct
+/// or an array, a 128-bit leaf again counting as two. `None` for a struct or an
+/// array a specification cannot take apart, which no adapter is built for.
+///
+/// The shapes are the ones the specification translator accepts as a call's
+/// argument, and as its result, for which the count is of the words an
+/// obligation can read: an array of scalars at any rank, and a struct whose
+/// fields are scalars or one-dimensional arrays of scalars. A field's type is read where
+/// the struct was written, as the translator reads it. The two are separate
+/// code, and `a036_charges_an_adapter_exactly_where_a_proof_build_emits_one` in
+/// the workspace test crate holds them to the same answer.
+fn adapter_argument_count(
+    ctx: &TypedContext,
+    kind: &TypeInfoKind,
+    module_path: &[String],
+) -> Option<usize> {
+    if let TypeInfoKind::Array(element, len) = kind {
+        let leaves = array_leaf_count(ctx, &element.kind, module_path)?
+            .saturating_mul(*len as usize);
+        return (leaves > 0).then_some(leaves);
+    }
+    let Some((info, _)) = resolve_struct_size(ctx, kind, module_path) else {
+        return Some(scalar_leaf_count(ctx, kind, module_path).unwrap_or(1));
+    };
+    let defining = ctx.module_path_of_scope(info.definition_scope_id);
+    let mut leaves = 0usize;
+    for field in &info.fields {
+        let kind = &field.type_info.kind;
+        let count = match kind {
+            TypeInfoKind::Array(element, len) => {
+                scalar_leaf_count(ctx, &element.kind, &defining)?.saturating_mul(*len as usize)
+            }
+            _ => scalar_leaf_count(ctx, kind, &defining)?,
+        };
+        leaves = leaves.saturating_add(count);
+    }
+    (leaves > 0).then_some(leaves)
+}
+
+/// The scalar leaves of an array whose elements have this type: the elements of
+/// a nested array, or one scalar. `None` for an element that is a struct or
+/// holds one.
+fn array_leaf_count(
+    ctx: &TypedContext,
+    element: &TypeInfoKind,
+    module_path: &[String],
+) -> Option<usize> {
+    match element {
+        TypeInfoKind::Array(inner, len) => {
+            Some(array_leaf_count(ctx, &inner.kind, module_path)?.saturating_mul(*len as usize))
+        }
+        _ => scalar_leaf_count(ctx, element, module_path),
+    }
+}
+
+/// One for a type an obligation holds in one term, two for a 128-bit integer,
+/// which it holds as two, and `None` for any other type.
+fn scalar_leaf_count(
+    ctx: &TypedContext,
+    kind: &TypeInfoKind,
+    module_path: &[String],
+) -> Option<usize> {
+    match kind {
+        TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => Some(2),
+        TypeInfoKind::Bool | TypeInfoKind::Enum(_, _) | TypeInfoKind::Number(_) => Some(1),
+        TypeInfoKind::Custom(name) => ctx.lookup_enum_in(name, module_path).map(|_| 1),
+        TypeInfoKind::Qualified(path) => ctx
+            .qualified_path_is_enum(&split_path(path), module_path)
+            .then_some(1),
+        _ => None,
+    }
 }
 
 /// The shadow stack the contract wrapper of each node uses: the slot it lends a
