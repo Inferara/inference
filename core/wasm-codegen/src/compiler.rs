@@ -354,11 +354,10 @@ const END_OPCODE: u8 = 0x0b;
 /// instruction explosion becomes a concern.
 pub(crate) const MAX_UZUMAKI_UNROLL_ELEMENTS: u32 = 65_536;
 
-/// WebAssembly's implementation limit on a function's parameter count. Every
-/// decoder enforces it, this compiler's own verification step included, so a
-/// choice suffix that would cross it is refused with a diagnostic naming the
+/// WebAssembly's implementation limit on a function's parameter count. A choice
+/// suffix that would cross it is refused with a diagnostic naming the
 /// specification function rather than emitted as an unparseable module.
-pub(crate) const MAX_WASM_PARAMS: usize = 1000;
+pub(crate) use inference_compiler_interface::MAX_WASM_PARAMS;
 
 /// Recurses through `Array(elem, _)` until it finds the leaf (non-array) scalar type.
 pub(crate) fn leaf_scalar_type(kind: &TypeInfoKind) -> &TypeInfoKind {
