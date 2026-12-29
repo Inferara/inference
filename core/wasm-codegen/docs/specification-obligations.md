@@ -271,6 +271,8 @@ returns a 128-bit integer can stand anywhere, as `decode(h)` does above. A state
 
 A call may trap, so inside an `assume` its 128-bit result can be compared or converted but not
 computed with (**P002**, #568): bind `decode(h) + 1` with a `let` outside the assumption.
+An element of an array a call returns, whatever its width, is read there at a constant index
+only, for the reason *In an `assume`, Every Element Must Have a Value* gives below.
 
 ## An Element at a Non-Constant Index
 
@@ -346,6 +348,9 @@ outside the antecedent, and an input on which the call traps leaves the claim un
 
 A constant index, `p[0]`, is accepted in an `assume`: it names nothing, and the one element it
 reads stays inside the comparison that reads it.
+
+The width of the element does not matter. A `u128` or `i128` element is named by two variables
+under the same definition, and the same read of it is refused.
 
 ### A Signed Index Needs Both Bounds
 

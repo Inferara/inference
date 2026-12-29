@@ -158,7 +158,7 @@ fn an_element_at_a_drawn_index_is_defined_by_cases() {
 
 /// The words P002 refuses an element with, when it is read at a non-constant
 /// index inside an assumption and could be a value that does not exist.
-fn partial_element(ty: &str) -> String {
+pub(super) fn partial_element(ty: &str) -> String {
     format!(
         "P002 an element read at a non-constant index has no encoding inside an assumption \
          when one of the elements can fail to have a value: the read names the element by a \
