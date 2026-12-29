@@ -1382,6 +1382,193 @@ spec S {
         charged
     }
 
+    /// The rule decides which functions have an adapter with code of its own, and
+    /// the specification translator decides which calls it accepts with other
+    /// code. This holds the two to one answer: `f` is charged a frame exactly when
+    /// a proof build of the same program emits `f`'s adapter, and where the build
+    /// refuses the call, with the code named here, nothing is charged.
+    #[test]
+    fn a036_charges_an_adapter_exactly_where_a_proof_build_emits_one() {
+        const TYPES: &str = "\
+enum Side { Left, Right }
+struct Cell { v: i64; w: i64; }
+struct Head { whole: u64; rem: u32; }
+struct Row { tag: u8; cells: [i16; 3]; ok: bool; side: Side; }
+struct Wide { flag: bool; w: u128; ws: [u128; 2]; }
+struct Grid { rows: [Cell; 16]; }
+struct Outer { inner: Cell; }
+struct Deep { m: [[i32; 2]; 2]; }
+const CELL: Cell = Cell { v: 1, w: 2 };
+";
+        // The constants, the parameters of `f`, its arguments, and the code a
+        // proof build refuses the call with.
+        let cases: &[(&str, &str, &str, Option<&str>)] = &[
+            ("const C: [u8; 3] = [1; 3];", "a: [u8; 3]", "C", None),
+            ("const C: [[i64; 2]; 3] = [[1; 2]; 3];", "a: [[i64; 2]; 3]", "C", None),
+            ("const C: [[[u8; 2]; 2]; 2] = [[[1; 2]; 2]; 2];", "a: [[[u8; 2]; 2]; 2]", "C", None),
+            ("const C: [Side; 2] = [Side::Left; 2];", "a: [Side; 2]", "C", None),
+            ("const C: Head = Head { whole: 1, rem: 2 };", "h: Head, n: u64", "C, 3", None),
+            (
+                "const C: Row = Row { tag: 1, cells: [1; 3], ok: true, side: Side::Left };",
+                "k: u8, r: Row",
+                "1, C",
+                None,
+            ),
+            ("const C: Wide = Wide { flag: true, w: 1, ws: [2; 2] };", "w: Wide", "C", None),
+            // Exactly as many scalars as a function takes.
+            ("const C: [i32; 1000] = [1; 1000];", "a: [i32; 1000]", "C", None),
+            ("const C: [u128; 500] = [1; 500];", "a: [u128; 500]", "C", None),
+            ("const C: [i32; 500] = [1; 500];", "a: [i32; 500], b: [i32; 500]", "C, C", None),
+            ("const C: [i32; 997] = [1; 997];", "a: [i32; 997], w: u128, n: i32", "C, 5, 1", None),
+            // One more.
+            ("const C: [i32; 1001] = [1; 1001];", "a: [i32; 1001]", "C", Some("P005")),
+            ("const C: [u128; 501] = [1; 501];", "a: [u128; 501]", "C", Some("P005")),
+            ("const C: [i32; 1000] = [1; 1000];", "a: [i32; 1000], n: i32", "C, 1", Some("P005")),
+            ("const C: [i32; 998] = [1; 998];", "a: [i32; 998], w: u128, n: i32", "C, 5, 1", Some("P005")),
+            (
+                "const C: [u8; 14000] = [1; 14000];",
+                "a: [u8; 14000], b: [u8; 14000]",
+                "C, C",
+                Some("P005"),
+            ),
+            // A shape with no scalar leaves to name.
+            ("const C: Grid = Grid { rows: [CELL; 16] };", "g: Grid", "C", Some("P004")),
+            ("const C: [Cell; 2] = [CELL; 2];", "a: [Cell; 2]", "C", Some("P004")),
+            ("const C: Outer = Outer { inner: CELL };", "o: Outer", "C", Some("P004")),
+            ("const C: Deep = Deep { m: [[1; 2]; 2] };", "d: Deep", "C", Some("P004")),
+            // One such parameter is enough, wherever it stands.
+            (
+                "const C: Outer = Outer { inner: CELL };\nconst A: [u8; 3] = [1; 3];",
+                "a: [u8; 3], o: Outer",
+                "A, C",
+                Some("P004"),
+            ),
+            (
+                "const C: Outer = Outer { inner: CELL };\nconst A: [u8; 3] = [1; 3];",
+                "o: Outer, a: [u8; 3]",
+                "C, A",
+                Some("P004"),
+            ),
+        ];
+        for &(items, params, args, refusal) in cases {
+            let source = format!(
+                "{TYPES}{items}\nfn f({params}) -> i32 {{ return 1; }}\n\
+                 spec S {{ fn holds() forall {{ assert(f({args}) == 1); }} }}"
+            );
+            let charged: Vec<(String, u32)> =
+                inference_analysis::adapter_frame_sizes(&type_check(&source))
+                    .into_iter()
+                    .map(|(key, bytes)| (key.to_string(), bytes))
+                    .collect();
+            let built = crate::utils::codegen_with_options_no_analysis(
+                &source,
+                inference_wasm_codegen::CodegenOptions {
+                    mode: inference_wasm_codegen::CompilationMode::Proof,
+                    ..inference_wasm_codegen::CodegenOptions::default()
+                },
+            );
+            match (refusal, built) {
+                (None, Ok(output)) => {
+                    let emitted = emitted_adapter_frames(output.wasm());
+                    assert_eq!(emitted.len(), 1, "f({params}): {emitted:?}");
+                    assert_eq!(charged, emitted, "f({params})");
+                }
+                (Some(code), Err(refused)) => {
+                    assert!(refused.to_string().contains(code), "f({params}): {refused}");
+                    assert_eq!(charged, [], "f({params}) has no adapter to charge");
+                }
+                (None, Err(refused)) => panic!("f({params}) should build: {refused}"),
+                (Some(code), Ok(_)) => panic!("f({params}) should be refused with {code}"),
+            }
+        }
+
+        // The same for what `f` returns: the constant, its type, the component
+        // the specification reads, and the code.
+        let results: &[(&str, &str, &str, Option<&str>)] = &[
+            ("const C: Head = Head { whole: 1, rem: 2 };", "Head", ".rem", None),
+            ("const C: [[i64; 2]; 3] = [[1; 2]; 3];", "[[i64; 2]; 3]", "[0][0]", None),
+            (
+                "const C: Row = Row { tag: 1, cells: [1; 3], ok: true, side: Side::Left };",
+                "Row",
+                ".tag",
+                None,
+            ),
+            ("const C: Grid = Grid { rows: [CELL; 16] };", "Grid", ".rows[0].v", Some("P004")),
+            ("const C: [Cell; 2] = [CELL; 2];", "[Cell; 2]", "[0].v", Some("P004")),
+            ("const C: Outer = Outer { inner: CELL };", "Outer", ".inner.v", Some("P004")),
+            ("const C: Deep = Deep { m: [[1; 2]; 2] };", "Deep", ".m[0][0]", Some("P004")),
+        ];
+        for &(items, ty, read, refusal) in results {
+            let source = format!(
+                "{TYPES}{items}\nfn f(n: i32) -> {ty} {{ return C; }}\n\
+                 spec S {{ fn holds() forall {{ assert(f(1){read} == 1); }} }}"
+            );
+            let charged: Vec<(String, u32)> =
+                inference_analysis::adapter_frame_sizes(&type_check(&source))
+                    .into_iter()
+                    .map(|(key, bytes)| (key.to_string(), bytes))
+                    .collect();
+            let built = crate::utils::codegen_with_options_no_analysis(
+                &source,
+                inference_wasm_codegen::CodegenOptions {
+                    mode: inference_wasm_codegen::CompilationMode::Proof,
+                    ..inference_wasm_codegen::CodegenOptions::default()
+                },
+            );
+            match (refusal, built) {
+                (None, Ok(output)) => {
+                    let emitted = emitted_adapter_frames(output.wasm());
+                    assert_eq!(emitted.len(), 1, "f returns {ty}: {emitted:?}");
+                    assert_eq!(charged, emitted, "f returns {ty}");
+                }
+                (Some(code), Err(refused)) => {
+                    assert!(refused.to_string().contains(code), "f returns {ty}: {refused}");
+                    assert_eq!(charged, [], "f returns {ty} and has no adapter to charge");
+                }
+                (None, Err(refused)) => panic!("f returning {ty} should build: {refused}"),
+                (Some(code), Ok(_)) => panic!("f returning {ty} should be refused with {code}"),
+            }
+        }
+    }
+
+    /// A function no obligation can apply costs a compile-mode build nothing. Each
+    /// program here fits its stack, and the adapter the rule would otherwise
+    /// charge is one a proof build never emits.
+    #[test]
+    fn a_function_no_obligation_can_apply_is_charged_no_adapter() {
+        const DEEP: &str = "\
+struct Cell { v: i64; w: i64; }
+struct Grid { rows: [Cell; 16]; }
+const G: Grid = Grid { rows: [Cell { v: 1, w: 2 }; 16] };
+fn head(g: Grid) -> i64 { return g.rows[0].v; }
+pub fn main() -> i32 { if head(G) == 1 { return 1; } return 0; }
+spec Sp { fn holds() forall { assert(head(G) == 1); } }";
+        assert_eq!(excess_at(&type_check(DEEP), 512), None);
+
+        // The same bytes in a shape a specification can take apart are charged, so
+        // the program above is let through for its shape and not for its size.
+        const FLAT: &str = "\
+struct Grid { rows: [i64; 32]; }
+const G: Grid = Grid { rows: [1; 32] };
+fn head(g: Grid) -> i64 { return g.rows[0]; }
+pub fn main() -> i32 { if head(G) == 1 { return 1; } return 0; }
+spec Sp { fn holds() forall { assert(head(G) == 1); } }";
+        let finding = excess_at(&type_check(FLAT), 512).expect("the adapter's frame is too deep");
+        assert!(
+            finding.to_string().contains("scalar adapter of head for Sp.holds -> head uses 528"),
+            "{finding}"
+        );
+
+        // More scalars than a function takes, at the default layout.
+        const MANY: &str = "\
+const T: [u8; 14000] = [1; 14000];
+fn same(p: [u8; 14000], q: [u8; 14000]) -> bool { return p[0] == q[0]; }
+pub fn main() -> i32 { if same(T, T) { return 1; } return 0; }
+spec Sp { fn holds() forall { assert(same(T, T)); } }";
+        let analysed = inference_analysis::analyze(&type_check(MANY));
+        assert!(analysed.is_ok(), "{}", analysed.err().map(|e| e.to_string()).unwrap_or_default());
+    }
+
     /// The callee and the frame of every scalar adapter in `wasm`: the constant its
     /// body subtracts from the stack pointer.
     fn emitted_adapter_frames(wasm: &[u8]) -> Vec<(String, u32)> {

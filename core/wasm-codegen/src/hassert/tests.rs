@@ -84,17 +84,18 @@ const NODE_BUDGET_MARGIN: usize = 16;
 
 /// What to do about a specification that eats into [`NODE_BUDGET_MARGIN`].
 const NODE_BUDGET_MARGIN_ADVICE: &str = "a specification in the test suite now takes more than a \
-     sixteenth of `SPEC_FN_MAX_OBLIGATION_NODES`. If it is that large on purpose, raise the \
-     constant to at least sixteen times what the specification takes and update the measurement \
-     beside it; if not, find what repeats a term it did not repeat before";
+     sixteenth of what `SPEC_FN_MAX_OBLIGATION_NODES` allows: in its obligation, in one term it \
+     copies, or in its copies together, as the diagnostic says. If it is that large on purpose, \
+     raise the constant to at least sixteen times what the specification takes and update the \
+     measurement beside it; if not, find what repeats a term it did not repeat before";
 
 /// [`translate`] with the language's default arithmetic mode set to `default`,
 /// for the diagnostics whose text depends on what an unmarked operator means.
 ///
 /// Every source is translated under a sixteenth of the size budget a build
-/// uses, so that each of them is also evidence that the budget is nowhere near
-/// what a specification takes. A test about the budget itself passes its own to
-/// [`translate_within`].
+/// uses, which scales all three of its bounds, so that each of them is also
+/// evidence that the budget is nowhere near what a specification takes. A test
+/// about the budget itself passes its own to [`translate_within`].
 fn translate_under(ctx: &TypedContext, default: ArithMode) -> (HSpecMap, Vec<String>) {
     rendered(translation_of(ctx, default))
 }
@@ -108,13 +109,15 @@ fn translation_of(ctx: &TypedContext, default: ArithMode) -> SpecTranslation {
         .diagnostics
         .iter()
         .map(ToString::to_string)
-        .filter(|d| d.contains("error[P022]"))
+        .filter(|d| d.contains("error[P023]"))
         .collect();
     assert!(refused.is_empty(), "{NODE_BUDGET_MARGIN_ADVICE}: {refused:?}");
     translation
 }
 
-/// [`translate_under`] with the size of one obligation capped at `node_budget`.
+/// [`translate_under`] with the size of one obligation, and of one term copied
+/// into it, capped at `node_budget`, and the copies together at sixteen times
+/// that.
 fn translate_within(
     ctx: &TypedContext,
     default: ArithMode,
@@ -4921,6 +4924,47 @@ fn a_non_constant_index_under_assume_keeps_its_definition() {
     );
 }
 
+/// An element that divides has no value where its divisor is zero, so inside
+/// an `assume` it cannot be named by a definition of its own: the assumption
+/// would exclude that input. Outside one, or read before it, it is accepted,
+/// and so is a constant index, which names nothing.
+#[test]
+fn a_non_constant_index_under_assume_refuses_an_element_that_can_trap() {
+    let diagnostics = |body: &str| {
+        let source = format!("spec S {{\n  fn f() {body}\n}}\n");
+        translate(&type_check(&source)).1
+    };
+    for body in [
+        "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; \
+         assume { assert([n / d, 1][i] > 0); } assert(n > 0); }",
+        "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; let a: [i32; 2] = [1, n % d]; \
+         assume { assert(a[i] > 0); } assert(n > 0); }",
+        "forall { let n: u32 = @; let d: u32 = @; let i: u32 = @; \
+         let a: [u128; 2] = [(n / d) as u128, 1]; \
+         assume { assert(a[i] > 0); } assert(n > 0); }",
+    ] {
+        let refused = diagnostics(body);
+        assert_eq!(refused.len(), 1, "{body}: {refused:?}");
+        assert!(
+            refused[0].contains("error[P002]: an element read at a non-constant index has no \
+                                 encoding inside an assumption"),
+            "{body}: {refused:?}"
+        );
+    }
+    for body in [
+        "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; let a: [i32; 2] = [n / d, 1]; \
+         assert(a[i] > 0); }",
+        "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; let a: [i32; 2] = [n / d, 1]; \
+         let v: i32 = a[i]; assume { assert(v > 0); } assert(n > 0); }",
+        "forall { let n: i32 = @; let d: i32 = @; let a: [i32; 2] = [n / d, 1]; \
+         assume { assert(a[0] > 0); } assert(n > 0); }",
+        "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; let a: [i32; 2] = [n + d, 1]; \
+         assume { assert(a[i] > 0); } assert(n > 0); }",
+    ] {
+        assert_eq!(diagnostics(body), [""; 0], "{body}");
+    }
+}
+
 /// A pure `let` of an element scopes the witness over the rest of the block,
 /// where the inlined term is read — the `scoped_over_rest` path a
 /// short-circuit witness already takes.
@@ -7432,13 +7476,26 @@ fn a_variantless_enum_outside_a_specification_is_untouched() {
 /// The rule has to hold whether or not today's front end can produce the case.
 #[test]
 fn p018_counts_an_unresolvable_callee_as_trapping() {
-    // A parenthesized callee: type-checked, and none of the three shapes code
-    // generation resolves a call from.
-    let e = err(
+    // A parenthesized callee: none of the three shapes code generation
+    // resolves a call from. The type checker refuses it now, so the pass is
+    // driven over the context that refusal leaves behind, which is the only way
+    // left to put the shape in front of the arm.
+    let parsed = inference_parser::parse(
         "fn step(a: i32) -> i32 { return a + 1; } \
          spec S { fn f(lo: i32) exists { let n: i32 = @; assume { assert(n >= lo); } \
          (step)(n); assert(n >= lo); } }",
     );
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let outcome = inference_type_checker::check_with_diagnostics(parsed.arena);
+    assert!(
+        matches!(
+            outcome.errors.as_slice(),
+            [d] if matches!(d.error, inference_type_checker::errors::TypeCheckError::CalleeNotAFunction { .. })
+        ),
+        "the callee is the only thing the type checker refuses here"
+    );
+    let (_, diagnostics) = translate(&outcome.typed_context);
+    let e = diagnostics.join("\n");
     assert!(e.contains("error[P018]"), "{e}");
     assert!(
         e.contains("reaches a call whose callee code generation cannot resolve"),
@@ -9030,6 +9087,164 @@ fn p002_refuses_a_128_bit_shift() {
             "{body}"
         );
     }
+}
+
+// ----- an existential `if` that claims nothing (P022) ----------------------
+
+/// The body from the report: both branches of an `if` in an `exists` block are
+/// empty. Its obligation was `Hor (nz c) (eqz c)`, which is not `HA_true` and
+/// so slipped past `P010`, yet states only that `x > 0` has a value.
+#[test]
+fn an_exists_if_with_no_assert_in_either_branch_is_rejected() {
+    let both = err("spec Vac { fn f() forall { let x: i32 = @; \
+                    exists { if x > 0 { } else { } } } }");
+    assert_eq!(both.matches("error[P022]").count(), 1, "{both}");
+    assert!(
+        both.contains("neither of its branches asserts anything"),
+        "{both}"
+    );
+    assert!(!both.contains("error[P010]"), "{both}");
+
+    // No `else` at all is the same claim: the missing arm is `⊤`.
+    let no_else = err("spec Vac { fn f() forall { let x: i32 = @; exists { if x > 0 { } } } }");
+    assert_eq!(no_else.matches("error[P022]").count(), 1, "{no_else}");
+
+    // Branches that only bind are as empty as branches with nothing in them.
+    let binds = err("spec Vac { fn f() forall { let x: i32 = @; \
+                     exists { if x > 0 { let y: i32 = x + 1; } else { let z: i32 = @; } } } }");
+    assert_eq!(binds.matches("error[P022]").count(), 1, "{binds}");
+
+    // A partial condition is rejected too: the rule reads the branches, not
+    // whether the condition can fail to have a value.
+    let partial = err("spec Vac { fn f() forall { let x: i32 = @; \
+                       exists { if 10 / x > 1 { } else { } } } }");
+    assert_eq!(partial.matches("error[P022]").count(), 1, "{partial}");
+}
+
+/// The diagnostic points at the `if`, and at the innermost one that claims
+/// nothing: an outer `if` whose branch holds a rejected `if` is not reported a
+/// second time for the same mistake.
+#[test]
+fn a_claimless_exists_if_is_reported_once_at_the_innermost_if() {
+    let body = "spec Vac { fn f() forall { let x: i32 = @; exists { let y: i32 = @; \
+                if x > 0 { if y > 0 { } else { } } else { } } } }";
+    let nested = err(body);
+    assert_eq!(nested.matches("error[P022]").count(), 1, "{nested}");
+    let column = body.find("if y > 0").expect("the inner if") + 1;
+    assert!(nested.contains(&format!("1:{column}")), "{nested}");
+}
+
+/// The body of an `exists`- or `unique`-quantified function reads an `if` the
+/// same way an `exists` block does, so the rule holds there too. A `unique`
+/// scope is stated twice, and still reports the `if` once.
+#[test]
+fn a_claimless_if_in_a_reachability_body_is_rejected() {
+    let exists = err("spec R { fn f() exists { let x: i32 = @; if x > 0 { } else { } } }");
+    assert_eq!(exists.matches("error[P022]").count(), 1, "{exists}");
+
+    let unique = err("spec R { fn f() unique { let x: i32 = @; assert(x == 1); \
+                      if x > 0 { } else { } } }");
+    assert_eq!(unique.matches("error[P022]").count(), 1, "{unique}");
+
+    let block = err("spec R { fn f() forall { let a: i32 = @; \
+                     unique { let x: i32 = @; assert(x == a); if x > 0 { } else { } } } }");
+    assert_eq!(block.matches("error[P022]").count(), 1, "{block}");
+}
+
+/// A branch whose `assert` reads a value an earlier diagnostic already refused
+/// folds to `⊤` without raising anything inside the arm. That earlier
+/// diagnostic is the one to report: the branch does assert, so `P022` on top
+/// would tell the author to remove an `if` that is not the mistake. Sibling
+/// claimless `if`s are still each reported.
+#[test]
+fn an_asserting_branch_over_a_refused_draw_is_not_p022() {
+    let refused = err(
+        "spec R { fn f() exists { let x: i32 = @; let a: [i32; 2] = @; \
+                       let b: [i32; 2] = [1, 2]; if x > 0 { assert(a == b); } } }",
+    );
+    assert!(refused.contains("error[P008]"), "{refused}");
+    assert!(!refused.contains("error[P022]"), "{refused}");
+
+    let siblings = err("spec R { fn f() exists { let x: i32 = @; \
+                        if x > 0 { } else { } if x > 1 { } } }");
+    assert_eq!(siblings.matches("error[P022]").count(), 2, "{siblings}");
+}
+
+/// A block a claimless `if` got refused in is dropped and reads `⊤`, so the
+/// branch holding it looks empty although it asserts. The inner `if` is the
+/// one to report; the outer one is not claimless.
+#[test]
+fn an_asserting_branch_holding_a_refused_if_is_not_p022() {
+    let body = "spec R { fn f() exists { let x: i32 = @; if x > 0 { unique { let y: i32 = @; \
+                if y > 0 { } assert(y == x); } } } }";
+    let nested = err(body);
+    assert_eq!(nested.matches("error[P022]").count(), 1, "{nested}");
+    let column = body.find("if y > 0").expect("the inner if") + 1;
+    assert!(
+        nested.contains(&format!("1:{column}: error[P022]")),
+        "{nested}"
+    );
+}
+
+/// The rule is about the `if`, not about the body around it: an empty `if`
+/// states nothing whether or not a real `assert` follows it, so it is refused
+/// there too and the author removes the `if`, not the claim.
+#[test]
+fn a_claimless_if_is_refused_even_when_an_assert_follows_it() {
+    let followed = err("spec R { fn f() exists { let x: i32 = @; if x > 0 { } assert(x == 1); } }");
+    assert_eq!(followed.matches("error[P022]").count(), 1, "{followed}");
+}
+
+/// What counts as asserting is structural, as it is for `P010`: any `assert`
+/// contributes a conjunct, a constant-true one included, so `assert(true)` in
+/// a branch keeps the `if`. Neither rule recognizes tautologies; telling a
+/// trivial claim from a real one is the proof's business, and a recognizer
+/// here would have to decide where triviality ends.
+#[test]
+fn a_constant_true_assert_counts_as_an_assert_as_it_does_for_p010() {
+    let _ = ok("spec S { fn f() forall { let x: i32 = @; \
+                exists { if x > 0 { assert(true); } else { } } } }");
+    let _ = ok("spec S { fn f() forall { assert(true); } }");
+}
+
+/// One asserting branch is enough: the disjunction then carries a claim the
+/// author wrote, and the other arm stays the bare guard it always was.
+#[test]
+fn an_exists_if_with_an_assert_in_one_branch_still_translates() {
+    let then_only = obligation_of(
+        "",
+        "forall { let x: i32 = @; exists { if x > 0 { assert(x >= 1); } else { } } }",
+    );
+    let c = || gts(local(0), i32c(0));
+    let claim = nz(rel(HNumType::I32, HRelop::GeS, local(0), i32c(1)));
+    assert_eq!(
+        then_only,
+        imp(guard(0), or(and(nz(c()), claim.clone()), eqz(c())))
+    );
+
+    let no_else = obligation_of(
+        "",
+        "forall { let x: i32 = @; exists { if x > 0 { assert(x >= 1); } } }",
+    );
+    assert_eq!(no_else, imp(guard(0), or(and(nz(c()), claim), eqz(c()))));
+
+    let _ = ok("spec S { fn f() forall { let x: i32 = @; \
+                exists { if x > 0 { } else { assert(x <= 0); } } } }");
+    let _ = ok("spec S { fn f() exists { let x: i32 = @; if x > 0 { assert(x == 1); } } }");
+}
+
+/// A universal `if` and an `if` inside a universal `assume` filter are not
+/// existential claims and are untouched: the first is a pair of implications
+/// that fold to `⊤` (and `P010` if nothing else is claimed), the second is a
+/// hypothesis.
+#[test]
+fn a_claimless_if_outside_an_existential_claim_is_not_p022() {
+    let universal = err("spec S { fn f() forall { let x: i32 = @; if x > 0 { } else { } } }");
+    assert!(universal.contains("error[P010]"), "{universal}");
+    assert!(!universal.contains("error[P022]"), "{universal}");
+
+    let _ = ok("spec S { fn f() forall { let x: i32 = @; \
+                assume { if x > 0 { } else { } } assert(x == x); } }");
 }
 
 mod aggregate_arguments;

@@ -156,6 +156,161 @@ fn a_module_constant_is_passed_as_its_values() {
     );
 }
 
+/// Constants and functions wide enough to meet the leaf budget of 64.
+const WIDE: &str = "\
+struct Wrap { id: u8; xs: [i32; 70]; }
+const T40: [i32; 40] = [1; 40];
+const T64: [i32; 64] = [1; 64];
+const T65: [i32; 65] = [1; 65];
+const T70: [i32; 70] = [1; 70];
+const W70: Wrap = Wrap { id: 3, xs: [1; 70] };
+const GRID: [[i32; 40]; 3] = [[1; 40]; 3];
+const U40: [u128; 40] = [2; 40];
+fn first40(a: [i32; 40]) -> i32 { return a[0]; }
+fn last40(a: [i32; 40]) -> i32 { return a[39]; }
+fn of64(a: [i32; 64]) -> i32 { return a[0]; }
+fn of65(a: [i32; 65]) -> i32 { return a[0]; }
+fn of70(a: [i32; 70]) -> i32 { return a[0]; }
+fn wrap(w: Wrap) -> i32 { return w.xs[0]; }
+fn wide40(a: [u128; 40]) -> bool { return true; }
+";
+
+/// A module constant has no introduction to count it at, so passing one costs
+/// none of the 64 leaves, however often it is passed and however many it has.
+#[test]
+fn a_module_constant_passed_to_a_call_costs_no_leaf_budget() {
+    let ones = |n: usize| vec![i32c(1); n];
+    let full = format!("{PRELUDE}{WIDE}");
+    assert_eq!(
+        obligation_of(
+            &full,
+            "forall { assert(first40(T40) == 1); assert(last40(T40) == 1); \
+             assert(first40((T40)) == 1); }"
+        ),
+        and(
+            nz(eqs(app("first40$result", ones(40)), i32c(1))),
+            and(
+                nz(eqs(app("last40$result", ones(40)), i32c(1))),
+                nz(eqs(app("first40$result", ones(40)), i32c(1)))
+            )
+        )
+    );
+    assert_eq!(
+        obligation_of(&full, "forall { assert(of70(T70) == 1); }"),
+        nz(eqs(app("of70$result", ones(70)), i32c(1)))
+    );
+    for body in [
+        "forall { assert(of64(T64) == 1); }",
+        "forall { assert(of65(T65) == 1); }",
+        "forall { assert(of65(T65) == 1); assert(of70(T70) == of64(T64)); }",
+        // Beside a value that did take leaves: 60 drawn, and 70 passed.
+        "forall { let a: [i32; 60] = @; assert(of70(T70) == a[0]); }",
+        // A struct, and 128-bit leaves, which are two arguments each.
+        "forall { assert(wrap(W70) == 1); assert(wrap(W70) == 1); }",
+        "forall { assert(wide40(U40)); assert(wide40(U40)); }",
+        // In an assumption and under a witness.
+        "forall { let n: i32 = @; assume { assert(of70(T70) == n); } assert(n == 1); }",
+        "forall { exists { let n: i32 = @; assert(of70(T70) == n); } }",
+    ] {
+        assert_eq!(refusals_with(WIDE, body), [""; 0], "{body}");
+    }
+}
+
+/// A part of a constant that constant steps reach is read off the computed
+/// value in the same way: only that part becomes arguments, and it costs nothing.
+#[test]
+fn a_part_of_a_module_constant_passed_to_a_call_costs_no_leaf_budget() {
+    let full = format!("{PRELUDE}{WIDE}");
+    assert_eq!(
+        obligation_of(&full, "forall { assert(of70(W70.xs) == 1); }"),
+        nz(eqs(app("of70$result", vec![i32c(1); 70]), i32c(1)))
+    );
+    for body in [
+        "forall { assert(first40(GRID[0]) == 1); assert(first40(GRID[1]) == 1); \
+         assert(last40(GRID[2]) == 1); }",
+        "forall { assert(of70(W70.xs) == 1); assert(of70((W70).xs) == of70(W70.xs)); }",
+    ] {
+        assert_eq!(refusals_with(WIDE, body), [""; 0], "{body}");
+    }
+}
+
+/// What a constant costs anywhere else is unchanged: bound to a name it is an
+/// introduction, a comparison nests one conjunct per leaf, and a row read at a
+/// non-constant index is a case split over the rows.
+#[test]
+fn a_module_constant_still_costs_leaves_where_it_is_not_an_argument() {
+    for body in [
+        "forall { let t: [i32; 70] = T70; assert(of70(t) == 1); }",
+        "forall { let a: [i32; 40] = @; assert(a == T40); assert(first40(T40) == 1); }",
+        "forall { let i: u32 = @; assume { assert(i < 3); } assert(first40(GRID[i]) == 1); }",
+    ] {
+        let refused = refusals_with(WIDE, body);
+        assert_eq!(refused.len(), 1, "{body}: {refused:?}");
+        assert!(refused[0].starts_with("P013 "), "{body}: {refused:?}");
+    }
+    // Bound once, it is counted once and can be passed any number of times.
+    assert_eq!(
+        refusals_with(
+            WIDE,
+            "forall { let t: [i32; 40] = T40; assert(first40(t) == 1); assert(last40(t) == 1); }"
+        ),
+        [""; 0]
+    );
+}
+
+/// A step outside the constant is reported once, at the step.
+#[test]
+fn a_constant_argument_read_outside_its_bounds_is_refused_once() {
+    let refused = refusals("forall { assert(first(TABLE[2]) == 3); }");
+    assert_eq!(
+        refused,
+        ["P014 array index 2 is out of bounds for array of length 2; valid indices are 0..2"]
+    );
+}
+
+/// A constant counts toward the limit on arguments without being expanded, so
+/// one far past the limit is refused as cheaply as one just past it.
+#[test]
+fn a_constant_of_more_leaves_than_a_function_takes_is_refused() {
+    let refused = |count: usize| {
+        format!(
+            "P005 call to `big` cannot be used in a specification: an obligation passes a \
+             struct or array one scalar at a time and a 128-bit integer as two, which makes \
+             {count} arguments here, and a function takes at most 1000; pass fewer or smaller \
+             aggregates"
+        )
+    };
+    let program = |len: usize, extra: &str, extra_arg: &str| {
+        (
+            format!(
+                "const C: [i32; {len}] = [1; {len}];\n\
+                 fn big(a: [i32; {len}]{extra}) -> i32 {{ return 1; }}"
+            ),
+            format!("forall {{ assert(big(C{extra_arg}) == 1); }}"),
+        )
+    };
+    for (len, extra, extra_arg) in [(1000, "", ""), (999, ", q: i32", ", 1"), (998, ", w: u128", ", 5")] {
+        let (items, body) = program(len, extra, extra_arg);
+        assert_eq!(refusals_with(&items, &body), [""; 0], "{len} {extra}");
+    }
+    for (len, extra, extra_arg, count) in [
+        (1001, "", "", 1001),
+        (1000, ", q: i32", ", 1", 1001),
+        (999, ", w: u128", ", 5", 1001),
+        (60000, "", "", 60000),
+    ] {
+        let (items, body) = program(len, extra, extra_arg);
+        assert_eq!(refusals_with(&items, &body), [refused(count)], "{len} {extra}");
+    }
+    // The constant first and second: either way the count is of the whole call.
+    let items = "const C: [i32; 600] = [1; 600];\n\
+                 fn two(a: [i32; 600], b: [i32; 600]) -> i32 { return 1; }";
+    assert_eq!(
+        refusals_with(items, "forall { assert(two(C, C) == 1); }"),
+        [refused(1200).replace("`big`", "`two`")]
+    );
+}
+
 /// Every width and a 128-bit scalar beside the aggregates: a narrow leaf is one
 /// `i32` term, a 128-bit one two `i64` terms, and a scalar `@` still takes a slot
 /// where it is written.
