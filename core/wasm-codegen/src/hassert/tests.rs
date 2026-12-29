@@ -108,7 +108,7 @@ fn translation_of(ctx: &TypedContext, default: ArithMode) -> SpecTranslation {
         .diagnostics
         .iter()
         .map(ToString::to_string)
-        .filter(|d| d.contains("error[P022]"))
+        .filter(|d| d.contains("error[P023]"))
         .collect();
     assert!(refused.is_empty(), "{NODE_BUDGET_MARGIN_ADVICE}: {refused:?}");
     translation

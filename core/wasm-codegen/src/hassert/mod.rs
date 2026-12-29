@@ -127,7 +127,7 @@
 //! each read the one before twice doubles at every step while growing only one
 //! level deeper. A call that returns an aggregate multiplies by itself: each leaf
 //! of the result is an application that spells out all the arguments. [`SPEC_FN_MAX_OBLIGATION_NODES`] bounds the nodes of one
-//! function's obligation (`P022`), counting a copy before it is made: by the
+//! function's obligation (`P023`), counting a copy before it is made: by the
 //! time such a term could be measured, building it would have used the memory
 //! the limit is there to protect.
 

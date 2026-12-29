@@ -70,9 +70,9 @@ fn nodes_counted(source: &str) -> usize {
 }
 
 /// The whole diagnostic for the function `name` at `line:column`.
-fn p022(line: usize, column: usize, name: &str) -> String {
+fn p023(line: usize, column: usize, name: &str) -> String {
     format!(
-        "{line}:{column}: error[P022]: the obligation of `{name}` is too large: a specification \
+        "{line}:{column}: error[P023]: the obligation of `{name}` is too large: a specification \
          `let` names a term rather than storing a value, so every read of the name repeats the \
          whole term, a call that returns a struct or an array is one term per scalar leaf and \
          repeats its arguments in each, and a `let` or a call that reads an earlier one repeats \
@@ -84,12 +84,12 @@ fn p022(line: usize, column: usize, name: &str) -> String {
     )
 }
 
-/// The diagnostics of `source`, expected to be one `P022` and nothing else.
+/// The diagnostics of `source`, expected to be one `P023` and nothing else.
 fn assert_refused_once(case: &str, source: &str) {
     let (map, diagnostics) = translate_as_built(source);
     assert_eq!(diagnostics.len(), 1, "{case}: {diagnostics:?}");
     assert!(
-        diagnostics[0].contains("error[P022]"),
+        diagnostics[0].contains("error[P023]"),
         "{case}: {diagnostics:?}"
     );
     assert!(
@@ -111,7 +111,7 @@ fn the_doubling_chain_is_cut_one_step_past_the_budget() {
     assert!(obligation.node_count() <= SPEC_FN_MAX_OBLIGATION_NODES);
 
     let (map, diagnostics) = translate_as_built(&doubling_program(LONGEST_CHAIN + 1));
-    assert_eq!(diagnostics, vec![p022(2, 6, "doubling")]);
+    assert_eq!(diagnostics, vec![p023(2, 6, "doubling")]);
     assert!(map.is_empty());
 }
 
@@ -121,7 +121,7 @@ fn the_doubling_chain_is_cut_one_step_past_the_budget() {
 fn a_chain_past_the_budget_is_refused_the_same_way_at_any_length() {
     for steps in [18, 22, ENDLESS, 200] {
         let (map, diagnostics) = translate_as_built(&doubling_program(steps));
-        assert_eq!(diagnostics, vec![p022(2, 6, "doubling")], "{steps} steps");
+        assert_eq!(diagnostics, vec![p023(2, 6, "doubling")], "{steps} steps");
         assert!(map.is_empty(), "{steps} steps");
     }
 }
@@ -157,7 +157,7 @@ fn an_obligation_written_out_in_full_counts_too() {
     let refused = translate_at(source, nodes - 1).1;
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(
-        refused[0].starts_with("1:13: error[P022]"),
+        refused[0].starts_with("1:13: error[P023]"),
         "{refused:?}"
     );
 }
@@ -315,8 +315,8 @@ fn nested_signed_128_bit_arguments_are_refused_before_they_double() {
          spec S {{ fn f() forall {{ let x: i64 = @; assert({nested} > 0); }} }}"
     );
     match proof_codegen(source) {
-        Err(CodegenError::UntranslatableSpec(details)) => assert_eq!(details, p022(2, 13, "f")),
-        other => panic!("expected UntranslatableSpec carrying P022, got: {other:?}"),
+        Err(CodegenError::UntranslatableSpec(details)) => assert_eq!(details, p023(2, 13, "f")),
+        other => panic!("expected UntranslatableSpec carrying P023, got: {other:?}"),
     }
 }
 
@@ -555,8 +555,8 @@ fn a_refused_chain_of_aggregate_calls_asks_for_no_adapter() {
 
     let line = AGGREGATE_CALLEES.lines().count() + 2;
     match proof_codegen(program(28)) {
-        Err(CodegenError::UntranslatableSpec(details)) => assert_eq!(details, p022(line, 4, "f")),
-        other => panic!("expected UntranslatableSpec carrying P022, got: {other:?}"),
+        Err(CodegenError::UntranslatableSpec(details)) => assert_eq!(details, p023(line, 4, "f")),
+        other => panic!("expected UntranslatableSpec carrying P023, got: {other:?}"),
     }
 }
 
@@ -620,15 +620,15 @@ fn a_refused_chain_of_compound_calls_says_so_and_nothing_else() {
             "{COMPOUND_CALLEES}spec S {{ fn f() forall {{ let v0: P = @;\n{body}{rest} }} }}"
         );
         let (map, diagnostics) = translate_as_built(&source);
-        assert_eq!(diagnostics, [p022(line, 13, "f")], "{rest}");
+        assert_eq!(diagnostics, [p023(line, 13, "f")], "{rest}");
         assert!(map.is_empty());
     }
     match proof_codegen(format!(
         "{COMPOUND_CALLEES}spec S {{ fn f() forall {{ let v0: P = @;\n{body}\
          assert(v28.a > 0); }} }}"
     )) {
-        Err(CodegenError::UntranslatableSpec(details)) => assert_eq!(details, p022(line, 13, "f")),
-        other => panic!("expected UntranslatableSpec carrying P022, got: {other:?}"),
+        Err(CodegenError::UntranslatableSpec(details)) => assert_eq!(details, p023(line, 13, "f")),
+        other => panic!("expected UntranslatableSpec carrying P023, got: {other:?}"),
     }
 }
 
@@ -787,7 +787,7 @@ fn a_condition_is_charged_for_each_arm_that_restates_it() {
         // The second copy is refused before it is made, not after.
         let refused = translate_at(&source, 100).1;
         assert_eq!(refused.len(), 1, "{body}: {refused:?}");
-        assert!(refused[0].contains("error[P022]"), "{body}: {refused:?}");
+        assert!(refused[0].contains("error[P023]"), "{body}: {refused:?}");
     }
 }
 
@@ -864,7 +864,7 @@ fn a_refused_function_leaves_its_neighbours_alone() {
     assert_eq!(diagnostics, Vec::<String>::new());
     let (map, diagnostics) =
         translate_as_built(&format!("spec S {{\n{before}\n{chain}\n{after}\n}}"));
-    assert_eq!(diagnostics, vec![p022(3, 4, "grows")]);
+    assert_eq!(diagnostics, vec![p023(3, 4, "grows")]);
     assert_eq!(map, alone);
 }
 
@@ -903,7 +903,7 @@ fn the_refusal_ends_the_function_and_invents_no_other_mistake() {
     let diagnostics = translate_as_built(&source).1;
     assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
     assert!(diagnostics[0].contains("error[P002]"), "{diagnostics:?}");
-    assert_eq!(diagnostics[1], p022(1, 13, "f"));
+    assert_eq!(diagnostics[1], p023(1, 13, "f"));
 }
 
 // ----- the remedy -----------------------------------------------------------
@@ -950,9 +950,9 @@ fn the_remedy_in_the_message_keeps_the_chain_linear() {
 fn code_generation_fails_with_the_budget_diagnostic() {
     match proof_codegen(doubling_program(ENDLESS)) {
         Err(CodegenError::UntranslatableSpec(details)) => {
-            assert_eq!(details, p022(2, 6, "doubling"));
+            assert_eq!(details, p023(2, 6, "doubling"));
         }
-        other => panic!("expected UntranslatableSpec carrying P022, got: {other:?}"),
+        other => panic!("expected UntranslatableSpec carrying P023, got: {other:?}"),
     }
 }
 
@@ -1045,7 +1045,7 @@ fn the_corpus_stays_a_sixteenth_of_the_budget() {
         over.extend(
             diagnostics
                 .iter()
-                .filter(|d| d.contains("error[P022]"))
+                .filter(|d| d.contains("error[P023]"))
                 .map(|d| format!("{name}:{d}")),
         );
         for entry in map.values().flatten() {
