@@ -1438,6 +1438,54 @@ const CELL: Cell = Cell { v: 1, w: 2 };
                 (Some(code), Ok(_)) => panic!("f({params}) should be refused with {code}"),
             }
         }
+
+        // The same for what `f` returns: the constant, its type, the component
+        // the specification reads, and the code.
+        let results: &[(&str, &str, &str, Option<&str>)] = &[
+            ("const C: Head = Head { whole: 1, rem: 2 };", "Head", ".rem", None),
+            ("const C: [[i64; 2]; 3] = [[1; 2]; 3];", "[[i64; 2]; 3]", "[0][0]", None),
+            (
+                "const C: Row = Row { tag: 1, cells: [1; 3], ok: true, side: Side::Left };",
+                "Row",
+                ".tag",
+                None,
+            ),
+            ("const C: Grid = Grid { rows: [CELL; 16] };", "Grid", ".rows[0].v", Some("P004")),
+            ("const C: [Cell; 2] = [CELL; 2];", "[Cell; 2]", "[0].v", Some("P004")),
+            ("const C: Outer = Outer { inner: CELL };", "Outer", ".inner.v", Some("P004")),
+            ("const C: Deep = Deep { m: [[1; 2]; 2] };", "Deep", ".m[0][0]", Some("P004")),
+        ];
+        for &(items, ty, read, refusal) in results {
+            let source = format!(
+                "{TYPES}{items}\nfn f(n: i32) -> {ty} {{ return C; }}\n\
+                 spec S {{ fn holds() forall {{ assert(f(1){read} == 1); }} }}"
+            );
+            let charged: Vec<(String, u32)> =
+                inference_analysis::adapter_frame_sizes(&type_check(&source))
+                    .into_iter()
+                    .map(|(key, bytes)| (key.to_string(), bytes))
+                    .collect();
+            let built = crate::utils::codegen_with_options_no_analysis(
+                &source,
+                inference_wasm_codegen::CodegenOptions {
+                    mode: inference_wasm_codegen::CompilationMode::Proof,
+                    ..inference_wasm_codegen::CodegenOptions::default()
+                },
+            );
+            match (refusal, built) {
+                (None, Ok(output)) => {
+                    let emitted = emitted_adapter_frames(output.wasm());
+                    assert_eq!(emitted.len(), 1, "f returns {ty}: {emitted:?}");
+                    assert_eq!(charged, emitted, "f returns {ty}");
+                }
+                (Some(code), Err(refused)) => {
+                    assert!(refused.to_string().contains(code), "f returns {ty}: {refused}");
+                    assert_eq!(charged, [], "f returns {ty} and has no adapter to charge");
+                }
+                (None, Err(refused)) => panic!("f returning {ty} should build: {refused}"),
+                (Some(code), Ok(_)) => panic!("f returning {ty} should be refused with {code}"),
+            }
+        }
     }
 
     /// A function no obligation can apply costs a compile-mode build nothing. Each
