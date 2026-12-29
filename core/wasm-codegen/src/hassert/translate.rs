@@ -541,6 +541,10 @@ impl AggValue {
     }
 }
 
+/// A step of a chain over a module constant was rejected, and its diagnostic is
+/// recorded.
+struct ConstStepRejected;
+
 /// One step of an access chain, carrying the access expression it was written
 /// as so a rejection points at the step the author can change.
 #[derive(Clone, Copy)]
@@ -3314,17 +3318,16 @@ impl<'a> SpecFnTranslator<'a> {
             return None;
         };
 
-        let (terms, classes) = self.flat_arg_terms(&name, args, &params, mode)?;
-        if terms.len() > MAX_WASM_PARAMS {
+        let (terms, classes, flattened) = self.flat_arg_terms(&name, args, &params, mode)?;
+        if flattened > MAX_WASM_PARAMS {
             self.error(
                 PCode::P005,
                 self.arena[function].location,
                 format!(
                     "call to `{name}` cannot be used in a specification: an obligation passes a \
                      struct or array one scalar at a time and a 128-bit integer as two, which \
-                     makes {} arguments here, and a function takes at most {MAX_WASM_PARAMS}; \
-                     pass fewer or smaller aggregates",
-                    terms.len()
+                     makes {flattened} arguments here, and a function takes at most \
+                     {MAX_WASM_PARAMS}; pass fewer or smaller aggregates"
                 ),
             );
             return None;
@@ -3395,22 +3398,31 @@ impl<'a> SpecFnTranslator<'a> {
 
     /// The arguments of a call as an adapter of its callee takes them: a struct or
     /// an array leaf by leaf, any other argument as [`Self::arg_terms`] passes it,
-    /// each term with its class. `None` when an argument is refused; every one is
-    /// translated first, so each reports its own mistake.
+    /// each term with its class, and the number of arguments the call flattens
+    /// to. `None` when an argument is refused; every one is translated first, so
+    /// each reports its own mistake.
     ///
     /// The leaves are not counted against the leaf budget: they become arguments
-    /// side by side, not levels of the obligation, and the value they are read
-    /// from was counted where it was introduced.
+    /// side by side, not levels of the obligation. A value that was introduced —
+    /// drawn, bound or written as a literal — was counted there. A module
+    /// constant has no introduction, so one passed whole, or a part of one
+    /// reached by constant steps, is read off its computed value and costs
+    /// nothing.
+    ///
+    /// The count is larger than the number of terms only when it is past
+    /// [`MAX_WASM_PARAMS`]: a constant that would take the call past that limit
+    /// is counted and not expanded, and the caller refuses the call.
     fn flat_arg_terms(
         &mut self,
         name: &str,
         args: &[(Option<IdentId>, ExprId)],
         params: &[Option<TypeInfo>],
         mode: Mode,
-    ) -> Option<(Vec<HTerm>, Vec<HNumType>)> {
+    ) -> Option<(Vec<HTerm>, Vec<HNumType>, usize)> {
         debug_assert_eq!(args.len(), params.len(), "the type checker matches arguments");
         let mut terms = Vec::new();
         let mut classes = Vec::new();
+        let mut unexpanded = 0usize;
         let mut complete = true;
         for (&(_, arg), param) in args.iter().zip(params) {
             let Some(ty) = param else {
@@ -3455,10 +3467,46 @@ impl<'a> SpecFnTranslator<'a> {
                 complete = false;
                 continue;
             }
-            complete &= self.agg_value(arg, mode).collect_leaves(&mut terms);
+            match self.const_argument(arg) {
+                Err(ConstStepRejected) => {
+                    complete = false;
+                    continue;
+                }
+                Ok(Some(value)) => {
+                    let leaves = const_leaf_count(value) as usize;
+                    if terms.len().saturating_add(unexpanded).saturating_add(leaves)
+                        > MAX_WASM_PARAMS
+                    {
+                        unexpanded = unexpanded.saturating_add(leaves);
+                        continue;
+                    }
+                    complete &= const_agg_value(value).collect_leaves(&mut terms);
+                }
+                Ok(None) => complete &= self.agg_value(arg, mode).collect_leaves(&mut terms),
+            }
             shape.leaf_classes(&mut classes);
         }
-        complete.then_some((terms, classes))
+        let flattened = terms.len().saturating_add(unexpanded);
+        complete.then_some((terms, classes, flattened))
+    }
+
+    /// The computed value of an argument that is a module constant, or a part
+    /// of one that constant steps alone reach, such as `GRID[1].xs`. `Ok(None)`
+    /// for any other argument, a constant read at a non-constant index
+    /// included: that read is a case split over the elements, which
+    /// [`Self::access_chain`] builds and counts.
+    fn const_argument(
+        &mut self,
+        arg: ExprId,
+    ) -> Result<Option<&'a ConstValue>, ConstStepRejected> {
+        let (base, steps) = self.split_access_chain(arg);
+        let Some(value) = self.module_const(base) else {
+            return Ok(None);
+        };
+        let (value, _, taken) = self
+            .walk_const_steps(base, value, &steps)
+            .ok_or(ConstStepRejected)?;
+        Ok((taken == steps.len()).then_some(value))
     }
 
     /// Translates the arguments of a call that applies its callee directly.
