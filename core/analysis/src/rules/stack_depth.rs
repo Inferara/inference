@@ -37,6 +37,32 @@
 //! inside the program does not go through the wrapper. Every other wrapper
 //! uses no linear memory.
 //!
+//! # The scalar adapters of an obligation
+//!
+//! A proof build adds one more kind of function that is no node of this graph. An
+//! obligation is applied to scalars, so when a specification function calls a
+//! function that takes a struct or an array, or hands its result back through a
+//! pointer, the obligation applies an adapter of that function: it writes the
+//! aggregates into a frame of its own and calls the function. The adapter is only
+//! ever entered from outside, by the proof, and an obligation about a chain that
+//! overflows the stack could not be proved, so the rule charges the adapter's frame
+//! on a chain that starts at the function it calls. The specification function's
+//! own chain reaches the same function, and the two are never on the stack
+//! together, so the deeper one decides. When it is the adapter's, the finding
+//! lists the adapter as a frame of its own and points at the specification function
+//! that needs it.
+//!
+//! Only a call from a `forall`-bodied or plain specification function counts, since
+//! an `exists` or `unique` body is run itself and has no adapters. A call counts
+//! in every build, whether it carries proofs or not, as everything else about a
+//! specification does here: a program does not become too deep by being proved.
+//!
+//! A function no obligation can apply has no adapter and is charged none: one
+//! with a parameter a specification cannot take apart into scalars, or one whose
+//! parameters come to more scalars than a function may take. A proof build
+//! refuses a specification that calls such a function, so the frame is never
+//! emitted, and charging it would refuse a build for a stack nothing uses.
+//!
 //! # Soundness
 //!
 //! The per-function weight is a conservative **upper bound** on codegen's real
@@ -97,7 +123,7 @@ use std::collections::HashSet;
 use inference_ast::arena::AstArena;
 use inference_ast::ids::{BlockId, DefId, ExprId, NodeId};
 use inference_ast::nodes::{
-    ArgData, ArgKind, Def, Expr, Location, OperatorKind, Stmt, Visibility,
+    ArgData, ArgKind, BlockKind, Def, Expr, Location, OperatorKind, Stmt, Visibility,
 };
 use inference_fn_key::FnKey;
 use inference_type_checker::type_info::{NumberType, TypeInfo, TypeInfoKind};
@@ -108,7 +134,9 @@ use crate::call_graph::{build_call_graph, resolve_adjacency, FnNode, BLACK, GRAY
 use crate::errors::{AnalysisDiagnostic, LabeledDiagnostic, StackChain, StackFrame};
 use crate::rule::TypedContext;
 use crate::walker;
-use inference_compiler_interface::{MemoryLayout, STELLAR_RESULT_SLOT_BYTES, TargetName};
+use inference_compiler_interface::{
+    MemoryLayout, MAX_WASM_PARAMS, STELLAR_RESULT_SLOT_BYTES, TargetName,
+};
 
 /// Stack frame alignment in bytes.
 ///
@@ -163,8 +191,9 @@ crate::rule! {
 
 /// Reports the deepest weighted path when it exceeds the stack `layout` gives.
 ///
-/// The diagnostic is anchored at the chain's first function; that function's
-/// defining file names the finding.
+/// The diagnostic is anchored at the chain's first function, or at the
+/// specification function whose obligation enters the chain through an adapter;
+/// that function's defining file names the finding.
 fn check_stack_depth(
     ctx: &TypedContext,
     nodes: &[FnNode],
@@ -195,7 +224,7 @@ pub(crate) fn deepest_chain(ctx: &TypedContext, target: TargetName) -> Option<St
 }
 
 /// The deepest weighted path through `nodes` as an itemized chain, with the
-/// index of its first node.
+/// index of the node a finding about it is reported at.
 fn deepest_chain_of(
     ctx: &TypedContext,
     nodes: &[FnNode],
@@ -208,22 +237,209 @@ fn deepest_chain_of(
         .iter()
         .map(|n| estimate_frame_size(ctx, n))
         .collect();
-    let entries = wrapper_frame_sizes(ctx, nodes, target);
     let adj = resolve_adjacency(nodes);
+    let mut callers = outside_callers(ctx, nodes, &adj, target);
+    let entries: Vec<u32> = callers
+        .iter()
+        .map(|caller| caller.as_ref().map_or(0, |caller| caller.frame.bytes))
+        .collect();
     let (_, path) = deepest_path(&adj, &weights, &entries)?;
     let first = path[0];
-    let wrapper = (entries[first] > 0).then(|| StackFrame {
-        function: format!("contract wrapper of {}", nodes[first].key),
-        bytes: entries[first],
-    });
+    let caller = callers[first].take();
+    let reported_at = caller.as_ref().map_or(first, |caller| caller.reported_at);
     let frames = path.iter().map(|&i| StackFrame {
         function: nodes[i].key.to_string(),
         bytes: weights[i],
     });
     let chain = StackChain {
-        frames: wrapper.into_iter().chain(frames).collect(),
+        frames: caller.map(|caller| caller.frame).into_iter().chain(frames).collect(),
     };
-    Some((chain, first))
+    Some((chain, reported_at))
+}
+
+/// A function that calls into the program and is no node of its call graph,
+/// because the compiler adds it after the program's own functions.
+struct OutsideCaller {
+    frame: StackFrame,
+    /// The node a finding about a chain through this caller is reported at.
+    reported_at: usize,
+}
+
+/// Per node, the outside caller that uses the most stack, or `None` when nothing
+/// outside the graph calls the node with a frame. See the module documentation.
+fn outside_callers(
+    ctx: &TypedContext,
+    nodes: &[FnNode],
+    adj: &[Vec<(usize, Location)>],
+    target: TargetName,
+) -> Vec<Option<OutsideCaller>> {
+    let mut callers: Vec<Option<OutsideCaller>> = wrapper_frame_sizes(ctx, nodes, target)
+        .into_iter()
+        .enumerate()
+        .map(|(node, bytes)| {
+            (bytes > 0).then(|| OutsideCaller {
+                frame: StackFrame {
+                    function: format!("contract wrapper of {}", nodes[node].key),
+                    bytes,
+                },
+                reported_at: node,
+            })
+        })
+        .collect();
+    for (spec_fn, node) in nodes.iter().enumerate() {
+        if !applies_adapters(ctx, node) {
+            continue;
+        }
+        for &(callee, _) in &adj[spec_fn] {
+            let bytes = adapter_frame_size(ctx, &nodes[callee]);
+            if bytes > callers[callee].as_ref().map_or(0, |caller| caller.frame.bytes) {
+                callers[callee] = Some(OutsideCaller {
+                    frame: StackFrame {
+                        function: format!(
+                            "scalar adapter of {} for {}",
+                            nodes[callee].key, node.key
+                        ),
+                        bytes,
+                    },
+                    reported_at: spec_fn,
+                });
+            }
+        }
+    }
+    callers
+}
+
+/// Whether the obligation of this function applies its callees, and not the
+/// function itself: it is a specification function whose body is plain or
+/// quantified by `forall`.
+fn applies_adapters(ctx: &TypedContext, node: &FnNode) -> bool {
+    matches!(node.key, FnKey::SpecFree { .. })
+        && matches!(
+            ctx.arena()[node.body].block_kind,
+            BlockKind::Regular | BlockKind::Forall
+        )
+}
+
+/// The frame of the scalar adapter of a function, or 0 for a function that has
+/// none: one of a specification, an instance method, one whose parameters and
+/// result are all single scalars, or one no obligation can apply (see
+/// [`adapter_argument_count`]).
+///
+/// Unlike [`estimate_frame_size`] this is the emitted frame exactly, because its
+/// shape is fixed: the region a result pointer addresses first, then every struct
+/// and array parameter in order, each at the alignment of its type. A parameter
+/// without a name is among them, since the adapter still has to pass an address
+/// for it.
+fn adapter_frame_size(ctx: &TypedContext, node: &FnNode) -> u32 {
+    if !matches!(node.key, FnKey::Free { .. } | FnKey::Method { .. }) {
+        return 0;
+    }
+    let arena = ctx.arena();
+    let Def::Function { args, returns, .. } = &arena[node.def_id].kind else {
+        return 0;
+    };
+    let result = returns.map(|ty| TypeInfo::from_type_id(arena, ty).kind);
+    let mut bytes = match &result {
+        Some(TypeInfoKind::Number(NumberType::I128 | NumberType::U128)) => WIDE_RESULT_BYTES,
+        Some(kind) if slot_bytes(ctx, kind, &node.module_path) > 0 => {
+            exact_byte_size(ctx, kind, &node.module_path)
+        }
+        _ => 0,
+    };
+    let mut scalars = 0usize;
+    for arg in args {
+        let ty = match &arg.kind {
+            ArgKind::Named { ty, .. } | ArgKind::Ignored { ty } | ArgKind::TypeOnly(ty) => *ty,
+            ArgKind::SelfRef { .. } => return 0,
+        };
+        let kind = TypeInfo::from_type_id(arena, ty).kind;
+        let Some(count) = adapter_argument_count(ctx, &kind, &node.module_path) else {
+            return 0;
+        };
+        scalars = scalars.saturating_add(count);
+        if slot_bytes(ctx, &kind, &node.module_path) > 0 {
+            let alignment = alignment_of(ctx, &kind, &node.module_path, &mut HashSet::new());
+            bytes = align_to(bytes, alignment)
+                .saturating_add(exact_byte_size(ctx, &kind, &node.module_path));
+        }
+    }
+    if scalars > MAX_WASM_PARAMS {
+        return 0;
+    }
+    align_to(bytes, FRAME_ALIGNMENT)
+}
+
+/// How many scalars an obligation passes for one parameter of this type: one
+/// for a scalar, two for a 128-bit integer, and one per scalar leaf for a struct
+/// or an array, a 128-bit leaf again counting as two. `None` for a struct or an
+/// array a specification cannot take apart, which no adapter is built for.
+///
+/// The shapes are the ones the specification translator accepts as a call's
+/// argument: an array of scalars at any rank, and a struct whose fields are
+/// scalars or one-dimensional arrays of scalars. A field's type is read where
+/// the struct was written, as the translator reads it. The two are separate
+/// code, and `a036_charges_an_adapter_exactly_where_a_proof_build_emits_one` in
+/// the workspace test crate holds them to the same answer.
+fn adapter_argument_count(
+    ctx: &TypedContext,
+    kind: &TypeInfoKind,
+    module_path: &[String],
+) -> Option<usize> {
+    if let TypeInfoKind::Array(element, len) = kind {
+        let leaves = array_leaf_count(ctx, &element.kind, module_path)?
+            .saturating_mul(*len as usize);
+        return (leaves > 0).then_some(leaves);
+    }
+    let Some((info, _)) = resolve_struct_size(ctx, kind, module_path) else {
+        return Some(scalar_leaf_count(ctx, kind, module_path).unwrap_or(1));
+    };
+    let defining = ctx.module_path_of_scope(info.definition_scope_id);
+    let mut leaves = 0usize;
+    for field in &info.fields {
+        let kind = &field.type_info.kind;
+        let count = match kind {
+            TypeInfoKind::Array(element, len) => {
+                scalar_leaf_count(ctx, &element.kind, &defining)?.saturating_mul(*len as usize)
+            }
+            _ => scalar_leaf_count(ctx, kind, &defining)?,
+        };
+        leaves = leaves.saturating_add(count);
+    }
+    (leaves > 0).then_some(leaves)
+}
+
+/// The scalar leaves of an array whose elements have this type: the elements of
+/// a nested array, or one scalar. `None` for an element that is a struct or
+/// holds one.
+fn array_leaf_count(
+    ctx: &TypedContext,
+    element: &TypeInfoKind,
+    module_path: &[String],
+) -> Option<usize> {
+    match element {
+        TypeInfoKind::Array(inner, len) => {
+            Some(array_leaf_count(ctx, &inner.kind, module_path)?.saturating_mul(*len as usize))
+        }
+        _ => scalar_leaf_count(ctx, element, module_path),
+    }
+}
+
+/// One for a type an obligation holds in one term, two for a 128-bit integer,
+/// which it holds as two, and `None` for any other type.
+fn scalar_leaf_count(
+    ctx: &TypedContext,
+    kind: &TypeInfoKind,
+    module_path: &[String],
+) -> Option<usize> {
+    match kind {
+        TypeInfoKind::Number(NumberType::I128 | NumberType::U128) => Some(2),
+        TypeInfoKind::Bool | TypeInfoKind::Enum(_, _) | TypeInfoKind::Number(_) => Some(1),
+        TypeInfoKind::Custom(name) => ctx.lookup_enum_in(name, module_path).map(|_| 1),
+        TypeInfoKind::Qualified(path) => ctx
+            .qualified_path_is_enum(&split_path(path), module_path)
+            .then_some(1),
+        _ => None,
+    }
 }
 
 /// The shadow stack the contract wrapper of each node uses: the slot it lends a
@@ -352,6 +568,21 @@ pub fn estimate_frame_sizes(ctx: &TypedContext) -> FxHashMap<FnKey, u32> {
     build_call_graph(ctx)
         .iter()
         .map(|node| (node.key.clone(), estimate_frame_size(ctx, node)))
+        .collect()
+}
+
+/// Returns the frame of the scalar adapter of every function that would have one
+/// if an obligation applied it.
+///
+/// Exposed for the same reason as [`estimate_frame_sizes`]: a cross-crate test
+/// compares these with the frames of the adapters code generation emits. They are
+/// equal, not merely bounds.
+#[must_use = "returns the adapters' frame sizes"]
+pub fn adapter_frame_sizes(ctx: &TypedContext) -> FxHashMap<FnKey, u32> {
+    build_call_graph(ctx)
+        .iter()
+        .map(|node| (node.key.clone(), adapter_frame_size(ctx, node)))
+        .filter(|&(_, bytes)| bytes > 0)
         .collect()
 }
 

@@ -72,6 +72,18 @@ pub(crate) enum CodegenError {
         stack_bytes: u32,
         location: Location,
     },
+    /// The scalar adapter built for an obligation does not have the signature the
+    /// obligation's terms apply it at. The translator reads the callee's types to
+    /// write the terms and the adapter builder reads them to write the function;
+    /// nothing downstream compares the two beyond counting the arguments, so a
+    /// disagreement would become an obligation nobody can prove. It is a bug of
+    /// the compiler, never of the program.
+    #[error(
+        "the function `{symbol}`, generated for a specification, does not have the signature the \
+         specification's obligation applies it at. This is a compiler bug: please report it \
+         together with the program"
+    )]
+    SpecAdapterMismatch { symbol: String },
     /// The program's static data does not fit the memory beside its stack. A058
     /// rejects the same program naming its constants and the keys to change, so
     /// this is reachable only from a caller that skipped analysis.
@@ -222,7 +234,9 @@ pub(crate) enum CodegenError {
     /// `lib/mid.inf` and a `make` method on a struct `mid` in `lib.inf`.
     /// Nothing downstream can tell the two apart — an obligation applying the
     /// symbol names a string, and both functions answer to it — so rather than
-    /// let one silently win, codegen names both and asks for a rename.
+    /// let one silently win, codegen names both and asks for a rename. A call that
+    /// goes through a scalar adapter counts as applying its callee's symbol, which
+    /// the adapter is named after.
     ///
     /// A shared symbol *no* obligation applies is left alone: the two functions
     /// still receive distinct Rocq definitions, and nothing resolves them by the

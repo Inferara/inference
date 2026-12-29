@@ -712,6 +712,18 @@ the result. A036 counts those as a frame ahead of the method's, named
 `contract wrapper of <method>` (see
 [Compilation Targets](compilation_targets.md#stellar)).
 
+A proof build adds a function of its own for each function a specification calls
+with a struct or an array: an obligation can hand over only scalars, so that
+function takes them one by one, writes the struct or array into its frame and
+makes the call. A036 counts the frame, named `scalar adapter of <function> for
+<specification function>`, at the start of a chain, and reports a chain that is
+too deep because of it at the specification function. It counts in every build, so
+a program that compiles does not turn out too deep when it is proved. A function
+that no specification can call this way has no such frame: one with a parameter
+that cannot be taken apart into scalars, such as a struct that holds another
+struct, or one whose parameters come to more than 1000 scalars. A proof build
+refuses the call, so there is nothing to count.
+
 The suggested layout is computed by `MemoryLayout` itself, so it is never one
 the build would refuse, and following it clears the finding. A036's frame
 sizes are upper bounds of the frames code generation allocates, so a

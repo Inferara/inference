@@ -1067,6 +1067,413 @@ mod analysis_rules_tests {
         );
     }
 
+    /// The one A036 finding of `source` at a stack of `stack` bytes, or `None`.
+    /// Any other finding is a mistake of the test.
+    fn excess_at(ctx: &TypedContext, stack: u32) -> Option<AnalysisDiagnostic> {
+        let options = inference_analysis::AnalysisOptions {
+            layout: stack_layout(stack, 1),
+            ..inference_analysis::AnalysisOptions::default()
+        };
+        let errors = inference_analysis::analyze_with_options(ctx, options).err()?;
+        let [error] = errors.errors() else { panic!("one finding, not {errors}") };
+        assert_eq!(error.rule_id(), "A036");
+        Some(error.clone())
+    }
+
+    /// Asserts that `source` needs exactly `needed` bytes of stack, and returns
+    /// the finding that says so at sixteen bytes less.
+    #[track_caller]
+    fn assert_stack_needed(source: &str, needed: u32) -> AnalysisDiagnostic {
+        let ctx = type_check(source);
+        assert_eq!(excess_at(&ctx, needed), None, "{needed} bytes hold it:\n{source}");
+        excess_at(&ctx, needed - 16)
+            .unwrap_or_else(|| panic!("{} bytes do not hold it:\n{source}", needed - 16))
+    }
+
+    /// A module constant takes no stack in the specification function that passes
+    /// it, and the obligation's adapter still copies it into a frame of its own.
+    #[test]
+    fn a_constant_argument_is_charged_as_the_adapters_frame() {
+        const SOURCE: &str = "\
+const TABLE: [u8; 20] = [1; 20];
+fn first(t: [u8; 20]) -> u8 { return t[0]; }
+spec S {
+  fn holds() forall { assert(first(TABLE) == 1); }
+}";
+        let finding = assert_stack_needed(SOURCE, 64);
+        assert!(
+            finding.to_string().contains(
+                "maximum stack depth scalar adapter of first for S.holds -> first uses 64 bytes, \
+                 exceeding the 48-byte stack by 16 bytes"
+            ),
+            "{finding}"
+        );
+        assert!(
+            finding.to_string().contains(
+                "32 bytes for `scalar adapter of first for S.holds` and 32 bytes for `first`"
+            ),
+            "{finding}"
+        );
+        // The specification function is where the call that needs it is written.
+        assert_eq!(finding.location().start_line, 4, "{finding}");
+    }
+
+    /// One struct passed twice takes one slot in the specification function and two
+    /// in the adapter.
+    #[test]
+    fn an_aggregate_passed_twice_is_charged_twice() {
+        const SOURCE: &str = "\
+struct Three { a: i64; b: i64; c: i64; }
+fn same(p: Three, q: Three) -> bool { return p.a == q.a && p.b == q.b && p.c == q.c; }
+spec S { fn holds() forall { let p: Three = @; assert(same(p, p)); } }";
+        // The specification function's own frame is 32 bytes, the adapter's 48, and
+        // the estimate of `same`, two slots of 24 padded by 7 each, is 64.
+        let finding = assert_stack_needed(SOURCE, 112);
+        assert!(
+            finding.to_string().contains("scalar adapter of same for S.holds -> same uses 112 bytes"),
+            "{finding}"
+        );
+    }
+
+    /// The specification function and the adapter are never on the stack together,
+    /// so the larger of the two is charged. Here it is the function's own frame.
+    #[test]
+    fn the_adapter_is_not_added_to_the_specification_functions_frame() {
+        const SOURCE: &str = "\
+fn first(a: [i64; 2]) -> i64 { return a[0]; }
+spec S { fn holds() forall { let a: [i64; 2] = @; let b: [i64; 2] = a; let c: [i64; 2] = b; \
+  assert(first(c) == a[0]); } }";
+        // 3 * 23 bytes round up to 80, and `first` is 32.
+        let finding = assert_stack_needed(SOURCE, 112);
+        assert!(finding.to_string().contains("depth S.holds -> first uses 112"), "{finding}");
+    }
+
+    /// What an obligation applies directly has no adapter, and neither has a
+    /// function only the program calls, nor one called from a body that is run
+    /// itself.
+    #[test]
+    fn no_adapter_is_charged_where_none_is_built() {
+        for source in [
+            "fn f(x: i32) -> i32 { return x; }\n\
+             spec S { fn holds() forall { assert(f(1) == 1); } }",
+            "const T: [u8; 20] = [1; 20];\n\
+             fn first(t: [u8; 20]) -> u8 { return t[0]; }\n\
+             pub fn main() -> i32 { if first(T) == 1 { return 1; } return 0; }",
+            "const T: [u8; 20] = [1; 20];\n\
+             fn first(t: [u8; 20]) -> u8 { return t[0]; }\n\
+             spec S { fn holds() exists { let x: u8 = @; assert(first(T) == x); } }",
+        ] {
+            assert_eq!(excess_at(&type_check(source), 32), None, "{source}");
+        }
+    }
+
+    /// The program the documentation of `FrameExceedsStack` speaks of: every frame
+    /// of the program's own fits the stack with room to spare — nothing reads the
+    /// unnamed parameters, so they take none — the adapter's does not, and this rule
+    /// says so before code generation finds out.
+    #[test]
+    fn an_adapter_larger_than_the_stack_is_refused_before_code_generation() {
+        let source = format!(
+            "fn f({}) -> u64 {{ return 1; }}\n\
+             spec S {{ fn holds() forall {{ let t: [u64; 16] = @; assert(f({}) == 1); }} }}",
+            ["_: [u64; 16]"; 9].join(", "),
+            ["t"; 9].join(", ")
+        );
+        let layout = stack_layout(1136, 1);
+        let refused = crate::utils::codegen_with_options_no_analysis(
+            &source,
+            inference_wasm_codegen::CodegenOptions {
+                mode: inference_wasm_codegen::CompilationMode::Proof,
+                layout,
+                ..inference_wasm_codegen::CodegenOptions::default()
+            },
+        )
+        .expect_err("a frame of 1152 bytes does not fit a stack of 1136");
+        assert!(
+            refused.to_string().contains("frame needs 1152 bytes")
+                && refused.to_string().contains("A036 rejects it"),
+            "{refused}"
+        );
+        let finding = excess_at(&type_check(&source), 1136).expect("A036 rejects it first");
+        assert!(finding.to_string().contains("depth scalar adapter of f for S.holds -> f uses 1152"), "{finding}");
+    }
+
+    /// The charge is the frame code generation emits, not a bound on it: every
+    /// shape an adapter's frame can take, compared with the subtraction its body
+    /// starts with.
+    #[test]
+    fn the_charge_is_the_frame_the_adapter_allocates() {
+        const SOURCE: &str = "\
+enum Side { Left, Right }
+struct Head { whole: u64; rem: u32; }
+struct Row { tag: u8; cells: [i16; 3]; ok: bool; side: Side; }
+struct Wide { flag: bool; w: u128; }
+struct Tool { id: i32;
+  fn pick(k: u8, r: Row, t: Tool) -> i32 { return t.id; } }
+const HEAD: Head = Head { whole: 1, rem: 2 };
+fn small(a: [u8; 3]) -> u8 { return a[0]; }
+fn full(a: [u8; 16]) -> u8 { return a[0]; }
+fn over(a: [u8; 17]) -> u8 { return a[0]; }
+fn mixed(a: [u8; 3], b: [u16; 2], c: [u64; 1]) -> u8 { return a[0]; }
+fn padded(a: [u8; 1], w: Wide, n: i64, h: Head) -> bool { return w.flag; }
+fn blind(_: [i32; 5], h: Head) -> u32 { return h.rem; }
+fn grid(g: [[i64; 2]; 3], r: Row) -> i64 { return g[0][0]; }
+fn quiet(h: Head) { if h.rem == 0 { return; } }
+fn scalar(n: i32) -> i32 { return n; }
+spec S {
+  fn bytes() forall {
+    let a: [u8; 3] = @; let b: [u8; 16] = @; let c: [u8; 17] = @;
+    assert(small(a) == a[0]); assert(full(b) == b[0]); assert(over(c) == c[0]);
+    assert(scalar(3) == 3);
+  }
+  fn structs() forall {
+    let a: [u8; 3] = @; let b: [u16; 2] = @; let c: [u64; 1] = @; let w: Wide = @;
+    let d: [u8; 1] = @;
+    assert(mixed(a, b, c) == a[0]); assert(padded(d, w, 1, HEAD) == w.flag);
+  }
+  fn rest() forall {
+    let e: [i32; 5] = @; let r: Row = @; let g: [[i64; 2]; 3] = @; let t: Tool = @;
+    quiet(HEAD);
+    assert(blind(e, HEAD) == 2); assert(grid(g, r) == g[0][0]);
+    assert(Tool::pick(1, r, t) == t.id);
+  }
+}";
+        let ctx = type_check(SOURCE);
+        let mut charged: Vec<(String, u32)> = inference_analysis::adapter_frame_sizes(&ctx)
+            .into_iter()
+            .map(|(key, bytes)| (key.to_string(), bytes))
+            .collect();
+        charged.sort();
+        let output = crate::utils::codegen_output_with_mode(
+            SOURCE,
+            inference_wasm_codegen::CompilationMode::Proof,
+        );
+        let mut emitted = emitted_adapter_frames(output.wasm());
+        emitted.sort();
+        assert_eq!(charged, emitted);
+        assert_eq!(emitted.len(), 9, "every function above but `scalar`: {emitted:?}");
+    }
+
+    /// The adapter of a function that returns through a pointer has the result at
+    /// the start of its frame and the arguments after it. The sizes are the ones
+    /// the adapter builder's own test measures on the same signatures.
+    #[test]
+    fn a_result_returned_through_a_pointer_is_charged() {
+        const SOURCE: &str = "\
+struct Head { whole: u64; rem: u32; }
+struct Byte { b: u8; }
+const HEAD: Head = Head { whole: 1, rem: 2 };
+const BYTE: Byte = Byte { b: 1 };
+fn shrink(h: Head) -> Byte { let r: Byte = Byte { b: 1 }; return r; }
+fn grow(b: Byte) -> Head { let r: Head = Head { whole: 1, rem: 2 }; return r; }
+fn sum(a: [u8; 3]) -> u128 { return 1; }
+fn head(n: u64) -> Head { let r: Head = Head { whole: n, rem: 2 }; return r; }
+fn double(n: u128) -> u128 { return n; }
+spec S {
+  fn results() forall {
+    let a: [u8; 3] = @;
+    let b: Byte = shrink(HEAD); let h: Head = grow(BYTE); let s: u128 = sum(a);
+    let i: Head = head(1); let d: u128 = double(2);
+    assert(a[0] < 5);
+  }
+}";
+        let mut charged: Vec<(String, u32)> =
+            inference_analysis::adapter_frame_sizes(&type_check(SOURCE))
+                .into_iter()
+                .map(|(key, bytes)| (key.to_string(), bytes))
+                .collect();
+        charged.sort();
+        let expected = [("double", 16), ("grow", 32), ("head", 16), ("shrink", 32), ("sum", 32)];
+        assert_eq!(charged, expected.map(|(name, bytes)| (name.to_string(), bytes)));
+    }
+
+    /// The rule decides which functions have an adapter with code of its own, and
+    /// the specification translator decides which calls it accepts with other
+    /// code. This holds the two to one answer: `f` is charged a frame exactly when
+    /// a proof build of the same program emits `f`'s adapter, and where the build
+    /// refuses the call, with the code named here, nothing is charged.
+    #[test]
+    fn a036_charges_an_adapter_exactly_where_a_proof_build_emits_one() {
+        const TYPES: &str = "\
+enum Side { Left, Right }
+struct Cell { v: i64; w: i64; }
+struct Head { whole: u64; rem: u32; }
+struct Row { tag: u8; cells: [i16; 3]; ok: bool; side: Side; }
+struct Wide { flag: bool; w: u128; ws: [u128; 2]; }
+struct Grid { rows: [Cell; 16]; }
+struct Outer { inner: Cell; }
+struct Deep { m: [[i32; 2]; 2]; }
+const CELL: Cell = Cell { v: 1, w: 2 };
+";
+        // The constants, the parameters of `f`, its arguments, and the code a
+        // proof build refuses the call with.
+        let cases: &[(&str, &str, &str, Option<&str>)] = &[
+            ("const C: [u8; 3] = [1; 3];", "a: [u8; 3]", "C", None),
+            ("const C: [[i64; 2]; 3] = [[1; 2]; 3];", "a: [[i64; 2]; 3]", "C", None),
+            ("const C: [[[u8; 2]; 2]; 2] = [[[1; 2]; 2]; 2];", "a: [[[u8; 2]; 2]; 2]", "C", None),
+            ("const C: [Side; 2] = [Side::Left; 2];", "a: [Side; 2]", "C", None),
+            ("const C: Head = Head { whole: 1, rem: 2 };", "h: Head, n: u64", "C, 3", None),
+            (
+                "const C: Row = Row { tag: 1, cells: [1; 3], ok: true, side: Side::Left };",
+                "k: u8, r: Row",
+                "1, C",
+                None,
+            ),
+            ("const C: Wide = Wide { flag: true, w: 1, ws: [2; 2] };", "w: Wide", "C", None),
+            // Exactly as many scalars as a function takes.
+            ("const C: [i32; 1000] = [1; 1000];", "a: [i32; 1000]", "C", None),
+            ("const C: [u128; 500] = [1; 500];", "a: [u128; 500]", "C", None),
+            ("const C: [i32; 500] = [1; 500];", "a: [i32; 500], b: [i32; 500]", "C, C", None),
+            ("const C: [i32; 997] = [1; 997];", "a: [i32; 997], w: u128, n: i32", "C, 5, 1", None),
+            // One more.
+            ("const C: [i32; 1001] = [1; 1001];", "a: [i32; 1001]", "C", Some("P005")),
+            ("const C: [u128; 501] = [1; 501];", "a: [u128; 501]", "C", Some("P005")),
+            ("const C: [i32; 1000] = [1; 1000];", "a: [i32; 1000], n: i32", "C, 1", Some("P005")),
+            ("const C: [i32; 998] = [1; 998];", "a: [i32; 998], w: u128, n: i32", "C, 5, 1", Some("P005")),
+            (
+                "const C: [u8; 14000] = [1; 14000];",
+                "a: [u8; 14000], b: [u8; 14000]",
+                "C, C",
+                Some("P005"),
+            ),
+            // A shape with no scalar leaves to name.
+            ("const C: Grid = Grid { rows: [CELL; 16] };", "g: Grid", "C", Some("P004")),
+            ("const C: [Cell; 2] = [CELL; 2];", "a: [Cell; 2]", "C", Some("P004")),
+            ("const C: Outer = Outer { inner: CELL };", "o: Outer", "C", Some("P004")),
+            ("const C: Deep = Deep { m: [[1; 2]; 2] };", "d: Deep", "C", Some("P004")),
+            // One such parameter is enough, wherever it stands.
+            (
+                "const C: Outer = Outer { inner: CELL };\nconst A: [u8; 3] = [1; 3];",
+                "a: [u8; 3], o: Outer",
+                "A, C",
+                Some("P004"),
+            ),
+            (
+                "const C: Outer = Outer { inner: CELL };\nconst A: [u8; 3] = [1; 3];",
+                "o: Outer, a: [u8; 3]",
+                "C, A",
+                Some("P004"),
+            ),
+        ];
+        for &(items, params, args, refusal) in cases {
+            let source = format!(
+                "{TYPES}{items}\nfn f({params}) -> i32 {{ return 1; }}\n\
+                 spec S {{ fn holds() forall {{ assert(f({args}) == 1); }} }}"
+            );
+            let charged: Vec<(String, u32)> =
+                inference_analysis::adapter_frame_sizes(&type_check(&source))
+                    .into_iter()
+                    .map(|(key, bytes)| (key.to_string(), bytes))
+                    .collect();
+            let built = crate::utils::codegen_with_options_no_analysis(
+                &source,
+                inference_wasm_codegen::CodegenOptions {
+                    mode: inference_wasm_codegen::CompilationMode::Proof,
+                    ..inference_wasm_codegen::CodegenOptions::default()
+                },
+            );
+            match (refusal, built) {
+                (None, Ok(output)) => {
+                    let emitted = emitted_adapter_frames(output.wasm());
+                    assert_eq!(emitted.len(), 1, "f({params}): {emitted:?}");
+                    assert_eq!(charged, emitted, "f({params})");
+                }
+                (Some(code), Err(refused)) => {
+                    assert!(refused.to_string().contains(code), "f({params}): {refused}");
+                    assert_eq!(charged, [], "f({params}) has no adapter to charge");
+                }
+                (None, Err(refused)) => panic!("f({params}) should build: {refused}"),
+                (Some(code), Ok(_)) => panic!("f({params}) should be refused with {code}"),
+            }
+        }
+    }
+
+    /// A function no obligation can apply costs a compile-mode build nothing. Each
+    /// program here fits its stack, and the adapter the rule would otherwise
+    /// charge is one a proof build never emits.
+    #[test]
+    fn a_function_no_obligation_can_apply_is_charged_no_adapter() {
+        const DEEP: &str = "\
+struct Cell { v: i64; w: i64; }
+struct Grid { rows: [Cell; 16]; }
+const G: Grid = Grid { rows: [Cell { v: 1, w: 2 }; 16] };
+fn head(g: Grid) -> i64 { return g.rows[0].v; }
+pub fn main() -> i32 { if head(G) == 1 { return 1; } return 0; }
+spec Sp { fn holds() forall { assert(head(G) == 1); } }";
+        assert_eq!(excess_at(&type_check(DEEP), 512), None);
+
+        // The same bytes in a shape a specification can take apart are charged, so
+        // the program above is let through for its shape and not for its size.
+        const FLAT: &str = "\
+struct Grid { rows: [i64; 32]; }
+const G: Grid = Grid { rows: [1; 32] };
+fn head(g: Grid) -> i64 { return g.rows[0]; }
+pub fn main() -> i32 { if head(G) == 1 { return 1; } return 0; }
+spec Sp { fn holds() forall { assert(head(G) == 1); } }";
+        let finding = excess_at(&type_check(FLAT), 512).expect("the adapter's frame is too deep");
+        assert!(
+            finding.to_string().contains("scalar adapter of head for Sp.holds -> head uses 528"),
+            "{finding}"
+        );
+
+        // More scalars than a function takes, at the default layout.
+        const MANY: &str = "\
+const T: [u8; 14000] = [1; 14000];
+fn same(p: [u8; 14000], q: [u8; 14000]) -> bool { return p[0] == q[0]; }
+pub fn main() -> i32 { if same(T, T) { return 1; } return 0; }
+spec Sp { fn holds() forall { assert(same(T, T)); } }";
+        let analysed = inference_analysis::analyze(&type_check(MANY));
+        assert!(analysed.is_ok(), "{}", analysed.err().map(|e| e.to_string()).unwrap_or_default());
+    }
+
+    /// The callee and the frame of every scalar adapter in `wasm`: the constant its
+    /// body subtracts from the stack pointer.
+    fn emitted_adapter_frames(wasm: &[u8]) -> Vec<(String, u32)> {
+        let wat = wasmprinter::print_bytes(wasm).expect("the module prints");
+        let mut lines = wat.lines().map(str::trim);
+        let mut frames = Vec::new();
+        while let Some(line) = lines.next() {
+            let Some(rest) = line.strip_prefix("(func $") else { continue };
+            let name = rest.split(' ').next().unwrap_or(rest);
+            let Some((callee, _)) = name.split_once('$') else { continue };
+            let bytes = lines
+                .find_map(|line| line.strip_prefix("i32.const "))
+                .and_then(|bytes| bytes.parse().ok())
+                .expect("an adapter starts by taking its frame");
+            frames.push((callee.to_string(), bytes));
+        }
+        frames
+    }
+
+    /// A chain through an adapter is judged and reported across files: the callee's
+    /// frame is sized in the callee's file, and the finding belongs to the file of
+    /// the specification.
+    #[test]
+    fn an_adapter_of_an_imported_function_is_reported_at_the_specification() {
+        let files: &[(Vec<&str>, &str)] = &[
+            (
+                vec![],
+                "use lib;\nuse lib::{first};\n\
+                 pub fn main() -> i32 { return 0; }\n\
+                 spec S { fn holds() forall { assert(first(lib::BIG) == 1); } }",
+            ),
+            (
+                vec!["lib"],
+                "pub struct Big { data: [u8; 20]; }\n\
+                 pub const BIG: Big = Big { data: [1; 20] };\n\
+                 pub fn first(b: Big) -> u8 { return b.data[0]; }",
+            ),
+        ];
+        let ctx = try_type_check_multi_file(files).expect("the program type-checks");
+        assert_eq!(excess_at(&ctx, 64), None);
+        let finding = excess_at(&ctx, 48).expect("48 bytes do not hold it");
+        assert!(
+            finding.to_string().contains("scalar adapter of lib.first for S.holds -> lib.first"),
+            "{finding}"
+        );
+        assert_eq!(finding.location().start_line, 4, "{finding}");
+    }
+
     // Part C: cross-file frames
     //
     // A036's soundness assumes the call graph is whole-program: a cross-file

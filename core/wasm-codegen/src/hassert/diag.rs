@@ -42,8 +42,8 @@ pub(crate) enum PCode {
     /// element — is precisely what quantifying an index and constraining it
     /// says directly, so its message names that idiom. The out-of-surface
     /// literal: literals encode now, so the restriction is the *shape*, and
-    /// the helper remedy dead-ends (a compound result is [`PCode::P005`], a
-    /// compound argument [`PCode::P004`]). And each access-chain case, which
+    /// the helper remedy dead-ends (a compound result is [`PCode::P005`], and an
+    /// argument of such a shape [`PCode::P004`]). And each access-chain case, which
     /// states what the encoding can pin and how to get there.
     P002,
     /// Reassignment (`Stmt::Assign`) in a specification body — a permanent
@@ -62,9 +62,12 @@ pub(crate) enum PCode {
     ///   arrays: the executable aggregate `@` surface, bounded by analysis
     ///   rules A027/A028);
     /// - the type is representable but was read *whole* where a term is
-    ///   required — an aggregate call argument, most often. The surface
+    ///   required — an `==` of two arrays bound to a `let`, say. The surface
     ///   enumeration above would contradict this rejection, so the message
     ///   states the real fact instead: an aggregate is not a term;
+    /// - a call takes an aggregate that cannot be passed leaf by leaf: one of a
+    ///   shape outside the surface above, or any at all from an
+    ///   `exists`/`unique` body, where a call is part of an actual run;
     /// - the declaration is an *aggregate* parameter of an `exists`/`unique`
     ///   body, which the identical declaration in a `forall` body would
     ///   leaf-expand. The message names the quantifier, since that — not the
@@ -76,10 +79,14 @@ pub(crate) enum PCode {
     /// A call that cannot be represented as a `T_app` term. One of its reasons
     /// is a callee declared inside a `spec` block: such a function is not part
     /// of the module the obligations are about, so an application of one would
-    /// name a function the verified module does not have.
+    /// name a function the verified module does not have. Two more come with a
+    /// callee that takes a struct or an array, which is applied through a scalar
+    /// adapter: an `external fn` has none, since a linked body follows its own
+    /// convention for such a value, and one with more scalar leaves than a
+    /// function has parameters cannot have any.
     P005,
-    /// `@` at a struct or array type outside a `let` right-hand side. A scalar
-    /// `@` is a draw wherever a value is read.
+    /// `@` at a struct or array type outside a `let` right-hand side, a call
+    /// argument included. A scalar `@` is a draw wherever a value is read.
     P006,
     /// A `forall` block nested inside an `exists` context of an
     /// `exists`/`unique`-quantified body. Inside a universal body the same

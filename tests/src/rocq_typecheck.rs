@@ -162,6 +162,7 @@ pub(crate) mod gate {
         ("rocq_unique_spec.inf", "rocq_unique_spec"),
         ("spec_mixed_kinds.inf", "spec_mixed_kinds"),
         ("spec_aggregate_values.inf", "spec_aggregate_values"),
+        ("spec_aggregate_arguments.inf", "spec_aggregate_arguments"),
         ("spec_array_repeat.inf", "spec_array_repeat"),
         ("spec_module_consts.inf", "spec_module_consts"),
         ("spec_bounded_iteration.inf", "spec_bounded_iteration"),
@@ -4791,6 +4792,107 @@ End Host.
         );
     }
 
+    /// Committed `.v` golden for the aggregate-arguments fixture. Regenerate with
+    /// the `#[ignore]`d [`regenerate::regenerate_aggregate_arguments_v`] after an
+    /// intentional emitter change.
+    fn aggregate_arguments_golden_path() -> PathBuf {
+        get_test_data_path()
+            .join("rocq")
+            .join("spec_aggregate_arguments.v")
+    }
+
+    /// The proof-mode `.v` for the aggregate-arguments fixture must match a
+    /// committed golden byte-for-byte. An obligation over a call that takes a
+    /// struct or an array applies the callee's scalar adapter, so the golden must
+    /// define each adapter as a function of the module like any other and apply it,
+    /// and must never apply the function behind it.
+    #[test]
+    fn spec_aggregate_arguments_matches_committed_v_golden() {
+        let generated = generate_v("spec_aggregate_arguments.inf", "spec_aggregate_arguments");
+        let golden_path = aggregate_arguments_golden_path();
+        let golden = std::fs::read_to_string(&golden_path).unwrap_or_else(|e| {
+            panic!(
+                "read {} ({e}); regenerate with \
+                 `cargo test -p inference-tests regenerate_aggregate_arguments_v -- --ignored`",
+                golden_path.display()
+            )
+        });
+        assert_eq!(
+            generated,
+            golden,
+            "proof-mode `.v` for spec_aggregate_arguments.inf drifted from the committed golden \
+             {}; if the emitter change was intentional, regenerate with \
+             `cargo test -p inference-tests regenerate_aggregate_arguments_v -- --ignored`",
+            golden_path.display()
+        );
+
+        // An application names its function by position, and `coqc` would accept
+        // any position whose function has the right arity.
+        let functions = golden
+            .split_once("mod_funcs :=")
+            .and_then(|(_, rest)| rest.split_once("nil;"))
+            .map(|(list, _)| list.split("::").map(str::trim).collect::<Vec<_>>())
+            .expect("the module record lists its functions");
+        let position = |name: &str| {
+            functions
+                .iter()
+                .position(|function| *function == name)
+                .unwrap_or_else(|| panic!("no `{name}` among {functions:?}"))
+        };
+        for (hspec, applied, arguments) in [
+            ("Heads_hspec1", "older_result", "(T_local 0%N) :: (T_local 1%N) :: (T_local 0%N)"),
+            (
+                "Heads_hspec2",
+                "Head_same_result",
+                "(T_local 0%N) :: (T_local 1%N) :: (T_local 0%N) :: (T_local 1%N)",
+            ),
+            (
+                "Heads_hspec3",
+                "older_result",
+                "(T_const (Vi64 10)) :: (T_const (Vi32 3)) :: (T_local 0%N)",
+            ),
+            (
+                "Readings_hspec1",
+                "usable_result",
+                "(T_local 3%N) :: (T_local 0%N) :: (T_local 1%N) :: (T_local 2%N)",
+            ),
+            (
+                "Readings_hspec2",
+                "usable_result",
+                "(T_const (Vi32 0)) :: (T_const (Vi32 200)) :: (T_const (Vi32 (-7))) :: \
+                 (T_const (Vi32 1))",
+            ),
+            (
+                "Readings_hspec4",
+                "older_result",
+                "(T_const (Vi64 1)) :: (T_const (Vi32 0)) :: (T_const (Vi64 2))",
+            ),
+            ("Levels_hspec1", "largest_result", "(T_local 0%N) :: (T_local 1%N) :: (T_local 2%N)"),
+            ("Levels_hspec2", "largest_result", "(T_local 1%N) :: (T_local 2%N) :: (T_local 3%N)"),
+            (
+                "Levels_hspec3",
+                "largest_result",
+                "(T_const (Vi32 4)) :: (T_const (Vi32 9)) :: (T_const (Vi32 5))",
+            ),
+            ("Levels_hspec4", "width_result", "(T_local 0%N) :: (T_local 1%N)"),
+        ] {
+            let head = format!("Definition spec_aggregate_arguments__{hspec} : hassert :=");
+            let (_, body) = golden.split_once(&head).unwrap_or_else(|| panic!("no {hspec}"));
+            let body = body.split_once("\nDefinition").map_or(body, |(body, _)| body);
+            let application = format!("(T_app {} ({arguments} :: nil))", position(applied));
+            assert!(body.contains(&application), "{hspec} must hold {application}:\n{body}");
+        }
+        let first_adapter = position("older_result");
+        for (_, rest) in golden.match_indices("T_app ").map(|(at, head)| golden.split_at(at + head.len())) {
+            let index: usize = rest
+                .split(' ')
+                .next()
+                .and_then(|index| index.parse().ok())
+                .expect("an application names a position");
+            assert!(index >= first_adapter, "function {index} takes an address");
+        }
+    }
+
     /// Committed `.v` golden for the repeated-array-literal fixture. Regenerate
     /// with the `#[ignore]`d [`regenerate::regenerate_array_repeat_v`] after an
     /// intentional emitter change.
@@ -5890,7 +5992,8 @@ End Host.
     #[cfg(test)]
     mod regenerate {
         use super::{
-            aggregate_values_golden_path, array_repeat_golden_path, bounded_iteration_golden_path,
+            aggregate_arguments_golden_path, aggregate_values_golden_path,
+            array_repeat_golden_path, bounded_iteration_golden_path,
             bounded_prime_golden_path, bounds_realization_golden_path, exists_spec_golden_path,
             false_certificate_golden_path, generate_v, linked_corpus_entry_v,
             linked_extern_golden_path, literal_ctx_golden_path, module_consts_golden_path,
@@ -5968,6 +6071,13 @@ End Host.
         fn regenerate_unique_spec_v() {
             let v = generate_v("rocq_unique_spec.inf", "rocq_unique_spec");
             write_golden(&v, &unique_spec_golden_path());
+        }
+
+        #[test]
+        #[ignore]
+        fn regenerate_aggregate_arguments_v() {
+            let v = generate_v("spec_aggregate_arguments.inf", "spec_aggregate_arguments");
+            write_golden(&v, &aggregate_arguments_golden_path());
         }
 
         #[test]

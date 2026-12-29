@@ -225,6 +225,49 @@ fn a_derived_argument_is_bounded_only_when_the_variable_inside_it_is() {
     );
 }
 
+/// A guarded callee is found behind the adapter an obligation applies it through,
+/// in a term and in a statement alike, and its arguments need a bound like any
+/// other's.
+#[test]
+fn an_adapter_of_a_guarded_callee_needs_bounded_arguments_too() {
+    let ends = vec![HTerm::Local(0), HTerm::Local(1)];
+    let nonzero = |term| HAssert::Not(Box::new(HAssert::TermEq(term, HTerm::Const(HConst::I32(0)))));
+    let bounds = HAssert::And(
+        Box::new(nonzero(HTerm::Relop(
+            HNumType::I32,
+            HRelop::GeS,
+            Box::new(HTerm::Local(0)),
+            Box::new(HTerm::Const(HConst::I32(0))),
+        ))),
+        Box::new(nonzero(HTerm::Relop(
+            HNumType::I32,
+            HRelop::LeS,
+            Box::new(HTerm::Local(0)),
+            Box::new(HTerm::Local(1)),
+        ))),
+    );
+    for applies in [
+        nonzero(HTerm::App(HFnRef("width$result".to_string()), ends.clone())),
+        HAssert::AppOk(HFnRef("width$call".to_string()), ends.clone()),
+    ] {
+        let entry = |hassert| {
+            HSpecEntry::new(HFnRef("claim".to_string()), hassert, SpecKind::Forall)
+        };
+        let guarded = ["width".to_string()];
+        let unbounded = entry(applies.clone());
+        let found = universal_applications("Ends", &unbounded, &guarded);
+        assert_eq!(found.len(), 1, "{applies:?}");
+        assert_eq!(found[0].callee, "width");
+        assert_eq!(unbounded_variables(&found[0], &unbounded.hassert), ends);
+
+        let bounded = entry(HAssert::Imp(Box::new(bounds.clone()), Box::new(applies)));
+        let found = universal_applications("Ends", &bounded, &guarded);
+        assert_eq!(found.len(), 1);
+        assert_eq!(unbounded_variables(&found[0], &bounded.hassert), []);
+        assert!(universal_applications("Ends", &bounded, &["wid".to_string()]).is_empty());
+    }
+}
+
 /// The variables an application hands its callee that no antecedent of the
 /// obligation constrains.
 fn unbounded_variables(application: &Application, obligation: &HAssert) -> Vec<HTerm> {
@@ -248,32 +291,44 @@ fn universal_applications(spec: &str, entry: &HSpecEntry, guarded: &[String]) ->
     }
     let mut found = Vec::new();
     walk_assert(&entry.hassert, &mut |assertion| {
-        if let HAssert::AppOk(callee, args) = assertion
-            && guarded.contains(&callee.0)
+        if let HAssert::AppOk(applied, args) = assertion
+            && let callee = callee_behind(&applied.0)
+            && guarded.iter().any(|name| name == callee)
         {
             found.push(Application {
                 spec: spec.to_string(),
                 obligation: entry.fn_symbol.0.clone(),
-                callee: callee.0.clone(),
+                callee: callee.to_string(),
                 variables: variables_in(args),
             });
         }
     });
     walk_assert(&entry.hassert, &mut |assertion| {
         walk_assert_terms(assertion, &mut |term| {
-            if let HTerm::App(callee, args) = term
-                && guarded.contains(&callee.0)
+            if let HTerm::App(applied, args) = term
+                && let callee = callee_behind(&applied.0)
+                && guarded.iter().any(|name| name == callee)
             {
                 found.push(Application {
                     spec: spec.to_string(),
                     obligation: entry.fn_symbol.0.clone(),
-                    callee: callee.0.clone(),
+                    callee: callee.to_string(),
                     variables: variables_in(args),
                 });
             }
         });
     });
     found
+}
+
+/// The function of the program an applied symbol runs: the symbol itself, or for a
+/// scalar adapter, `width$result`, the function it calls.
+///
+/// An adapter does no arithmetic of its own, so it is on no guarded-function list,
+/// and it traps exactly when its callee does. No function of a program has a `$`
+/// in its name.
+fn callee_behind(applied: &str) -> &str {
+    applied.split('$').next().unwrap_or(applied)
 }
 
 /// Every variable the argument terms are built from, at any depth.

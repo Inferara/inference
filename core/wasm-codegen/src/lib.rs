@@ -1403,10 +1403,13 @@ fn traverse_t_ast_with_compiler(
     compiler.append_wide_routines();
 
     // Proof-mode only: derive each spec function's `hassert` obligation. This
-    // runs after every body is compiled so the WASM bytes are already settled;
-    // the pass reads the AST, type information, and the buckets, never the
-    // compiler's output, so proof-mode bytes are unchanged. In compile mode the
-    // spec buckets are empty, so the obligation map is empty.
+    // runs after every body is compiled, but does not read what was compiled:
+    // the pass reads the AST, type information, and the buckets. What it can add
+    // to the module is a scalar adapter for each function an obligation applies
+    // to a struct or an array. Those come after every function already there and
+    // move none of them, so a program whose obligations need no adapter gets the
+    // bytes it would get without its obligations. In compile mode the spec
+    // buckets are empty, so there is neither an obligation nor an adapter.
     //
     // The obligation is a required proof-mode deliverable: a spec function that
     // cannot be translated (a `P0xx` diagnostic) fails code generation rather
@@ -1434,10 +1437,19 @@ fn traverse_t_ast_with_compiler(
         // obligation applies. The obligations have to exist first: the section
         // is only a namespace to the extent something resolves a name through
         // it, so the applied set is half of the question and is settled here.
-        // Nothing is written yet — the caller writes the artifact only once this
+        // It comes before the adapters are built, because an adapter is named
+        // after its callee: two callees with one symbol would give two adapters
+        // one name. Nothing is written yet — the caller writes the artifact only once this
         // function returns — so rejecting this late still leaves no stale
         // `.wasm` behind.
-        check_name_section_symbols(arena, &buckets, &translation.hspecs)?;
+        let applied = applied_obligation_symbols(&translation.hspecs);
+        let wrapped = translation
+            .adapters
+            .applied(&applied)
+            .map(|(callee, _, _)| callee.name_section_symbol());
+        let named = applied.iter().cloned().chain(wrapped).collect();
+        check_name_section_symbols(arena, &buckets, &named)?;
+        compiler.append_spec_adapters(typed_context, &translation.adapters, &applied)?;
         Ok(translation.hspecs)
     } else {
         Ok(HSpecMap::default())
@@ -1526,7 +1538,8 @@ fn check_spec_name_collisions(specs: &[VisitedSpec]) -> Result<(), CodegenError>
 }
 
 /// Rejects a program two of whose own functions render one `name`-section
-/// symbol *and* whose obligations apply that symbol.
+/// symbol *and* whose obligations apply that symbol, or apply a scalar adapter
+/// named after it. `named` holds every symbol of either kind.
 ///
 /// The symbol is [`FnKey::name_section_symbol`], the same rendering code
 /// generation writes, computed here from the same buckets body compilation
@@ -1554,10 +1567,9 @@ fn check_spec_name_collisions(specs: &[VisitedSpec]) -> Result<(), CodegenError>
 fn check_name_section_symbols(
     arena: &AstArena,
     buckets: &EmittableFunctions,
-    hspecs: &HSpecMap,
+    named: &FxHashSet<String>,
 ) -> Result<(), CodegenError> {
-    let applied = applied_obligation_symbols(hspecs);
-    if applied.is_empty() {
+    if named.is_empty() {
         return Ok(());
     }
 
@@ -1565,7 +1577,7 @@ fn check_name_section_symbols(
     for source in symbol_sources(arena, buckets) {
         let symbol = source.symbol();
         if let Some(previous) = seen.get(&symbol)
-            && applied.contains(&symbol)
+            && named.contains(&symbol)
         {
             // Ordered so the message does not depend on which file was walked
             // first.
@@ -4145,6 +4157,39 @@ mod name_section_symbol_tests {
             CompilationMode::Proof,
         )
         .expect("a shared symbol no obligation applies is not a proof-mode error");
+    }
+
+    /// An obligation may apply a colliding function without naming its symbol: a
+    /// call that takes a struct applies `lib.helper$result`, an adapter named
+    /// after the function it calls. The shared symbol is still what is reported,
+    /// because it is the program's own functions that have to be renamed.
+    #[test]
+    fn a_collision_behind_an_adapter_is_refused_in_proof_mode() {
+        let lib = r"
+            struct Pair { a: i32; b: i32; }
+            fn helper(p: Pair) -> i32 { return p.a; }
+            fn log(p: Pair) { let a: i32 = p.a; }
+            spec LibSpec {
+                fn claim() forall { let p: Pair = @; assert(CALL == p.a); }
+            }
+        ";
+        let files = |call: &str| lib.replace("CALL", call);
+        let err = compile(
+            &[(&[], ENTRY), (&["lib"], &files("helper(p)"))],
+            CompilationMode::Proof,
+        )
+        .expect_err("two functions behind one adapter name must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("recorded as `lib.helper` in the verification artifact")
+                && msg.contains("method 'helper' on struct 'lib'")
+                && msg.contains("function 'helper' in file 'lib'"),
+            "{msg}"
+        );
+
+        // The same two functions, with nothing applying either.
+        compile(&[(&[], ENTRY), (&["lib"], &files("p.a"))], CompilationMode::Proof)
+            .expect("a shared symbol no obligation reaches is not a proof-mode error");
     }
 
     /// A program with no specification at all — the shape a collision cannot

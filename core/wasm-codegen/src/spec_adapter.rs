@@ -52,7 +52,6 @@ use crate::memory;
 use crate::wide;
 
 /// A finished adapter, ready to be appended to the module.
-#[cfg_attr(not(test), expect(dead_code, reason = "no module carries an adapter yet"))]
 pub(crate) struct AdapterFunction {
     /// The function type's parameters: one per leaf of an aggregate argument, two
     /// for a 128-bit integer, one for any other scalar.
@@ -61,8 +60,6 @@ pub(crate) struct AdapterFunction {
     pub(crate) results: Vec<ValType>,
     /// The locals and the instructions.
     pub(crate) body: Function,
-    /// The bytes of stack the adapter takes for itself.
-    pub(crate) frame_size: u32,
     /// What each parameter stands for in the source: `h.whole`, `a.2`, `n.lo`.
     pub(crate) param_names: Vec<String>,
 }
@@ -295,7 +292,6 @@ impl Arguments {
 ///
 /// When the callee takes a receiver, or `word` is not one its result has. The
 /// translation refuses such a call, so either is a bug of the compiler.
-#[cfg_attr(not(test), expect(dead_code, reason = "no module carries an adapter yet"))]
 pub(crate) fn build(
     ctx: &TypedContext,
     callee_def: DefId,
@@ -375,7 +371,6 @@ pub(crate) fn build(
         params,
         results,
         body,
-        frame_size,
         param_names,
     })
 }
@@ -400,8 +395,9 @@ fn emit_argument(body: &mut Function, frame_ptr: u32, argument: &Argument) {
     }
 }
 
-/// Whether the callee takes a value of type `kind` by address.
-fn is_aggregate(kind: &TypeInfoKind, ctx: &TypedContext, module_path: &[String]) -> bool {
+/// Whether a function written in the file `module_path` takes a value of type
+/// `kind`, as the type of its parameter spells it, by address.
+pub(crate) fn is_aggregate(kind: &TypeInfoKind, ctx: &TypedContext, module_path: &[String]) -> bool {
     matches!(kind, TypeInfoKind::Array(..))
         || memory::resolve_struct_with_defining_path(kind, ctx, module_path).is_some()
 }
@@ -520,6 +516,15 @@ mod tests {
     }
 
     impl Built {
+        /// The bytes of stack the adapter takes, as its first subtraction spells
+        /// them.
+        fn frame_size(&self) -> u32 {
+            self.wat()[3]
+                .strip_prefix("i32.const ")
+                .and_then(|size| size.parse().ok())
+                .expect("the body starts by taking its frame")
+        }
+
         /// The adapter's text, one instruction a line and without indentation, in
         /// a module an upstream validator accepts. The callee is imported there at
         /// the type code generation gives it, so an argument list that does not fit
@@ -657,7 +662,7 @@ mod tests {
                i32.add
                global.set 0",
         );
-        assert_eq!(built.adapter.frame_size, 32);
+        assert_eq!(built.frame_size(), 32);
         assert_eq!(built.adapter.param_names, ["h.whole", "h.rem", "active", "bump"]);
     }
 
@@ -883,7 +888,7 @@ mod tests {
     #[track_caller]
     fn assert_frame(source: &str, word: AdapterWord, frame_size: u32, slots: &[u32]) {
         let built = adapter(source, "f", word);
-        assert_eq!(built.adapter.frame_size, frame_size, "{source}");
+        assert_eq!(built.frame_size(), frame_size, "{source}");
         let wat = built.wat();
         let call = wat.iter().position(|line| line == "call 1").expect("the call");
         let addresses: Vec<u32> = wat[6..call]
@@ -947,7 +952,7 @@ mod tests {
         )]);
         let word = AdapterWord::Result;
         assert_eq!(
-            build_with_stack(&ctx, "f", word, 48).expect("48 bytes fit").adapter.frame_size,
+            build_with_stack(&ctx, "f", word, 48).expect("48 bytes fit").frame_size(),
             48
         );
         let Err(error) = build_with_stack(&ctx, "f", word, 32) else {
@@ -1026,7 +1031,7 @@ mod tests {
             AdapterWord::ResultWord(1),
         );
         assert_eq!(built.adapter.param_names, ["p.a", "p.b"]);
-        assert_eq!(built.adapter.frame_size, 16);
+        assert_eq!(built.frame_size(), 16);
         assert!(built.wat().contains(&"i32.load offset=4".to_string()));
     }
 
