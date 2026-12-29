@@ -490,31 +490,65 @@ impl Env {
 }
 
 /// How many nodes one specification function's obligation may hold —
-/// [`PCode::P022`] past it.
+/// [`PCode::P023`] past it.
 ///
 /// A node is one [`HAssert`] or [`HTerm`] constructor, as
 /// [`HAssert::node_count`] counts them; a 128-bit operand counts by the terms
-/// it holds. Two numbers are held to the budget. The nodes the translation
-/// *copies* are counted as it goes ([`SpecFnTranslator::charge_nodes`]), because
-/// a chain of `let`s that each read the one before twice doubles at every step
-/// and has to be refused before its last copies are made. The finished
-/// obligation is counted once at the end, which adds what the source wrote out
-/// itself.
+/// it holds. Three numbers are bounded, and this constant sets all three.
 ///
-/// Copies are the larger number only where a copied term is then dropped or
-/// copied again. A chain of `n` `let`s that each read the one before *once*,
-/// adding `k` nodes, copies about `k * n^2 / 2` nodes on the way to an
-/// obligation of `k * n`. At four nodes a step that is 180 steps, and the
-/// encoder's `inference_hassert::MAX_TREE_DEPTH` ends most such chains sooner.
+/// - **One copy.** A term about to be written a second time is measured first
+///   ([`SpecFnTranslator::charge_nodes`]) and refused if it is larger than the
+///   budget: kept, it alone would be an obligation over the budget. This is the
+///   bound that ends a chain of `let`s that each read the one before twice.
+///   Such a chain doubles at every step and has to be refused before its last
+///   copies are made, and it is: the first value larger than the budget is
+///   built from copies that fit, and is never read.
+/// - **The finished obligation.** It is counted once at the end, which adds
+///   what the source wrote out itself.
+/// - **All the copies together.** A copy made for a `let` that only another
+///   `let` reads costs its memory and time without reaching the obligation, so
+///   the copies are also added up, against [`SPEC_FN_COPY_FACTOR`] times the
+///   budget. That bound is on the work of the translation, not on the size of
+///   its result, and its diagnostic says so.
+///
+/// The third is kept apart from the first two because the sum of the copies
+/// says little about the obligation. A chain of `n` `let`s that each read the
+/// one before *once*, adding `k` nodes, copies about `k * n^2 / 2` nodes on the
+/// way to an obligation of `k * n`: sixty-four steps of thirty-two nodes copy
+/// more than the budget for an obligation of some two thousand. Held to the
+/// budget itself, that sum would refuse an obligation a thirtieth of the size
+/// the diagnostic names.
 ///
 /// The value is a margin over a measurement, not a limit of the encoding. Over
 /// everything the test suite translates, the largest obligation is 3999 nodes —
 /// a 200-value `unique` block built to overrun the encoder's depth cap — the
 /// largest one that is emitted 1293, and the largest in a `.inf` fixture 321.
-/// 65536 is the first power of two sixteen times above the first of those. It
-/// cuts a doubling chain at its fourteenth step, at a few megabytes of memory
-/// and about 0.4 MB of emitted `.v`.
+/// 65536 is the first power of two sixteen times above the first of those.
+///
+/// A doubling chain `let v1 = v0 ^ v0; let v2 = v1 ^ v1; …` is `2^(n+1) - 1`
+/// nodes at its step `n`. Fourteen steps are the longest that translate, to
+/// an obligation of 32775 nodes and about 0.8 MB of emitted `.v`. The fifteenth
+/// value still fits as one copy and puts the finished obligation over the
+/// budget; the sixteenth is built from two copies that fit, at 131071 nodes,
+/// and the first read of it is refused. A chain of any length ends there, at
+/// some fifteen megabytes of memory.
 pub(crate) const SPEC_FN_MAX_OBLIGATION_NODES: usize = 1 << 16;
+
+/// How many times the node budget the copies of one specification function may
+/// add up to — [`PCode::P023`] past it, in a wording of its own.
+///
+/// The product bounds the memory and time one function's translation takes:
+/// 1048576 copied nodes under [`SPEC_FN_MAX_OBLIGATION_NODES`], on top of the
+/// terms the source spells out, which are as long as the source. A function
+/// that reaches it was measured at some seventy megabytes and half a second in
+/// an unoptimised build.
+///
+/// Sixteen leaves room for the specifications that copy much and keep little.
+/// A chain of `let`s that each read the one before once is the plainest of
+/// them, and the encoder's `inference_hassert::MAX_TREE_DEPTH` ends one after
+/// some 250 steps, each step being at least a level deeper. A chain that long
+/// copies under the limit while a step adds thirty-two nodes or fewer.
+pub(crate) const SPEC_FN_COPY_FACTOR: usize = 16;
 
 /// Cumulative cap on the quantified scalar leaves one specification function
 /// may introduce, shared by every aggregate introduction (compound `@`s,
@@ -602,6 +636,10 @@ impl AggValue {
         }
     }
 }
+
+/// A step of a chain over a module constant was rejected, and its diagnostic is
+/// recorded.
+struct ConstStepRejected;
 
 /// One step of an access chain, carrying the access expression it was written
 /// as so a rejection points at the step the author can change.
@@ -1010,13 +1048,15 @@ pub(super) struct SpecFnTranslator<'a> {
     /// Where that name is written, for the one diagnostic that is about the
     /// function as a whole rather than an expression in it.
     fn_location: Location,
-    /// How many nodes the function's obligation may hold.
+    /// How many nodes the function's obligation may hold, and how many one
+    /// copy may. [`Self::copy_budget`] is derived from it.
     node_budget: usize,
-    /// Nodes this function's translation has copied so far; see
-    /// [`Self::charge_nodes`].
+    /// Nodes this function's translation has copied so far, whether or not the
+    /// obligation keeps them; see [`Self::charge_nodes`].
     nodes_copied: usize,
-    /// Set once the obligation has passed `node_budget` and [`PCode::P022`] is
-    /// recorded. Nothing is copied and no statement is translated from then on.
+    /// Set once any of the three bounds of [`SPEC_FN_MAX_OBLIGATION_NODES`] is
+    /// passed and [`PCode::P023`] is recorded. Nothing is copied and no
+    /// statement is translated from then on.
     oversized: bool,
     /// What a `let … = @;` is bound to when a `unique` block has already
     /// decided it, keyed by the `@` expression. A `unique` block reads its body
@@ -1079,11 +1119,24 @@ impl<'a> SpecFnTranslator<'a> {
         }
     }
 
-    /// Replaces the budget of [`SPEC_FN_MAX_OBLIGATION_NODES`] nodes.
+    /// Replaces the budget of [`SPEC_FN_MAX_OBLIGATION_NODES`] nodes. The limit
+    /// on the copies together follows it, at [`SPEC_FN_COPY_FACTOR`] times
+    /// `nodes`.
     #[must_use = "returns the translator with the new budget"]
     pub(super) fn with_node_budget(mut self, nodes: usize) -> Self {
         self.node_budget = nodes;
         self
+    }
+
+    /// How many nodes the function's translation may copy in all.
+    fn copy_budget(&self) -> usize {
+        self.node_budget.saturating_mul(SPEC_FN_COPY_FACTOR)
+    }
+
+    /// The nodes the translation has copied so far.
+    #[cfg(test)]
+    pub(super) fn nodes_copied(&self) -> usize {
+        self.nodes_copied
     }
 
     /// Removes and returns the diagnostics gathered so far.
@@ -1175,7 +1228,7 @@ impl<'a> SpecFnTranslator<'a> {
         // The charges bound what was copied; what the source spells out once
         // counts toward the obligation too.
         if raw.node_count() > self.node_budget {
-            self.refuse_oversized();
+            self.refuse_oversized(Oversized::Obligation);
         }
         if self.oversized {
             return HAssert::True;
@@ -1432,7 +1485,8 @@ impl<'a> SpecFnTranslator<'a> {
                 else_block,
             } => {
                 let (condition, then_block, else_block) = (*condition, *then_block, *else_block);
-                let guarded = self.t_if(condition, then_block, else_block, mode);
+                let location = self.arena[stmt_id].location;
+                let guarded = self.t_if(location, condition, then_block, else_block, mode);
                 self.t_structural(guarded, rest, mode)
             }
             Stmt::Block(block_id) => {
@@ -1978,8 +2032,13 @@ impl<'a> SpecFnTranslator<'a> {
     /// introduces are committed around the whole contribution rather than per
     /// arm. They stay inside what the caller's drain makes the consequent, which
     /// is why the guards need no draining here.
+    ///
+    /// An existential `if` whose arms both contribute nothing is refused
+    /// ([`PCode::P022`]): its disjunction would state only that the condition
+    /// has a value.
     fn t_if(
         &mut self,
+        location: Location,
         condition: ExprId,
         then_block: BlockId,
         else_block: Option<BlockId>,
@@ -2006,9 +2065,23 @@ impl<'a> SpecFnTranslator<'a> {
             // enclosing mode so a reachability branch keeps reading its choice
             // parameters.
             Mode::Exist | Mode::Reach => {
+                let reported = s.diags.len();
                 let then_h = s.arm(then_block, mode);
-                if let Some(else_id) = else_block {
-                    let else_h = s.arm(else_id, mode);
+                let else_h = else_block.map(|else_id| s.arm(else_id, mode));
+                // An arm folds to `⊤` after a refusal too. One raised inside
+                // it, a nested `P022` included, drops the construct it was
+                // raised in; one raised earlier binds a name that reads as
+                // `⊤` wherever a later `assert` compares it. Either way that
+                // diagnostic is the one to report, not this.
+                if then_h == HAssert::True
+                    && else_h.as_ref().is_none_or(|h| *h == HAssert::True)
+                    && s.antecedent == 0
+                    && s.diags.len() == reported
+                    && s.diags.iter().all(|d| d.code() == PCode::P022)
+                {
+                    s.refuse_claimless_existential_if(location);
+                }
+                if let Some(else_h) = else_h {
                     HAssert::or(
                         HAssert::and(HAssert::nz(s.repeat_term(&cond)), then_h),
                         HAssert::and(HAssert::eqz(cond), else_h),
@@ -3676,17 +3749,16 @@ impl<'a> SpecFnTranslator<'a> {
         mode: Mode,
     ) -> Option<AdaptedCall> {
         let name = self.call_display_name(function);
-        let (terms, classes) = self.flat_arg_terms(&name, args, params, mode)?;
-        if terms.len() > MAX_WASM_PARAMS {
+        let (terms, classes, flattened) = self.flat_arg_terms(&name, args, params, mode)?;
+        if flattened > MAX_WASM_PARAMS {
             self.error(
                 PCode::P005,
                 self.arena[function].location,
                 format!(
                     "call to `{name}` cannot be used in a specification: an obligation passes a \
                      struct or array one scalar at a time and a 128-bit integer as two, which \
-                     makes {} arguments here, and a function takes at most {MAX_WASM_PARAMS}; \
-                     pass fewer or smaller aggregates",
-                    terms.len()
+                     makes {flattened} arguments here, and a function takes at most \
+                     {MAX_WASM_PARAMS}; pass fewer or smaller aggregates"
                 ),
             );
             return None;
@@ -3787,24 +3859,32 @@ impl<'a> SpecFnTranslator<'a> {
 
     /// The arguments of a call as an adapter of its callee takes them: a struct or
     /// an array leaf by leaf, any other argument as [`Self::arg_terms`] passes it,
-    /// each term with its class. `None` when an argument is refused; every one is
-    /// translated first, so each reports its own mistake.
+    /// each term with its class, and the number of arguments the call flattens
+    /// to. `None` when an argument is refused; every one is translated first, so
+    /// each reports its own mistake.
     ///
     /// The leaves are not counted against the leaf budget: they become arguments
-    /// side by side, not levels of the obligation, and the value they are read
-    /// from was counted where it was introduced. They are charged to the size
-    /// budget like any other read of a name: an aggregate passed twice is there
-    /// twice.
+    /// side by side, not levels of the obligation. A value that was introduced —
+    /// drawn, bound or written as a literal — was counted there. A module
+    /// constant has no introduction, so one passed whole, or a part of one
+    /// reached by constant steps, is read off its computed value and costs
+    /// nothing. Every leaf is charged to the size budget like any other read of
+    /// a name: an aggregate passed twice is there twice.
+    ///
+    /// The count is larger than the number of terms only when it is past
+    /// [`MAX_WASM_PARAMS`]: a constant that would take the call past that limit
+    /// is counted and not expanded, and the caller refuses the call.
     fn flat_arg_terms(
         &mut self,
         name: &str,
         args: &[(Option<IdentId>, ExprId)],
         params: &[Option<TypeInfo>],
         mode: Mode,
-    ) -> Option<(Vec<HTerm>, Vec<HNumType>)> {
+    ) -> Option<(Vec<HTerm>, Vec<HNumType>, usize)> {
         debug_assert_eq!(args.len(), params.len(), "the type checker matches arguments");
         let mut terms = Vec::new();
         let mut classes = Vec::new();
+        let mut unexpanded = 0usize;
         let mut complete = true;
         for (&(_, arg), param) in args.iter().zip(params) {
             let Some(ty) = param else {
@@ -3849,11 +3929,50 @@ impl<'a> SpecFnTranslator<'a> {
                 complete = false;
                 continue;
             }
-            let value = self.agg_value(arg, mode);
-            complete &= self.collect_leaves(value, &mut terms);
+            match self.const_argument(arg) {
+                Err(ConstStepRejected) => {
+                    complete = false;
+                    continue;
+                }
+                Ok(Some(value)) => {
+                    let leaves = const_leaf_count(value) as usize;
+                    if terms.len().saturating_add(unexpanded).saturating_add(leaves)
+                        > MAX_WASM_PARAMS
+                    {
+                        unexpanded = unexpanded.saturating_add(leaves);
+                        continue;
+                    }
+                    let value = const_agg_value(value);
+                    complete &= self.collect_leaves(value, &mut terms);
+                }
+                Ok(None) => {
+                    let value = self.agg_value(arg, mode);
+                    complete &= self.collect_leaves(value, &mut terms);
+                }
+            }
             shape.leaf_classes(&mut classes);
         }
-        complete.then_some((terms, classes))
+        let flattened = terms.len().saturating_add(unexpanded);
+        complete.then_some((terms, classes, flattened))
+    }
+
+    /// The computed value of an argument that is a module constant, or a part
+    /// of one that constant steps alone reach, such as `GRID[1].xs`. `Ok(None)`
+    /// for any other argument, a constant read at a non-constant index
+    /// included: that read is a case split over the elements, which
+    /// [`Self::access_chain`] builds and counts.
+    fn const_argument(
+        &mut self,
+        arg: ExprId,
+    ) -> Result<Option<&'a ConstValue>, ConstStepRejected> {
+        let (base, steps) = self.split_access_chain(arg);
+        let Some(value) = self.module_const(base) else {
+            return Ok(None);
+        };
+        let (value, _, taken) = self
+            .walk_const_steps(base, value, &steps)
+            .ok_or(ConstStepRejected)?;
+        Ok((taken == steps.len()).then_some(value))
     }
 
     /// Translates the arguments of a call that applies its callee directly.
@@ -4495,6 +4614,25 @@ impl<'a> SpecFnTranslator<'a> {
         let _ = self.prebind_values(&scan.witnesses, 0, true);
         for (draw, prebound) in scan.rejected {
             self.prebound.insert(draw, prebound);
+        }
+    }
+
+    /// An existential `if` neither branch of which asserts anything. A `unique`
+    /// block is translated once per statement of its claim, so the same `if`
+    /// can arrive here twice and is reported once.
+    fn refuse_claimless_existential_if(&mut self, location: Location) {
+        let diagnostic = HassertDiagnostic::new(
+            PCode::P022,
+            location,
+            self.module_path.to_vec(),
+            "this `if` is read existentially and neither of its branches asserts anything, so \
+             all it states is that its condition has a value — which a proof discharges without \
+             reading the program whenever the condition cannot fail to have one; assert the \
+             property in the branch it holds on, or remove the `if`"
+                .to_string(),
+        );
+        if !self.diags.contains(&diagnostic) {
+            self.diags.push(diagnostic);
         }
     }
 
@@ -5834,6 +5972,9 @@ impl<'a> SpecFnTranslator<'a> {
         class: HNumType,
         candidates: &[&AggValue],
     ) -> AggValue {
+        if self.refuse_partial_element_in_antecedent(chain, candidates) {
+            return AggValue::Sentinel;
+        }
         // The definition spells the index once in its range bound and once per
         // case; only the first of those is the index as it was written.
         if !self.charge_nodes(index.node_count().saturating_mul(candidates.len())) {
@@ -5883,6 +6024,48 @@ impl<'a> SpecFnTranslator<'a> {
             HAssert::and(range, conjoin(cases))
         });
         AggValue::Scalar(element)
+    }
+
+    /// Refuses, with [`PCode::P002`], an element about to be pinned inside a
+    /// universal `assume` when one of the elements it could be can fail to
+    /// denote, and returns whether it did.
+    ///
+    /// The pinned element is a group `∃v. (def ∧ rest)` whose definition names
+    /// every candidate, and inside an antecedent that group sits in negative
+    /// position: the hazard [`Self::refuse_partial_wide_in_antecedent`]
+    /// describes. Where a candidate does not denote — it applies a function that
+    /// traps, or divides by zero — a `rest` false of every witness refutes the
+    /// group, and the assumption excludes that input instead of leaving the
+    /// claim undefined there. A constant index is immune, because the one
+    /// element it reads stays inside the atom that reads it; so are elements
+    /// that always denote, such as those of a drawn array, which give the
+    /// definition exactly one witness for every input.
+    fn refuse_partial_element_in_antecedent(
+        &mut self,
+        chain: ExprId,
+        candidates: &[&AggValue],
+    ) -> bool {
+        if self.antecedent == 0 {
+            return false;
+        }
+        let partial = candidates.iter().any(|candidate| match candidate {
+            AggValue::Scalar(term) => term_may_fail(term),
+            AggValue::Wide(operand) => operand_may_fail(operand),
+            AggValue::Array(_) | AggValue::Struct(_) | AggValue::Sentinel => false,
+        });
+        if !partial {
+            return false;
+        }
+        let ty = self
+            .ctx
+            .get_node_typeinfo(node_expr(chain))
+            .map_or_else(|| "T".to_string(), |info| info.to_string());
+        self.error(
+            PCode::P002,
+            self.arena[chain].location,
+            partial_element_in_antecedent_message(&ty),
+        );
+        true
     }
 
     /// [`Self::symbolic_element`] over 128-bit elements: a fresh witness pair,
@@ -6418,40 +6601,55 @@ impl<'a> SpecFnTranslator<'a> {
         }
     }
 
-    /// Charges `nodes` more nodes to the function's obligation, *before* the
-    /// caller builds them, and returns whether it still fits its budget.
+    /// Charges a copy of `nodes` nodes to the function, *before* the caller
+    /// makes it, and returns whether the copy may be made.
     ///
     /// Every place that writes a term it already has a second time calls this
-    /// first: such copies are the only way an obligation outgrows its source,
-    /// and a doubling chain is only cheap to refuse while its last copies have
-    /// not been made. The caller that gets `false` answers with its usual error
-    /// sentinel. [`PCode::P022`] is recorded by the charge that crosses the
-    /// budget, and only by that one.
+    /// first: such copies are the only way an obligation outgrows its source.
+    /// The caller that gets `false` answers with its usual error sentinel.
     ///
-    /// A copy is charged when it is made, whether or not the obligation keeps
-    /// it, because it costs the same memory either way.
+    /// Two of the bounds of [`SPEC_FN_MAX_OBLIGATION_NODES`] are held here. A
+    /// copy larger than the budget is refused by its size alone, which is what
+    /// makes a doubling chain cheap to refuse: its large copies are never made.
+    /// A copy that fits is added to the copies made so far, and their sum is
+    /// held to [`Self::copy_budget`]. The sum counts a copy when it is made,
+    /// whether or not the obligation keeps it, because it costs the same memory
+    /// and time either way; that is also why it is not held to the budget of
+    /// the obligation, whose size it does not measure.
+    ///
+    /// [`PCode::P023`] is recorded by the charge that passes a bound, and only
+    /// by that one.
     fn charge_nodes(&mut self, nodes: usize) -> bool {
         if self.oversized {
             return false;
         }
-        self.nodes_copied = self.nodes_copied.saturating_add(nodes);
-        if self.nodes_copied > self.node_budget {
-            self.refuse_oversized();
+        if nodes > self.node_budget {
+            self.refuse_oversized(Oversized::Obligation);
+            return false;
         }
-        !self.oversized
+        self.nodes_copied = self.nodes_copied.saturating_add(nodes);
+        if self.nodes_copied > self.copy_budget() {
+            self.refuse_oversized(Oversized::Copies);
+            return false;
+        }
+        true
     }
 
-    /// Records [`PCode::P022`] at the specification function, once.
-    fn refuse_oversized(&mut self) {
+    /// Records [`PCode::P023`] at the specification function, once, in the
+    /// wording of the bound that was passed.
+    fn refuse_oversized(&mut self, bound: Oversized) {
         if self.oversized {
             return;
         }
         self.oversized = true;
-        let message = oversized_obligation_message(&self.fn_name, self.node_budget);
-        self.error(PCode::P022, self.fn_location, message);
+        let message = match bound {
+            Oversized::Obligation => oversized_obligation_message(&self.fn_name, self.node_budget),
+            Oversized::Copies => excessive_copies_message(&self.fn_name, self.copy_budget()),
+        };
+        self.error(PCode::P023, self.fn_location, message);
     }
 
-    /// One more copy of `term`, or the zero sentinel once the budget is spent.
+    /// One more copy of `term`, or the zero sentinel if the copy is refused.
     fn repeat_term(&mut self, term: &HTerm) -> HTerm {
         if self.charge_nodes(term.node_count()) {
             term.clone()
@@ -6460,7 +6658,7 @@ impl<'a> SpecFnTranslator<'a> {
         }
     }
 
-    /// One more copy of `value`, or the sentinel once the budget is spent.
+    /// One more copy of `value`, or the sentinel if the copy is refused.
     fn repeat_value(&mut self, value: &AggValue) -> AggValue {
         if self.charge_nodes(value.node_count()) {
             value.clone()
@@ -7062,6 +7260,20 @@ fn wide_in_antecedent_message(op: &str, number: NumberType, partiality: WidePart
     )
 }
 
+/// The [`PCode::P002`] diagnostic for an element of type `ty` read at a
+/// non-constant index inside a universal `assume`, when one of the elements it
+/// could be can fail to denote.
+fn partial_element_in_antecedent_message(ty: &str) -> String {
+    format!(
+        "an element read at a non-constant index has no encoding inside an assumption when one \
+         of the elements can fail to have a value: the read names the element by a separate \
+         definition over every element it could be, and where one of them has no value — a \
+         call that traps, a division by zero — that definition would rule the input out instead \
+         of leaving the assumption undefined; read the element before the assumption, as in \
+         `let v: {ty} = a[i];`, and state the assumption over `v`"
+    )
+}
+
 /// Whether a term can fail to denote over typed inputs: it divides, or it
 /// applies a function, whose body may trap.
 fn term_may_fail(term: &HTerm) -> bool {
@@ -7094,7 +7306,21 @@ fn operand_may_fail(operand: &HWideOperand) -> bool {
     operand.terms().any(term_may_fail)
 }
 
-/// The [`PCode::P022`] message for the specification function `name`.
+/// Which bound of [`SPEC_FN_MAX_OBLIGATION_NODES`] a specification function
+/// passed. [`PCode::P023`] has a message for each, because what is true of one
+/// is not true of the other.
+#[derive(Clone, Copy)]
+enum Oversized {
+    /// The obligation is over the budget, or one copy is and would put it
+    /// there.
+    Obligation,
+    /// The copies together are over [`SPEC_FN_COPY_FACTOR`] times the budget,
+    /// which says nothing about the size of the obligation.
+    Copies,
+}
+
+/// The [`PCode::P023`] message for the specification function `name` whose
+/// obligation, or one term copied into it, is over `budget` nodes.
 ///
 /// The parentheses around `<expr>` are part of the remedy: `==` binds tighter
 /// than `&`, `|` and `^`, so without them `v == a ^ b` compares `v` with `a`.
@@ -7109,6 +7335,25 @@ fn oversized_obligation_message(name: &str, budget: usize) -> String {
          quantified variable, as in `let v: T = @; assume {{ assert(v == (<expr>)); }}`, where \
          the struct or array a call returns needs a `let` of its own first and is compared by \
          that name, or state the property in several spec functions"
+    )
+}
+
+/// The [`PCode::P023`] message for the specification function `name` whose
+/// translation copies more than `copy_budget` nodes in all.
+///
+/// It does not call the obligation large: a copy made for a `let` that only
+/// another `let` reads is counted, and the obligation may be a fraction of the
+/// copies. The remedy is the one [`oversized_obligation_message`] gives, since
+/// a quantified variable is one node to read whatever it was equated with.
+fn excessive_copies_message(name: &str, copy_budget: usize) -> String {
+    format!(
+        "the translation of `{name}` copies too much: a specification `let` names a term rather \
+         than storing a value, so every read of the name copies the whole term, and the copies \
+         made for this function add up to more than the limit of {copy_budget} variables, \
+         constants, operators, comparisons, conversions, calls and arguments, however small the \
+         obligation they leave; bind the repeated value once with a quantified variable, as in \
+         `let v: T = @; assume {{ assert(v == (<expr>)); }}`, or state the property in several \
+         spec functions"
     )
 }
 
@@ -8360,11 +8605,10 @@ mod tests {
         );
     }
 
-    /// The size budget's counter saturates, refuses once, and stays refused: a
-    /// caller may charge a product it computed without knowing whether the
-    /// budget is already spent.
-    #[test]
-    fn charging_past_the_budget_saturates_and_is_reported_once() {
+    /// Runs `test` on a translator whose budget is `budget` nodes, over a
+    /// program with no specification: for the tests that charge copies
+    /// directly.
+    fn with_charging_translator(budget: usize, test: impl FnOnce(&mut SpecFnTranslator<'_>)) {
         let (ctx, _) = context_with_orphan_literal();
         let buckets = EmittableFunctions::default();
         let callee = CalleeIndex::build(ctx.arena(), &buckets);
@@ -8378,17 +8622,89 @@ mod tests {
             externs,
             &guard_reach,
             ArithMode::DEFAULT,
-        );
-        assert!(translator.charge_nodes(SPEC_FN_MAX_OBLIGATION_NODES));
-        assert!(translator.charge_nodes(0), "exactly the budget still fits");
-        assert!(!translator.charge_nodes(usize::MAX));
-        assert!(!translator.charge_nodes(usize::MAX));
-        assert!(!translator.charge_nodes(0));
-        let term = binop(HNumType::I32, HBinop::Add, zero_sentinel(), zero_sentinel());
-        assert_eq!(translator.repeat_term(&term), zero_sentinel());
-        let diagnostics = translator.take_diagnostics();
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert!(diagnostics[0].to_string().contains("error[P022]"));
+        )
+        .with_node_budget(budget);
+        test(&mut translator);
+    }
+
+    /// One copy may be as large as the budget and no larger. The refusal is
+    /// reported once, as an obligation that is too large, and the function
+    /// stays refused: a caller may charge a product it computed without knowing
+    /// whether an earlier copy was refused already.
+    #[test]
+    fn a_copy_larger_than_the_budget_is_refused_and_reported_once() {
+        with_charging_translator(SPEC_FN_MAX_OBLIGATION_NODES, |translator| {
+            assert!(translator.charge_nodes(SPEC_FN_MAX_OBLIGATION_NODES));
+            assert!(translator.charge_nodes(0));
+            assert!(!translator.charge_nodes(SPEC_FN_MAX_OBLIGATION_NODES + 1));
+            assert_eq!(
+                translator.nodes_copied(),
+                SPEC_FN_MAX_OBLIGATION_NODES,
+                "a refused copy is not made, so it is not counted"
+            );
+            assert!(!translator.charge_nodes(usize::MAX));
+            assert!(!translator.charge_nodes(1));
+            assert!(!translator.charge_nodes(0));
+            let term = binop(HNumType::I32, HBinop::Add, zero_sentinel(), zero_sentinel());
+            assert_eq!(translator.repeat_term(&term), zero_sentinel());
+            let diagnostics = translator.take_diagnostics();
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            let rendered = diagnostics[0].to_string();
+            assert!(rendered.contains("error[P023]"), "{rendered}");
+            assert!(rendered.contains("is too large"), "{rendered}");
+            assert!(rendered.contains("the limit of 65536;"), "{rendered}");
+            assert!(!rendered.contains("copies too much"), "{rendered}");
+        });
+    }
+
+    /// Copies that each fit are added up, and their sum may be
+    /// [`SPEC_FN_COPY_FACTOR`] times the budget and no more. One node past it
+    /// is refused once, as a translation that copies too much, which is not a
+    /// claim about the obligation.
+    #[test]
+    fn copies_past_their_own_limit_are_refused_and_reported_once() {
+        with_charging_translator(SPEC_FN_MAX_OBLIGATION_NODES, |translator| {
+            let limit = SPEC_FN_COPY_FACTOR * SPEC_FN_MAX_OBLIGATION_NODES;
+            assert_eq!(limit, 1_048_576);
+            for copy in 0..SPEC_FN_COPY_FACTOR {
+                assert!(
+                    translator.charge_nodes(SPEC_FN_MAX_OBLIGATION_NODES),
+                    "copy {copy} of a term as large as the budget"
+                );
+            }
+            assert_eq!(translator.nodes_copied(), limit);
+            assert!(translator.charge_nodes(0), "exactly the limit still fits");
+            assert!(!translator.charge_nodes(1));
+            assert!(!translator.charge_nodes(1));
+            assert!(!translator.charge_nodes(0));
+            let term = binop(HNumType::I32, HBinop::Add, zero_sentinel(), zero_sentinel());
+            assert_eq!(translator.repeat_term(&term), zero_sentinel());
+            let diagnostics = translator.take_diagnostics();
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            let rendered = diagnostics[0].to_string();
+            assert!(rendered.contains("error[P023]"), "{rendered}");
+            assert!(rendered.contains("copies too much"), "{rendered}");
+            assert!(rendered.contains("the limit of 1048576 variables"), "{rendered}");
+            assert!(!rendered.contains("is too large"), "{rendered}");
+        });
+    }
+
+    /// The limit on the copies follows a budget set by hand, and a budget at
+    /// the top of `usize` saturates in that limit and in the running sum, and
+    /// refuses nothing.
+    #[test]
+    fn the_copy_limit_follows_the_budget_and_saturates() {
+        with_charging_translator(100, |translator| {
+            assert_eq!(translator.copy_budget(), SPEC_FN_COPY_FACTOR * 100);
+        });
+        with_charging_translator(usize::MAX, |translator| {
+            assert_eq!(translator.copy_budget(), usize::MAX);
+            assert!(translator.charge_nodes(usize::MAX));
+            assert!(translator.charge_nodes(usize::MAX));
+            assert_eq!(translator.nodes_copied(), usize::MAX);
+            let diagnostics = translator.take_diagnostics();
+            assert_eq!(diagnostics.len(), 0, "{diagnostics:?}");
+        });
     }
 
     /// `i8` and `i16` are read at `i32` width, so a value that overflows the

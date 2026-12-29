@@ -317,6 +317,36 @@ index that would produce the bound (**P016**). So the bound is a claim about a t
 translation constructs, reached by a different pass, and it would be emitted identically
 if the guard did not exist.
 
+### In an `assume`, Every Element Must Have a Value
+
+The definition above names every element the index could select. Inside a `forall` body's
+`assume` it stands in an antecedent, a negative position, and there it is only sound when each
+of those elements has a value on every input. An element of a drawn array always has one. An
+element that is a call's result does not where the call traps, and one that divides does not
+where its divisor is zero. At such an input the definition fails, so the assumption would rule
+the input out and the claim would hold there instead of being undefined. That read is refused
+(**P002**). Here `pair` is a function that returns `[i32; 2]`:
+
+```inference
+forall {
+  let n: i32 = @; let m: i32 = @; let i: u32 = @;
+  let p: [i32; 2] = pair(n);
+  assume { assert(p[i] > m); }      // P002: `pair(n)` may trap
+  assert(n > m);
+}
+```
+
+Read the element before the assumption and assume over the name. The definition then stands
+outside the antecedent, and an input on which the call traps leaves the claim undefined:
+
+```inference
+  let v: i32 = p[i];
+  assume { assert(v > m); }
+```
+
+A constant index, `p[0]`, is accepted in an `assume`: it names nothing, and the one element it
+reads stays inside the comparison that reads it.
+
 ### A Signed Index Needs Both Bounds
 
 The emitted range bound is a single **unsigned** comparison, `i <u N`, and no lower bound is
@@ -607,7 +637,7 @@ function.
   So the worst case is existential, at 192 of 256, leaving 64 levels for the
   claim. The executable unrolling's own cap is far larger; the two measure different things
   (instruction count versus obligation nesting depth).
-- **65536 nodes per obligation** (**P022**), where a node is one constructor of the emitted
+- **65536 nodes per obligation** (**P023**), where a node is one constructor of the emitted
   assertion or of a term in it, and a 128-bit operand counts by the terms it holds. A `let`
   in a specification names a term rather than storing a value, so every read of the name is
   one more copy of the term, and a chain of `let`s that each read the one before twice doubles
@@ -619,14 +649,26 @@ function.
   let v3: u64 = v2 ^ v2;   // v0 eight times
   ```
 
-  The translation counts the nodes it copies as it goes and refuses before making the copy
-  that would pass the budget, so the cost of a refusal does not depend on the length of the
-  chain; the finished obligation is counted once more, which adds what the source spelled out
-  itself. A struct or an array passed to a call is copied leaf by leaf, once per argument,
-  and one a call returns is as many applications as it has leaves, each holding every
-  argument (#560); a 128-bit integer a call returns is two. So a chain that passes each
-  result to the next call multiplies by the number of leaves at every step, with every name
-  read once:
+  Three numbers are bounded, and the budget sets all three:
+
+  - **One copy.** A term about to be copied is measured first and refused if it is larger
+    than the budget, so the cost of a refusal does not depend on the length of the chain.
+    The chain above is 2^(n+1) − 1 nodes at its step `n`; its first value over the budget,
+    `v16`, is built from two copies that fit and is never read.
+  - **The finished obligation.** It is counted once at the end, which adds what the source
+    spelled out itself. Fourteen steps are the longest such chain that translates, to 32775
+    nodes; the fifteenth value fits as a copy and puts the obligation over the budget.
+  - **All the copies together**, against sixteen times the budget (1048576 nodes). A copy
+    made for a `let` that only another `let` reads costs memory and time without reaching
+    the obligation: a chain of `n` `let`s that each read the one before *once*, adding `k`
+    nodes, copies about `k·n²/2` nodes for an obligation of `k·n`. This bound is on the work
+    of the translation, not on the size of its result.
+
+  A struct or an array passed to a call is copied leaf by leaf, once per argument, and one a
+  call returns is as many applications as it has leaves, each holding every argument (#560); a
+  128-bit integer a call returns is two.
+  So a chain that passes each result to the next call multiplies by the number of leaves at
+  every step, with every name read once, and is held to the same three bounds:
 
   ```inference
   let h1: Head = advance(h0, x);
@@ -634,8 +676,10 @@ function.
   let h3: Head = advance(h2, x);   // h0 eight times
   ```
 
-  The first chain is cut at its fourteenth step. The remedy is to give the repeated value a
-  variable of its own, which costs one node to read:
+  The first two are reported as an obligation that is too large. The third has a wording of
+  its own, "the translation of `f` copies too much", because the obligation such a function
+  leaves may be small. The remedy for all three is to give the repeated value a variable of
+  its own, which is one node to read and no copy at all:
 
   ```inference
   let v1: u64 = @; assume { assert(v1 == (v0 ^ v0)); }
@@ -674,6 +718,7 @@ function.
 | P002 | `**`, string literals | no assertion encoding |
 | P002 | an array/struct literal read in scalar term position, or written at an out-of-surface shape | a literal becomes one term per scalar leaf, so there is neither a whole-value term nor a leaf tree to build |
 | P002 | an access chain with two non-constant indices, or one whose non-constant index lands on an aggregate rather than a scalar leaf | one obligation carries one case split per chain, and the split has to end at a leaf |
+| P002 | an element read at a non-constant index inside a `forall` body's `assume`, when one of the elements it could be can fail to have a value: a call's result, or a term that divides | the element is named by a separate definition over every candidate, and an `assume` is an antecedent, so where a candidate has no value the definition would rule the input out instead of leaving the assumption undefined; read the element with a `let` before the `assume` and assume over the name. A constant index, and an array whose elements always have a value, are accepted |
 | P002 | `<<`/`>>` on `u128`/`i128` | the 128-bit vocabulary has no shift (#568); multiply or divide by `2^k`, or mask with `&` |
 | P003 | reassignment | a specification names values, not storage — every name stands for one value throughout the claim |
 | P004 | `()`, a function type, an out-of-surface aggregate *parameter* | not representable |
@@ -704,7 +749,8 @@ function.
 | P019 | a `let … = @;` inside an `if` arm, an `assume` block or a plain block of a `unique` block or `unique` body | a `unique` scope compares only the values drawn directly in it |
 | P020 | a `unique` block or `unique` body that draws no value of its own | with nothing to single out it claims no more than a plain block, or an `exists` function |
 | P021 | `unique` blocks nested more than three deep | each level states its block twice, so the obligation doubles per level |
-| P022 | an obligation over `SPEC_FN_MAX_OBLIGATION_NODES` nodes, reported at the function's name | a `let` is inlined at every read, so a chain of `let`s can double at every step, and a call that returns a struct, an array or a 128-bit integer repeats its arguments once per leaf or 64-bit half; bind the repeated value once with a quantified variable, or split the claim |
+| P022 | an `if` in an `exists` block or an `exists`/`unique` body with no `assert` in either branch | its disjunction `Hor (nz c) (eqz c)` is not `HA_true`, so **P010** misses it, yet it states only that the condition has a value |
+| P023 | an obligation, or one term copied into it, over `SPEC_FN_MAX_OBLIGATION_NODES` nodes; or, in a wording of its own, copies that add up to more than sixteen times as many; reported at the function's name | a `let` is inlined at every read, so a chain of `let`s can double at every step, and one that does not still copies each value into the next; a call that returns a struct, an array or a 128-bit integer repeats its arguments once per leaf or 64-bit half; bind the repeated value once with a quantified variable, or split the claim |
 
 Memory-content assertions — addresses, points-to, iterated heaps — are out of scope entirely.
 The surface language cannot express them, and the properties this encoding *can* state are
@@ -714,7 +760,7 @@ scalar leaves express exactly.
 ## Related Documents
 
 - [`core/wasm-to-v/ROCQ_CONTRACT.md`](../../wasm-to-v/ROCQ_CONTRACT.md) — the emitted `.v`
-  contract, including the full `P001`–`P022` registry
+  contract, including the full `P001`–`P023` registry
 - [`docs/arrays-and-memory.md`](arrays-and-memory.md) — the executable lowering of the same
   aggregates, including `compute_struct_field_layout`, whose order the leaf enumeration
   shares

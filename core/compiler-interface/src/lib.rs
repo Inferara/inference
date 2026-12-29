@@ -1030,6 +1030,14 @@ pub const PAGE_SIZE: u32 = 65536;
 /// against the same grid code generation rounds every frame to.
 pub const FRAME_ALIGNMENT: u32 = 16;
 
+/// WebAssembly's implementation limit on a function's parameter count. Every
+/// decoder enforces it, this compiler's own verification step included.
+///
+/// Code generation refuses a function it would have to emit with more, and the
+/// stack-depth rule reads the same number to tell which functions a
+/// specification can apply through a scalar adapter.
+pub const MAX_WASM_PARAMS: usize = 1000;
+
 /// The bytes of shadow stack a Stellar contract's wrapper lends a method that
 /// returns a 128-bit integer, for the method to store its result in.
 ///

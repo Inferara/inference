@@ -276,7 +276,7 @@ fn explicit_mode_compile_plus_v_keeps_compile_semantics() {
 }
 
 /// A specification whose `let`s double its obligation at every step is refused
-/// with `P022` at the function's name, in both spellings of a proof build, and
+/// with `P023` at the function's name, in both spellings of a proof build, and
 /// leaves no artifact behind. At forty steps the term has some 2^40 nodes, so
 /// the build ends at all only because the refusal comes before the term is
 /// built (#611).
@@ -303,7 +303,7 @@ fn a_doubling_specification_is_refused_before_it_is_built() {
             .failure()
             .code(1)
             .stderr(predicate::str::contains(
-                "4:6: error[P022]: the obligation of `doubling` is too large",
+                "4:6: error[P023]: the obligation of `doubling` is too large",
             ))
             .stderr(predicate::str::contains("error[P").count(1));
         assert!(!temp.child("out").child("chain.wasm").path().exists());
