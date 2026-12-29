@@ -4920,6 +4920,47 @@ fn a_non_constant_index_under_assume_keeps_its_definition() {
     );
 }
 
+/// An element that divides has no value where its divisor is zero, so inside
+/// an `assume` it cannot be named by a definition of its own: the assumption
+/// would exclude that input. Outside one, or read before it, it is accepted,
+/// and so is a constant index, which names nothing.
+#[test]
+fn a_non_constant_index_under_assume_refuses_an_element_that_can_trap() {
+    let diagnostics = |body: &str| {
+        let source = format!("spec S {{\n  fn f() {body}\n}}\n");
+        translate(&type_check(&source)).1
+    };
+    for body in [
+        "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; \
+         assume { assert([n / d, 1][i] > 0); } assert(n > 0); }",
+        "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; let a: [i32; 2] = [1, n % d]; \
+         assume { assert(a[i] > 0); } assert(n > 0); }",
+        "forall { let n: u32 = @; let d: u32 = @; let i: u32 = @; \
+         let a: [u128; 2] = [(n / d) as u128, 1]; \
+         assume { assert(a[i] > 0); } assert(n > 0); }",
+    ] {
+        let refused = diagnostics(body);
+        assert_eq!(refused.len(), 1, "{body}: {refused:?}");
+        assert!(
+            refused[0].contains("error[P002]: an element read at a non-constant index has no \
+                                 encoding inside an assumption"),
+            "{body}: {refused:?}"
+        );
+    }
+    for body in [
+        "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; let a: [i32; 2] = [n / d, 1]; \
+         assert(a[i] > 0); }",
+        "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; let a: [i32; 2] = [n / d, 1]; \
+         let v: i32 = a[i]; assume { assert(v > 0); } assert(n > 0); }",
+        "forall { let n: i32 = @; let d: i32 = @; let a: [i32; 2] = [n / d, 1]; \
+         assume { assert(a[0] > 0); } assert(n > 0); }",
+        "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; let a: [i32; 2] = [n + d, 1]; \
+         assume { assert(a[i] > 0); } assert(n > 0); }",
+    ] {
+        assert_eq!(diagnostics(body), [""; 0], "{body}");
+    }
+}
+
 /// A pure `let` of an element scopes the witness over the rest of the block,
 /// where the inlined term is read — the `scoped_over_rest` path a
 /// short-circuit witness already takes.

@@ -156,6 +156,77 @@ fn an_element_at_a_drawn_index_is_defined_by_cases() {
 
 // ----- arguments -----------------------------------------------------------
 
+/// The words P002 refuses an element with, when it is read at a non-constant
+/// index inside an assumption and could be a value that does not exist.
+fn partial_element(ty: &str) -> String {
+    format!(
+        "P002 an element read at a non-constant index has no encoding inside an assumption \
+         when one of the elements can fail to have a value: the read names the element by a \
+         separate definition over every element it could be, and where one of them has no \
+         value — a call that traps, a division by zero — that definition would rule the input \
+         out instead of leaving the assumption undefined; read the element before the \
+         assumption, as in `let v: {ty} = a[i];`, and state the assumption over `v`"
+    )
+}
+
+/// A call can trap, and then its result has no elements. Inside an assumption
+/// an element read at a drawn index would be named by a definition of its own,
+/// which such an input fails: the assumption would exclude the input, and the
+/// claim would hold there instead of being undefined. So the read is refused,
+/// wherever in the assumption it stands and however the result got its name.
+#[test]
+fn an_element_of_a_result_at_a_drawn_index_is_refused_in_an_assumption() {
+    let i32_refusal = [partial_element("i32")];
+    for body in [
+        "forall { let n: i32 = @; let m: i32 = @; let i: u32 = @; let p: [i32; 2] = wide(1, n); \
+         assume { assert(p[i] > m); } assert(n > m); }",
+        // Read straight off the call, and through a copy.
+        "forall { let n: i32 = @; let i: u32 = @; assume { assert(wide(1, n)[i] > 0); } \
+         assert(n > 0); }",
+        "forall { let n: i32 = @; let i: u32 = @; let p: [i32; 2] = wide(1, n); \
+         let q: [i32; 2] = p; assume { assert(q[i] > 0); } assert(n > 0); }",
+        // Under a negation, in an operand, and as an argument.
+        "forall { let n: i32 = @; let i: u32 = @; let p: [i32; 2] = wide(1, n); \
+         assume { assert(!(p[i] > 0)); } assert(n > 0); }",
+        "forall { let n: i32 = @; let i: u32 = @; let p: [i32; 2] = wide(1, n); \
+         assume { assert(p[i] + 1 > 0); } assert(n > 0); }",
+        // An inner row at a constant index, then a drawn one.
+        "forall { let n: i32 = @; let i: u32 = @; let g: [[i32; 2]; 2] = grid(n); \
+         assume { assert(g[1][i] > 0); } assert(n > 0); }",
+        "forall { let n: i32 = @; let i: u32 = @; let g: [[i32; 2]; 2] = grid(n); \
+         assume { assert(g[i][0] > 0); } assert(n > 0); }",
+        // A struct's array field.
+        "forall { let k: u8 = @; let i: u32 = @; let r: Row = row(k); \
+         assume { assert(r.tag > 0); assert(r.cells[i] > 0); } assert(k > 0); }",
+    ] {
+        let refused = refusals(body);
+        let expected = if body.contains("cells") { vec![partial_element("i16")] } else { i32_refusal.to_vec() };
+        assert_eq!(refused, expected, "{body}");
+    }
+}
+
+/// What stays accepted: the same read outside an assumption, a result bound
+/// before the assumption and read there by the bound element, a constant index,
+/// and an array that was drawn, every element of which exists.
+#[test]
+fn an_element_that_always_has_a_value_is_read_in_an_assumption() {
+    for body in [
+        "forall { let n: i32 = @; let i: u32 = @; let p: [i32; 2] = wide(1, n); \
+         assert(p[i] > 0); }",
+        "forall { let n: i32 = @; let m: i32 = @; let i: u32 = @; let p: [i32; 2] = wide(1, n); \
+         let v: i32 = p[i]; assume { assert(v > m); } assert(n > m); }",
+        "forall { let n: i32 = @; let m: i32 = @; let p: [i32; 2] = wide(1, n); \
+         assume { assert(p[0] > m); assert(p[1] > m); } assert(n > m); }",
+        "forall { let a: [i32; 2] = @; let i: u32 = @; let p: [i32; 2] = swap(a); \
+         assume { assert(a[i] > 0); } assert(p[0] > 0); }",
+        // The conclusion of an implication is no assumption.
+        "forall { let n: i32 = @; let i: u32 = @; let p: [i32; 2] = wide(1, n); \
+         assume { assert(i < 2); } assert(p[i] > 0); }",
+    ] {
+        assert_eq!(refusals(body), [""; 0], "{body}");
+    }
+}
+
 /// A callee of scalars alone goes through adapters too when it returns a struct
 /// or an array, its 128-bit argument being two words of theirs.
 #[test]

@@ -5891,6 +5891,9 @@ impl<'a> SpecFnTranslator<'a> {
         class: HNumType,
         candidates: &[&AggValue],
     ) -> AggValue {
+        if self.refuse_partial_element_in_antecedent(chain, candidates) {
+            return AggValue::Sentinel;
+        }
         // The definition spells the index once in its range bound and once per
         // case; only the first of those is the index as it was written.
         if !self.charge_nodes(index.node_count().saturating_mul(candidates.len())) {
@@ -5940,6 +5943,48 @@ impl<'a> SpecFnTranslator<'a> {
             HAssert::and(range, conjoin(cases))
         });
         AggValue::Scalar(element)
+    }
+
+    /// Refuses, with [`PCode::P002`], an element about to be pinned inside a
+    /// universal `assume` when one of the elements it could be can fail to
+    /// denote, and returns whether it did.
+    ///
+    /// The pinned element is a group `∃v. (def ∧ rest)` whose definition names
+    /// every candidate, and inside an antecedent that group sits in negative
+    /// position: the hazard [`Self::refuse_partial_wide_in_antecedent`]
+    /// describes. Where a candidate does not denote — it applies a function that
+    /// traps, or divides by zero — a `rest` false of every witness refutes the
+    /// group, and the assumption excludes that input instead of leaving the
+    /// claim undefined there. A constant index is immune, because the one
+    /// element it reads stays inside the atom that reads it; so are elements
+    /// that always denote, such as those of a drawn array, which give the
+    /// definition exactly one witness for every input.
+    fn refuse_partial_element_in_antecedent(
+        &mut self,
+        chain: ExprId,
+        candidates: &[&AggValue],
+    ) -> bool {
+        if self.antecedent == 0 {
+            return false;
+        }
+        let partial = candidates.iter().any(|candidate| match candidate {
+            AggValue::Scalar(term) => term_may_fail(term),
+            AggValue::Wide(operand) => operand_may_fail(operand),
+            AggValue::Array(_) | AggValue::Struct(_) | AggValue::Sentinel => false,
+        });
+        if !partial {
+            return false;
+        }
+        let ty = self
+            .ctx
+            .get_node_typeinfo(node_expr(chain))
+            .map_or_else(|| "T".to_string(), |info| info.to_string());
+        self.error(
+            PCode::P002,
+            self.arena[chain].location,
+            partial_element_in_antecedent_message(&ty),
+        );
+        true
     }
 
     /// [`Self::symbolic_element`] over 128-bit elements: a fresh witness pair,
@@ -7103,6 +7148,20 @@ fn wide_in_antecedent_message(op: &str, number: NumberType, partiality: WidePart
          of leaving the assumption undefined — tracked under issue #568; state the guard first \
          and bind the result outside the assumption, as in `assume {{ assert(d != 0); }} let q: \
          {ty} = n / d; assume {{ assert(q > 3); }}`"
+    )
+}
+
+/// The [`PCode::P002`] diagnostic for an element of type `ty` read at a
+/// non-constant index inside a universal `assume`, when one of the elements it
+/// could be can fail to denote.
+fn partial_element_in_antecedent_message(ty: &str) -> String {
+    format!(
+        "an element read at a non-constant index has no encoding inside an assumption when one \
+         of the elements can fail to have a value: the read names the element by a separate \
+         definition over every element it could be, and where one of them has no value — a \
+         call that traps, a division by zero — that definition would rule the input out instead \
+         of leaving the assumption undefined; read the element before the assumption, as in \
+         `let v: {ty} = a[i];`, and state the assumption over `v`"
     )
 }
 
