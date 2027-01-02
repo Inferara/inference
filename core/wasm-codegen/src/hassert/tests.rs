@@ -855,6 +855,124 @@ fn term_position_and_binds_a_pinned_witness() {
     );
 }
 
+/// The words P002 refuses `op` with where its value is used in an assumption
+/// (`assume`) or in a `unique` block, over an operand that can trap.
+fn partial_short_circuit(op: &str, in_unique: bool) -> String {
+    let (place, harm, remedy) = if in_unique {
+        (
+            "a `unique` block",
+            "rule a rival out instead of leaving its premise undefined",
+            format!("assert the operands themselves, as in `assert(a {op} b);`"),
+        )
+    } else {
+        (
+            "an assumption",
+            "rule the input out instead of leaving the assumption undefined",
+            format!(
+                "bind the value before the assumption, as in `let v: bool = a {op} b;`, and \
+                 state the assumption over `v`"
+            ),
+        )
+    };
+    format!(
+        "error[P002]: the value of `{op}` has no encoding inside {place} when one of its operands \
+         can fail to have a value: it is named by a separate definition over both operands, and \
+         where one of them has no value — a call that traps, a division by zero — that definition \
+         could {harm}; {remedy}"
+    )
+}
+
+/// What the translation of `f` with this body reports, over callees that take
+/// and return scalars.
+fn short_circuit_refusals(body: &str) -> Vec<String> {
+    let source = format!(
+        "fn g(x: i32) -> bool {{ return x > 0; }}\n\
+         fn k(x: bool) -> i32 {{ if x {{ return 1; }} return 0; }}\n\
+         spec S {{\n  fn f() {body}\n}}\n"
+    );
+    translate(&type_check(&source)).1
+}
+
+/// The value of `&&` or `||` is named by a definition of its own, and inside an
+/// `assume` that definition stands in a negative position. Where an operand
+/// traps it would exclude the input, so an operand that can trap is refused,
+/// whichever side it is on and wherever in the assumption the value is used.
+#[test]
+fn a_short_circuit_value_over_an_operand_that_can_trap_is_refused_in_an_assumption() {
+    let bind = "let n: i32 = @; let d: i32 = @; let b: bool = @; let c: bool = @;";
+    for (op, assumption) in [
+        ("&&", "assert((10 / n > 0 && b) == c);"),
+        ("||", "assert((10 / n > 0 || b) == c);"),
+        ("&&", "assert((g(n) && b) == c);"),
+        // On the right, where the left operand may or may not guard it.
+        ("&&", "assert((b && g(n)) == c);"),
+        ("||", "assert((b || n % d > 0) == c);"),
+        ("&&", "assert((d != 0 && n / d > 3) == c);"),
+        // `i32::MIN` has no quotient by -1.
+        ("&&", "assert((n / -1 > 0 && b) == c);"),
+        // As an argument, in a `let`, as a condition, and under a negation.
+        ("&&", "assert(k(g(n) && b) > d);"),
+        ("&&", "let q: bool = g(n) && b; assert(q == c);"),
+        ("&&", "if g(n) && b { assert(c); }"),
+        ("&&", "assert(!((g(n) && b) == c));"),
+        // In a nested block, which is still part of the assumption.
+        ("&&", "exists { let e: bool = @; assert((g(n) && e) == c); }"),
+        // The operand that can trap is refused where it stands, once.
+        ("&&", "assert(((g(n) && b) || c) == b);"),
+        ("&&", "assert((c || g(n) && b) == b);"),
+    ] {
+        let body = format!("forall {{ {bind} assume {{ {assumption} }} assert(b || !c || n > d); }}");
+        let refused = short_circuit_refusals(&body);
+        assert_eq!(refused.len(), 1, "{body}: {refused:?}");
+        assert!(refused[0].ends_with(&partial_short_circuit(op, false)), "{body}: {refused:?}");
+    }
+}
+
+/// A `unique` block is read again as the premise of every rival, the other
+/// negative position, where a rival that traps an operand would be ruled out.
+#[test]
+fn a_short_circuit_value_over_an_operand_that_can_trap_is_refused_in_a_unique_block() {
+    for (op, block) in [
+        ("&&", "let x: i32 = @; assert((10 / x == 10 && b) == true);"),
+        ("||", "let x: i32 = @; assert((g(x) || b) == c);"),
+        ("&&", "let x: i32 = @; let q: bool = x != 0 && 10 / x == 5; assert(q);"),
+        ("&&", "let x: i32 = @; if g(x) && b { assert(x == 1); } else { assert(x == 2); }"),
+        ("&&", "let x: i32 = @; assume { assert((g(x) && b) == c); } assert(x == 1);"),
+    ] {
+        let body = format!("forall {{ let b: bool = @; let c: bool = @; unique {{ {block} }} }}");
+        let refused = short_circuit_refusals(&body);
+        assert_eq!(refused.len(), 1, "{body}: {refused:?}");
+        assert!(refused[0].ends_with(&partial_short_circuit(op, true)), "{body}: {refused:?}");
+    }
+}
+
+/// What stays accepted: operands that always have a value, a division by a
+/// constant that cannot trap among them; operators asserted directly, which
+/// name nothing; and the value used where its definition is not in a negative
+/// position, as each message suggests.
+#[test]
+fn a_short_circuit_value_is_accepted_where_its_definition_cannot_exclude_an_input() {
+    let bind = "let n: i32 = @; let d: i32 = @; let b: bool = @; let c: bool = @;";
+    for rest in [
+        "assume { assert((n > 0 && b) == c); } assert(b || !c);",
+        "assume { assert((n % 2 == 0 || n / 10 > d) == c); } assert(b || !c);",
+        "assume { assert(k(n > 0 && b) > d); } assert(n > d);",
+        "assume { assert(d != 0 && n / d > 3); assert(g(n) || b); } assert(n > d);",
+        "assume { assert(!(g(n) && b)); } assert(n > d);",
+        "let q: bool = d != 0 && n / d > 3; assume { assert(q == c); } assert(n > d);",
+        "assume { assert(c); } assert((g(n) && b) == c);",
+        "assume { assert(c); } if g(n) && b { assert(n > d); }",
+        "exists { let e: bool = @; assert((g(n) && e) == c); }",
+        "unique { let x: i32 = @; assert(x != 0 && 10 / x == 5); }",
+        "unique { let x: i32 = @; assert((x == 3 && b) == c); }",
+        // The block is over where the value is used.
+        "unique { let x: i32 = @; assert(x == 3); } assert((g(n) && b) == c);",
+    ] {
+        let body = format!("forall {{ {bind} {rest} }}");
+        assert_eq!(short_circuit_refusals(&body), [""; 0], "{body}");
+    }
+}
+
 /// The case that separates the correct encoding from the plausible wrong one.
 /// When the right operand is itself short-circuit, its constraint must sit
 /// *inside* the outer operator's `eqz` arm: that arm is the only one where the
