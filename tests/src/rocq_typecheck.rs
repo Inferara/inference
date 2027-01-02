@@ -163,6 +163,7 @@ pub(crate) mod gate {
         ("spec_mixed_kinds.inf", "spec_mixed_kinds"),
         ("spec_aggregate_values.inf", "spec_aggregate_values"),
         ("spec_aggregate_arguments.inf", "spec_aggregate_arguments"),
+        ("spec_aggregate_results.inf", "spec_aggregate_results"),
         ("spec_array_repeat.inf", "spec_array_repeat"),
         ("spec_module_consts.inf", "spec_module_consts"),
         ("spec_bounded_iteration.inf", "spec_bounded_iteration"),
@@ -4893,6 +4894,111 @@ End Host.
         }
     }
 
+    /// Committed `.v` golden for the aggregate-results fixture. Regenerate with
+    /// the `#[ignore]`d [`regenerate::regenerate_aggregate_results_v`] after an
+    /// intentional emitter change.
+    fn aggregate_results_golden_path() -> PathBuf {
+        get_test_data_path()
+            .join("rocq")
+            .join("spec_aggregate_results.v")
+    }
+
+    /// The proof-mode `.v` for the aggregate-results fixture must match a committed
+    /// golden byte-for-byte. A result is one application per component, so the
+    /// golden must apply, for each, the adapter that returns that component, and
+    /// must hand a result on as the components of it.
+    #[test]
+    fn spec_aggregate_results_matches_committed_v_golden() {
+        let generated = generate_v("spec_aggregate_results.inf", "spec_aggregate_results");
+        let golden_path = aggregate_results_golden_path();
+        let golden = std::fs::read_to_string(&golden_path).unwrap_or_else(|e| {
+            panic!(
+                "read {} ({e}); regenerate with \
+                 `cargo test -p inference-tests regenerate_aggregate_results_v -- --ignored`",
+                golden_path.display()
+            )
+        });
+        assert_eq!(
+            generated,
+            golden,
+            "proof-mode `.v` for spec_aggregate_results.inf drifted from the committed golden \
+             {}; if the emitter change was intentional, regenerate with \
+             `cargo test -p inference-tests regenerate_aggregate_results_v -- --ignored`",
+            golden_path.display()
+        );
+
+        // An application names its function by position, and the adapters of one
+        // function take the same arguments, so `coqc` would accept either for the
+        // other.
+        let functions = golden
+            .split_once("mod_funcs :=")
+            .and_then(|(_, rest)| rest.split_once("nil;"))
+            .map(|(list, _)| list.split("::").map(str::trim).collect::<Vec<_>>())
+            .expect("the module record lists its functions");
+        let app = |name: &str, args: &[&str]| {
+            let position = functions
+                .iter()
+                .position(|function| *function == name)
+                .unwrap_or_else(|| panic!("no `{name}` among {functions:?}"));
+            format!("(T_app {position} ({} :: nil))", args.join(" :: "))
+        };
+        let slot = |n: u32| format!("(T_local {n}%N)");
+        let head = |callee: &str, args: &[&str]| {
+            [app(&format!("{callee}_result_whole"), args), app(&format!("{callee}_result_rem"), args)]
+        };
+        let [s0, s1, s2, s3] = [0, 1, 2, 3].map(slot);
+        let equation = |l: &str, r: &str| format!("(term_eq {l} {r})");
+
+        let [mid_whole, mid_rem] = head("advance", &[&s0, &s1, &s2]);
+        let twice = head("advance", &[&mid_whole, &mid_rem, &s3]);
+        let sum = format!("(T_binop T_i64 (Binop_i BOI_add) {s2} {s3})");
+        let once = head("advance", &[&s0, &s1, &sum]);
+        let encoded = head("encode", &[&s0, &s1]);
+        let next = head("advance", &[&encoded[0], &encoded[1], "(T_const (Vi64 1))"]);
+        let swapped = ["swap_result_0", "swap_result_1"].map(|name| app(name, &[&s0, &s1]));
+        let restored =
+            ["swap_result_0", "swap_result_1"].map(|name| app(name, &[&swapped[0], &swapped[1]]));
+        let [whole, rem] = head("encode", &[&s0, "(T_const (Vi32 5))"]);
+        for (hspec, expected) in [
+            (
+                "Heads_hspec1",
+                vec![equation(&twice[0], &once[0]), equation(&twice[1], &once[1])],
+            ),
+            (
+                "Heads_hspec2",
+                vec![
+                    format!("(T_relop T_i64 (Relop_i ROI_eq) {} {s0})", encoded[0]),
+                    format!("(T_relop T_i32 (Relop_i ROI_eq) {} {s1})", encoded[1]),
+                    format!("(T_relop T_i64 (Relop_i ROI_eq) {} ", next[0]),
+                    format!("(T_relop T_i32 (Relop_i ROI_eq) {} {s1})", next[1]),
+                ],
+            ),
+            (
+                "Shapes_hspec1",
+                vec![
+                    format!("(T_relop T_i32 (Relop_i ROI_eq) {} {s1})", swapped[0]),
+                    equation(&restored[0], &s0),
+                    equation(&restored[1], &s1),
+                ],
+            ),
+            (
+                "Shapes_hspec2",
+                vec![
+                    app("older_result", &[&whole, &rem, "(T_const (Vi64 0))"])
+                        .replacen("T_app", "HA_app_ok", 1),
+                    app("older_result", &[&whole, &rem, &whole]),
+                ],
+            ),
+        ] {
+            let head = format!("Definition spec_aggregate_results__{hspec} : hassert :=");
+            let (_, body) = golden.split_once(&head).unwrap_or_else(|| panic!("no {hspec}"));
+            let body = body.split_once("\nDefinition").map_or(body, |(body, _)| body);
+            for part in expected {
+                assert!(body.contains(&part), "{hspec} must hold {part}:\n{body}");
+            }
+        }
+    }
+
     /// Committed `.v` golden for the repeated-array-literal fixture. Regenerate
     /// with the `#[ignore]`d [`regenerate::regenerate_array_repeat_v`] after an
     /// intentional emitter change.
@@ -5992,7 +6098,8 @@ End Host.
     #[cfg(test)]
     mod regenerate {
         use super::{
-            aggregate_arguments_golden_path, aggregate_values_golden_path,
+            aggregate_arguments_golden_path, aggregate_results_golden_path,
+            aggregate_values_golden_path,
             array_repeat_golden_path, bounded_iteration_golden_path,
             bounded_prime_golden_path, bounds_realization_golden_path, exists_spec_golden_path,
             false_certificate_golden_path, generate_v, linked_corpus_entry_v,
@@ -6078,6 +6185,13 @@ End Host.
         fn regenerate_aggregate_arguments_v() {
             let v = generate_v("spec_aggregate_arguments.inf", "spec_aggregate_arguments");
             write_golden(&v, &aggregate_arguments_golden_path());
+        }
+
+        #[test]
+        #[ignore]
+        fn regenerate_aggregate_results_v() {
+            let v = generate_v("spec_aggregate_results.inf", "spec_aggregate_results");
+            write_golden(&v, &aggregate_results_golden_path());
         }
 
         #[test]

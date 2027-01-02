@@ -270,6 +270,12 @@ impl HWideOperand {
             HWideOperand::Ext32 { signed, of } => HWideOperand::ext32(*signed, f(of)),
         }
     }
+
+    /// The nodes of every term the operand holds; none for a constant.
+    #[must_use = "returns the count"]
+    pub fn node_count(&self) -> usize {
+        self.terms().map(HTerm::node_count).sum()
+    }
 }
 
 /// A 128-bit witness pair `(lo, hi)`: the result a [`HWideDef`] or a
@@ -558,6 +564,22 @@ impl HTerm {
     pub fn wide_rel(op: HWideRel, a: HWideOperand, b: HWideOperand) -> HTerm {
         HTerm::WideRel(op, a, b)
     }
+
+    /// The number of nodes in the term: one for each constructor.
+    ///
+    /// A 128-bit operand is not a node of its own. It counts by the terms it
+    /// holds ([`HWideOperand::node_count`]), and a function symbol by the
+    /// application that names it.
+    #[must_use = "returns the count"]
+    pub fn node_count(&self) -> usize {
+        1 + match self {
+            HTerm::Const(_) | HTerm::LVar(_) | HTerm::Local(_) => 0,
+            HTerm::App(_, args) => args.iter().map(HTerm::node_count).sum(),
+            HTerm::Binop(_, _, l, r) | HTerm::Relop(_, _, l, r) => l.node_count() + r.node_count(),
+            HTerm::Cvt(_, operand) => operand.node_count(),
+            HTerm::WideRel(_, a, b) => a.node_count() + b.node_count(),
+        }
+    }
 }
 
 /// An assertion, mirroring the `hassert` inductive plus its three transparent
@@ -730,6 +752,25 @@ impl HAssert {
     pub fn wide_div(form: HWideDiv) -> HAssert {
         HAssert::WideDiv(Box::new(form))
     }
+
+    /// The number of nodes in the assertion: one for each [`HAssert`]
+    /// constructor, plus [`HTerm::node_count`] of every term in it. A 128-bit
+    /// definition counts its operands and its result by the terms they hold.
+    #[must_use = "returns the count"]
+    pub fn node_count(&self) -> usize {
+        1 + match self {
+            HAssert::True | HAssert::False => 0,
+            HAssert::Not(inner) | HAssert::Ex(inner) | HAssert::All(inner) => inner.node_count(),
+            HAssert::And(l, r) | HAssert::Imp(l, r) | HAssert::Or(l, r) => {
+                l.node_count() + r.node_count()
+            }
+            HAssert::TermEq(a, b) => a.node_count() + b.node_count(),
+            HAssert::HasType(t, _) | HAssert::Defined(t) => t.node_count(),
+            HAssert::AppOk(_, args) => args.iter().map(HTerm::node_count).sum(),
+            HAssert::WideDef(def) => def.terms().map(HTerm::node_count).sum(),
+            HAssert::WideDiv(form) => form.terms().map(HTerm::node_count).sum(),
+        }
+    }
 }
 
 /// Frame metadata of a reachability obligation — an `exists`- or
@@ -861,6 +902,75 @@ mod tests {
         assert_eq!(HAssert::all(HAssert::True), HAssert::True);
         let body = HAssert::Defined(HTerm::LVar(0));
         assert_eq!(HAssert::all(body.clone()), HAssert::All(Box::new(body)));
+    }
+
+    /// Every constructor is one node over its children's, and a 128-bit operand
+    /// is the terms it holds.
+    #[test]
+    fn node_count_counts_every_constructor_once() {
+        let leaf = || HTerm::Local(0);
+        let sum = || {
+            HTerm::Binop(
+                HNumType::I64,
+                HBinop::Add,
+                Box::new(leaf()),
+                Box::new(HTerm::Const(HConst::I64(1))),
+            )
+        };
+        assert_eq!(leaf().node_count(), 1);
+        assert_eq!(HTerm::LVar(3).node_count(), 1);
+        assert_eq!(sum().node_count(), 3);
+        assert_eq!(HTerm::Cvt(HCvt::WrapI64, Box::new(sum())).node_count(), 4);
+        assert_eq!(
+            HTerm::Relop(HNumType::I64, HRelop::Eq, Box::new(sum()), Box::new(sum())).node_count(),
+            7
+        );
+        let name = || HFnRef("f".to_string());
+        assert_eq!(HTerm::App(name(), vec![]).node_count(), 1);
+        assert_eq!(HTerm::App(name(), vec![sum(), leaf()]).node_count(), 5);
+
+        assert_eq!(HWideOperand::constant(7).node_count(), 0);
+        assert_eq!(HWideOperand::pair(leaf(), sum()).node_count(), 4);
+        assert_eq!(HWideOperand::ext(true, sum()).node_count(), 3);
+        assert_eq!(HWideOperand::ext32(false, leaf()).node_count(), 1);
+        let pair = || (HTerm::LVar(0), HTerm::LVar(1));
+        assert_eq!(
+            HTerm::wide_rel(
+                HWideRel::Eq,
+                HWideOperand::ext(true, sum()),
+                HWideOperand::constant(0)
+            )
+            .node_count(),
+            4
+        );
+
+        assert_eq!(HAssert::True.node_count(), 1);
+        assert_eq!(HAssert::False.node_count(), 1);
+        // The negation, the equation, the zero it compares with, and the term.
+        assert_eq!(HAssert::nz(sum()).node_count(), 6);
+        assert_eq!(HAssert::HasType(leaf(), HNumType::I64).node_count(), 2);
+        assert_eq!(HAssert::Defined(sum()).node_count(), 4);
+        assert_eq!(HAssert::AppOk(name(), vec![sum(), leaf()]).node_count(), 5);
+        let p = || HAssert::Defined(leaf());
+        assert_eq!(HAssert::and(p(), p()).node_count(), 5);
+        assert_eq!(HAssert::imp(p(), p()).node_count(), 5);
+        assert_eq!(HAssert::or(p(), p()).node_count(), 5);
+        assert_eq!(HAssert::ex(p()).node_count(), 3);
+        assert_eq!(HAssert::all(p()).node_count(), 3);
+        let operand = || HWideOperand::pair(leaf(), leaf());
+        assert_eq!(
+            HAssert::wide_def(HWideOp::Add, operand(), HWideOperand::constant(1), pair())
+                .node_count(),
+            1 + 2 + 2
+        );
+        let (n, d) = (operand(), operand());
+        let remainder = HWideDiv::RemU {
+            n,
+            d,
+            q: pair(),
+            r: pair(),
+        };
+        assert_eq!(HAssert::wide_div(remainder).node_count(), 1 + 2 + 2 + 2 + 2);
     }
 
     /// The two binders are distinct nodes over the same body: nothing in the

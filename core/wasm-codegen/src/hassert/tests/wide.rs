@@ -2095,7 +2095,7 @@ fn p002_refuses_a_wide_operation_over_a_partial_operand_inside_an_assumption() {
 
 /// What stays accepted: division in claim position under `!`, `||` and an
 /// `if`; inside a positive nested `exists`; a total operator inside an
-/// assumption; a comparison over a partial extension inside one, which
+/// assumption, over a division by a constant too; a comparison over a partial extension inside one, which
 /// keeps the trap inside its one atom; and the rewrite the refusal offers,
 /// whose `let` group sits in positive position while the later assumption
 /// reads only its witness.
@@ -2119,6 +2119,9 @@ fn a_division_outside_any_assumption_and_a_total_one_inside_are_accepted() {
                 assert(y != 0); } }");
     let _ = ok("spec S { fn f(x: u64, y: u64, k: u128) forall { assume { exists { let e: u64 = \
                 @; assert(((x / y) as u128) == k); assert(e == e); } } assert(y != 0); } }");
+    // A division by a constant that cannot trap is total.
+    let _ = ok("spec S { fn f(x: u64, k: u128) forall { assume { assert((x / 2) as u128 + 1 < k); } \
+                assert(k != 0); } }");
 }
 
 /// The guard-then-`let` rewrite the refusal offers prints the quotient's
@@ -2214,19 +2217,19 @@ fn p013_counts_a_128_bit_leaf_as_two() {
     for (source, opening) in [
         (
             "spec S { fn f(a: [u128; 33]) forall { assert(a[0] == a[1]); } }",
-            format!("parameter `a` of type `[u128; 33]` contributes 66 scalar leaves{note}, and this specification already quantifies 0 of the 64"),
+            format!("parameter `a` of type `[u128; 33]` contributes 66 scalar leaves{note}, and this specification already holds 0 of the 64"),
         ),
         (
             "spec S { fn f(a: [i32; 63], b: [u128; 1]) forall { assert(a[0] == 1); } }",
-            format!("parameter `b` of type `[u128; 1]` contributes 2 scalar leaves{note}, and this specification already quantifies 63 of the 64"),
+            format!("parameter `b` of type `[u128; 1]` contributes 2 scalar leaves{note}, and this specification already holds 63 of the 64"),
         ),
         (
             "spec S { fn f(a: [u128; 31], b: [i32; 3]) forall { assert(a[0] == a[1]); } }",
-            "parameter `b` of type `[i32; 3]` contributes 3 scalar leaves, and this specification already quantifies 62 of the 64".to_string(),
+            "parameter `b` of type `[i32; 3]` contributes 3 scalar leaves, and this specification already holds 62 of the 64".to_string(),
         ),
         (
             "spec S { fn f() forall { let a: [u128; 33] = @; assert(a[0] == a[1]); } }",
-            format!("uzumaki (@) over compound type `[u128; 33]` quantifies 66 scalar leaves{note}, and this specification already quantifies 0 of the 64"),
+            format!("uzumaki (@) over compound type `[u128; 33]` quantifies 66 scalar leaves{note}, and this specification already holds 0 of the 64"),
         ),
     ] {
         let diagnostic = single_diagnostic(source);

@@ -275,6 +275,42 @@ fn explicit_mode_compile_plus_v_keeps_compile_semantics() {
     );
 }
 
+/// A specification whose `let`s double its obligation at every step is refused
+/// with `P023` at the function's name, in both spellings of a proof build, and
+/// leaves no artifact behind. At forty steps the term has some 2^40 nodes, so
+/// the build ends at all only because the refusal comes before the term is
+/// built (#611).
+#[test]
+fn a_doubling_specification_is_refused_before_it_is_built() {
+    let steps = 40;
+    let lets = (1..=steps)
+        .map(|n| format!("    let v{n}: u64 = v{p} ^ v{p};\n", p = n - 1))
+        .collect::<Vec<_>>()
+        .concat();
+    let source = format!(
+        "pub fn id(x: u64) -> u64 {{ return x; }}\n\nspec Chain {{\n  fn doubling() forall {{\n    \
+         let v0: u64 = @;\n{lets}    assert(v{steps} == 0);\n  }}\n}}\n"
+    );
+    for spelling in [&["--mode", "proof"][..], &["-v"][..]] {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let src = temp.child("chain.inf");
+        src.write_str(&source).unwrap();
+
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("infc"));
+        cmd.current_dir(temp.path()).arg(src.path()).args(spelling);
+
+        cmd.assert()
+            .failure()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "4:6: error[P023]: the obligation of `doubling` is too large",
+            ))
+            .stderr(predicate::str::contains("error[P").count(1));
+        assert!(!temp.child("out").child("chain.wasm").path().exists());
+        assert!(!temp.child("out").child("chain.v").path().exists());
+    }
+}
+
 /// Regression guard: without `--mode proof` and without `-v`, the default
 /// (compile) mode must not emit a `.v` file. Existing behavior must be
 /// preserved.

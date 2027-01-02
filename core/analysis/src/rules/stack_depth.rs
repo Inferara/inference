@@ -58,8 +58,8 @@
 //! specification does here: a program does not become too deep by being proved.
 //!
 //! A function no obligation can apply has no adapter and is charged none: one
-//! with a parameter a specification cannot take apart into scalars, or one whose
-//! parameters come to more scalars than a function may take. A proof build
+//! with a parameter or a result a specification cannot take apart into scalars,
+//! or one whose parameters come to more scalars than a function may take. A proof build
 //! refuses a specification that calls such a function, so the frame is never
 //! emitted, and charging it would refuse a build for a stack nothing uses.
 //!
@@ -342,6 +342,9 @@ fn adapter_frame_size(ctx: &TypedContext, node: &FnNode) -> u32 {
     let mut bytes = match &result {
         Some(TypeInfoKind::Number(NumberType::I128 | NumberType::U128)) => WIDE_RESULT_BYTES,
         Some(kind) if slot_bytes(ctx, kind, &node.module_path) > 0 => {
+            if adapter_argument_count(ctx, kind, &node.module_path).is_none() {
+                return 0;
+            }
             exact_byte_size(ctx, kind, &node.module_path)
         }
         _ => 0,
@@ -375,8 +378,9 @@ fn adapter_frame_size(ctx: &TypedContext, node: &FnNode) -> u32 {
 /// array a specification cannot take apart, which no adapter is built for.
 ///
 /// The shapes are the ones the specification translator accepts as a call's
-/// argument: an array of scalars at any rank, and a struct whose fields are
-/// scalars or one-dimensional arrays of scalars. A field's type is read where
+/// argument, and as its result, for which the count is of the words an
+/// obligation can read: an array of scalars at any rank, and a struct whose
+/// fields are scalars or one-dimensional arrays of scalars. A field's type is read where
 /// the struct was written, as the translator reads it. The two are separate
 /// code, and `a036_charges_an_adapter_exactly_where_a_proof_build_emits_one` in
 /// the workspace test crate holds them to the same answer.

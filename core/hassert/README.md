@@ -105,6 +105,8 @@ Constructors on `HAssert` apply the `True`-simplifications that keep a translate
 
 `nz`/`eqz` compare against an i32 zero: every truthiness position (a relop result, a bool, a `&&`/`||` result, a bool-returning call) is i32 in WASM.
 
+`HAssert::node_count` and `HTerm::node_count` give the size of a tree: one node per constructor, with a 128-bit operand counted by the terms it holds. Code generation holds each obligation to a budget of them.
+
 ## The Codec
 
 ```rust

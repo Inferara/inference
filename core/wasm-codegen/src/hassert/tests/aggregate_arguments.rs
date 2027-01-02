@@ -29,10 +29,10 @@ fn obligation(body: &str) -> HAssert {
     obligation_of(PRELUDE, body)
 }
 
-/// The diagnostics of one spec function over [`PRELUDE`] and `extra`, without
-/// their positions.
-fn refusals_with(extra: &str, body: &str) -> Vec<String> {
-    let source = format!("{}{extra}\nspec S {{\n  fn f() {body}\n}}\n", PRELUDE);
+/// The diagnostics of one spec function with the body `body` over the declarations
+/// `prelude`, without their positions.
+pub(super) fn refusals_in(prelude: &str, body: &str) -> Vec<String> {
+    let source = format!("{prelude}\nspec S {{\n  fn f() {body}\n}}\n");
     let (_, diagnostics) = translate(&type_check(&source));
     diagnostics
         .iter()
@@ -41,6 +41,10 @@ fn refusals_with(extra: &str, body: &str) -> Vec<String> {
             message.replacen("]: ", " ", 1)
         })
         .collect()
+}
+
+fn refusals_with(extra: &str, body: &str) -> Vec<String> {
+    refusals_in(&format!("{PRELUDE}{extra}"), body)
 }
 
 fn refusals(body: &str) -> Vec<String> {
@@ -524,7 +528,7 @@ fn an_assumption_may_apply_an_adapter() {
 // ----- what is asked of code generation ------------------------------------
 
 /// Every adapter the finished obligations apply, by symbol.
-fn requests(translation: &SpecTranslation) -> Vec<(FnKey, AdapterWord, AdapterRequest)> {
+pub(super) fn requests(translation: &SpecTranslation) -> Vec<(FnKey, AdapterWord, AdapterRequest)> {
     let applied = crate::applied_obligation_symbols(&translation.hspecs);
     let mut found: Vec<_> = translation
         .adapters
@@ -746,28 +750,11 @@ fn an_instance_method_that_takes_an_aggregate_keeps_its_refusal() {
     );
 }
 
-/// A struct, an array or a 128-bit integer still cannot be a call's result, in a
-/// term or in a statement, and an aggregate argument does not change which
-/// message says so.
+/// A 128-bit integer still cannot be a call's result, in a term or in a statement,
+/// and an aggregate argument does not change which message says so.
 #[test]
-fn a_result_of_more_than_one_scalar_is_still_refused() {
-    let extra = "\
-fn next(h: Head) -> Head { return h; }
-fn make() -> Head { return START; }
-fn scale(h: Head) -> u128 { return 1; }";
-    let compound = |name: &str| {
-        format!(
-            "P005 call to `{name}` cannot be used in a specification term (its result is not a \
-             single scalar)"
-        )
-    };
-    for (name, body) in [
-        ("next", "forall { let h: Head = @; assert(age(next(h), 1) == 1); }"),
-        ("next", "forall { let h: Head = @; next(h); }"),
-        ("make", "forall { make(); }"),
-    ] {
-        assert_eq!(refusals_with(extra, body), [compound(name)], "{body}");
-    }
+fn a_128_bit_result_is_still_refused() {
+    let extra = "fn scale(h: Head) -> u128 { return 1; }";
     for body in [
         "forall { let h: Head = @; assert(scale(h) == 1); }",
         "forall { let h: Head = @; scale(h); }",

@@ -1238,12 +1238,7 @@ spec S {
     assert(Tool::pick(1, r, t) == t.id);
   }
 }";
-        let ctx = type_check(SOURCE);
-        let mut charged: Vec<(String, u32)> = inference_analysis::adapter_frame_sizes(&ctx)
-            .into_iter()
-            .map(|(key, bytes)| (key.to_string(), bytes))
-            .collect();
-        charged.sort();
+        let charged = charged_adapter_frames(SOURCE);
         let output = crate::utils::codegen_output_with_mode(
             SOURCE,
             inference_wasm_codegen::CompilationMode::Proof,
@@ -1277,14 +1272,71 @@ spec S {
     assert(a[0] < 5);
   }
 }";
+        let charged = charged_adapter_frames(SOURCE);
+        let expected = [("double", 16), ("grow", 32), ("head", 16), ("shrink", 32), ("sum", 32)];
+        assert_eq!(charged, expected.map(|(name, bytes)| (name.to_string(), bytes)));
+    }
+
+    /// A callee has one adapter for every component read of its result, and each
+    /// allocates the frame that is charged once for the callee.
+    #[test]
+    fn the_charge_is_the_frame_every_adapter_of_a_result_allocates() {
+        const SOURCE: &str = "\
+enum Side { Left, Right }
+struct Head { whole: u64; rem: u32; }
+struct Byte { b: u8; }
+struct Row { tag: u8; cells: [i16; 3]; ok: bool; side: Side; }
+struct Wide { flag: bool; w: u128; }
+const HEAD: Head = Head { whole: 1, rem: 2 };
+const BYTE: Byte = Byte { b: 1 };
+const TABLE: [[i64; 2]; 3] = [[1, 2], [3, 4], [5, 6]];
+fn head(n: u64) -> Head { return Head { whole: n, rem: 2 }; }
+fn shrink(h: Head) -> Byte { return Byte { b: 1 }; }
+fn grow(b: Byte) -> Head { return HEAD; }
+fn next(h: Head, x: u64) -> Head { return h; }
+fn row(w: u128, a: [u8; 17]) -> Row {
+  let c: [i16; 3] = [1, 2, 3]; return Row { tag: a[0], cells: c, ok: true, side: Side::Left }; }
+fn full(k: i32) -> [i32; 4] { return [k; 4]; }
+fn over(w: Wide) -> [i32; 5] { return [1; 5]; }
+fn grid(a: [u8; 1], b: [u8; 1]) -> [[i64; 2]; 3] { return TABLE; }
+fn odd(k: u8) -> [u8; 3] { return [k, k, k]; }
+spec S {
+  fn structs() forall {
+    let n: u64 = @; let a: [u8; 17] = @;
+    let h: Head = head(n); let b: Byte = shrink(h); let g: Head = grow(b);
+    let x: Head = next(g, 1); let r: Row = row(1, a); let s: Row = row(2, a);
+    assert(x == h); assert(r == s);
+  }
+  fn arrays() forall {
+    let w: Wide = @; let b: [u8; 1] = @;
+    let f: [i32; 4] = full(1); let o: [i32; 5] = over(w); let g: [[i64; 2]; 3] = grid(b, b);
+    let d: [u8; 3] = odd(1); let e: [u8; 3] = odd(2);
+    assert(f[0] == o[4] && f[3] == o[0]); assert(g[0][0] == g[2][1]); assert(d == e);
+  }
+}";
+        let output = crate::utils::codegen_output_with_mode(
+            SOURCE,
+            inference_wasm_codegen::CompilationMode::Proof,
+        );
+        let mut emitted = emitted_adapter_frames(output.wasm());
+        emitted.sort();
+        // `full` and `over` are read at two elements each, `grid` too, and
+        // `shrink`, `grow` and `head` at every component of theirs.
+        assert_eq!(emitted.len(), 2 + 1 + 2 + 2 + 6 + 2 + 2 + 2 + 3, "{emitted:?}");
+        emitted.dedup();
+        assert_eq!(charged_adapter_frames(SOURCE), emitted);
+    }
+
+    /// The callee and the charged frame of every adapter an obligation of `source`
+    /// may need.
+    fn charged_adapter_frames(source: &str) -> Vec<(String, u32)> {
         let mut charged: Vec<(String, u32)> =
-            inference_analysis::adapter_frame_sizes(&type_check(SOURCE))
+            inference_analysis::adapter_frame_sizes(&type_check(source))
                 .into_iter()
                 .map(|(key, bytes)| (key.to_string(), bytes))
                 .collect();
         charged.sort();
-        let expected = [("double", 16), ("grow", 32), ("head", 16), ("shrink", 32), ("sum", 32)];
-        assert_eq!(charged, expected.map(|(name, bytes)| (name.to_string(), bytes)));
+        charged
     }
 
     /// The rule decides which functions have an adapter with code of its own, and
@@ -1384,6 +1436,54 @@ const CELL: Cell = Cell { v: 1, w: 2 };
                 }
                 (None, Err(refused)) => panic!("f({params}) should build: {refused}"),
                 (Some(code), Ok(_)) => panic!("f({params}) should be refused with {code}"),
+            }
+        }
+
+        // The same for what `f` returns: the constant, its type, the component
+        // the specification reads, and the code.
+        let results: &[(&str, &str, &str, Option<&str>)] = &[
+            ("const C: Head = Head { whole: 1, rem: 2 };", "Head", ".rem", None),
+            ("const C: [[i64; 2]; 3] = [[1; 2]; 3];", "[[i64; 2]; 3]", "[0][0]", None),
+            (
+                "const C: Row = Row { tag: 1, cells: [1; 3], ok: true, side: Side::Left };",
+                "Row",
+                ".tag",
+                None,
+            ),
+            ("const C: Grid = Grid { rows: [CELL; 16] };", "Grid", ".rows[0].v", Some("P004")),
+            ("const C: [Cell; 2] = [CELL; 2];", "[Cell; 2]", "[0].v", Some("P004")),
+            ("const C: Outer = Outer { inner: CELL };", "Outer", ".inner.v", Some("P004")),
+            ("const C: Deep = Deep { m: [[1; 2]; 2] };", "Deep", ".m[0][0]", Some("P004")),
+        ];
+        for &(items, ty, read, refusal) in results {
+            let source = format!(
+                "{TYPES}{items}\nfn f(n: i32) -> {ty} {{ return C; }}\n\
+                 spec S {{ fn holds() forall {{ assert(f(1){read} == 1); }} }}"
+            );
+            let charged: Vec<(String, u32)> =
+                inference_analysis::adapter_frame_sizes(&type_check(&source))
+                    .into_iter()
+                    .map(|(key, bytes)| (key.to_string(), bytes))
+                    .collect();
+            let built = crate::utils::codegen_with_options_no_analysis(
+                &source,
+                inference_wasm_codegen::CodegenOptions {
+                    mode: inference_wasm_codegen::CompilationMode::Proof,
+                    ..inference_wasm_codegen::CodegenOptions::default()
+                },
+            );
+            match (refusal, built) {
+                (None, Ok(output)) => {
+                    let emitted = emitted_adapter_frames(output.wasm());
+                    assert_eq!(emitted.len(), 1, "f returns {ty}: {emitted:?}");
+                    assert_eq!(charged, emitted, "f returns {ty}");
+                }
+                (Some(code), Err(refused)) => {
+                    assert!(refused.to_string().contains(code), "f returns {ty}: {refused}");
+                    assert_eq!(charged, [], "f returns {ty} and has no adapter to charge");
+                }
+                (None, Err(refused)) => panic!("f returning {ty} should build: {refused}"),
+                (Some(code), Ok(_)) => panic!("f returning {ty} should be refused with {code}"),
             }
         }
     }

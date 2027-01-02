@@ -1,0 +1,74 @@
+// Calls that return a struct or an array, made from specifications. The
+// compiled function stores such a result through an address the caller hands it,
+// which no obligation can name, so each component of the result is the value of a
+// function of its own that the proof build adds to the module: it calls the real
+// function and returns that one component. No function here can trap, so no claim
+// has to bound its inputs: `+` wraps in a specification, and `advance` says the
+// same of its own.
+struct Head {
+  whole: u64;
+  rem: u32;
+}
+
+// A struct from scalars.
+fn encode(whole: u64, rem: u32) -> Head {
+  return Head { whole: whole, rem: rem };
+}
+
+// A struct from a struct.
+fn advance(h: Head, x: u64) -> Head {
+  return Head { whole: wrapping(h.whole + x), rem: h.rem };
+}
+
+// An array of elements narrower than a machine word.
+fn swap(a: [i16; 2]) -> [i16; 2] {
+  return [a[1], a[0]];
+}
+
+// One scalar, from what another call returned.
+fn older(h: Head, now: u64) -> bool {
+  return h.whole < now;
+}
+
+spec Heads {
+  // Each result is the argument of the next call, and two results are compared
+  // whole.
+  fn two_advances_equal_one(h: Head, x: u64, y: u64) forall {
+    let mid: Head = advance(h, x);
+    let twice: Head = advance(mid, y);
+    let once: Head = advance(h, x + y);
+    assert(twice == once);
+  }
+
+  // Every component, each with a claim of its own.
+  fn an_encoded_head_keeps_its_parts_and_advances() forall {
+    let whole: u64 = @;
+    let rem: u32 = @;
+    let start: Head = encode(whole, rem);
+    assert(start.whole == whole);
+    assert(start.rem == rem);
+    let next: Head = advance(start, 1);
+    assert(next.whole == whole + 1);
+    assert(next.rem == rem);
+  }
+}
+
+spec Shapes {
+  // Elements of an array result, and the whole of one against a drawn array.
+  fn swapping_twice_changes_nothing() forall {
+    let a: [i16; 2] = @;
+    let once: [i16; 2] = swap(a);
+    assert(once[0] == a[1]);
+    let twice: [i16; 2] = swap(once);
+    assert(twice == a);
+  }
+
+  // The functions `Heads` applies, from a second specification: a result as the
+  // argument of a statement call, which claims only that the call finishes, and
+  // of a call that returns a scalar.
+  fn an_encoded_head_is_not_older_than_itself(whole: u64) forall {
+    let h: Head = encode(whole, 5);
+    older(h, 0);
+    assert(!older(h, h.whole));
+  }
+}

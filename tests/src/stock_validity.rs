@@ -42,8 +42,8 @@
 //!   asserts about it. The *merged* artifact is gated by the linked corpus in
 //!   `rocq_typecheck.rs`.
 //!
-//! So the table's split is 50 valid and 9 rejected, where `infc --mode proof`
-//! run over the same directory reaches 43 modules and refuses 16: the seven
+//! So the table's split is 51 valid and 9 rejected, where `infc --mode proof`
+//! run over the same directory reaches 44 modules and refuses 16: the seven
 //! linked fixtures are the difference, in the direction of this gate covering
 //! more rather than less.
 
@@ -240,6 +240,12 @@ mod gate {
             why: "calls that take a struct or an array, each applied through a scalar adapter the \
                   proof build appends — an ordinary function, so the module stays one any tool \
                   reads",
+        },
+        Fixture {
+            stem: "spec_aggregate_results",
+            expected: StockValid(AggregateLeaves),
+            why: "calls that return a struct or an array, each component read through a scalar \
+                  adapter of its own, which reserves the result in its frame",
         },
         Fixture {
             stem: "spec_array_repeat",

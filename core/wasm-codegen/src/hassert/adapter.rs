@@ -46,10 +46,6 @@ pub(crate) enum AdapterWord {
     Result,
     /// The word with this ordinal, among the leaves of a result the callee stores
     /// through a pointer. A 128-bit leaf is two words, the low one first.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a call whose result is stored through a pointer is refused")
-    )]
     ResultWord(u32),
 }
 
