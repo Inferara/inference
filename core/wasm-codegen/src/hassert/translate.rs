@@ -5972,7 +5972,7 @@ impl<'a> SpecFnTranslator<'a> {
         class: HNumType,
         candidates: &[&AggValue],
     ) -> AggValue {
-        if self.refuse_partial_element_in_antecedent(chain, index, candidates) {
+        if self.refuse_partial_element_in_negative_position(chain, index, candidates) {
             return AggValue::Sentinel;
         }
         // The definition spells the index once in its range bound and once per
@@ -6026,29 +6026,31 @@ impl<'a> SpecFnTranslator<'a> {
         AggValue::Scalar(element)
     }
 
-    /// Refuses, with [`PCode::P002`], an element about to be pinned inside a
-    /// universal `assume` when the index, or one of the elements it could
+    /// Refuses, with [`PCode::P002`], an element about to be pinned in a
+    /// negative position when the index, or one of the elements it could
     /// select, can fail to denote, and returns whether it did.
     ///
-    /// The pinned element is a group `∃v. (def ∧ rest)` whose definition names
-    /// the index and every candidate, and inside an antecedent that group sits
-    /// in negative position: the hazard
+    /// There are two such positions: a universal `assume`, which is an
+    /// antecedent, and a `unique` block, which is read again as the premise of
+    /// every rival. The pinned element is a group `∃v. (def ∧ rest)` whose
+    /// definition names the index and every candidate, with the hazard
     /// [`Self::refuse_partial_wide_in_antecedent`] describes. Where one of those
     /// terms does not denote — it applies a function that traps, or divides by
-    /// zero — a `rest` false of every witness refutes the group, and the
-    /// assumption excludes that input instead of leaving the claim undefined
-    /// there. A constant index is immune, because the one element it reads stays
+    /// zero — a `rest` false of every witness refutes the group: the assumption
+    /// then excludes that input, or the premise that rival, instead of leaving
+    /// the claim undefined there. A constant index is immune, because the one element it reads stays
     /// inside the atom that reads it. So is an index that always denotes into
     /// elements that always denote, such as a drawn index into a drawn array:
     /// the definition then has exactly one witness where the index is in range,
     /// and none where the element does not exist.
-    fn refuse_partial_element_in_antecedent(
+    fn refuse_partial_element_in_negative_position(
         &mut self,
         chain: ExprId,
         index: &HTerm,
         candidates: &[&AggValue],
     ) -> bool {
-        if self.antecedent == 0 {
+        let in_unique = self.unique_nesting > 0;
+        if !in_unique && self.antecedent == 0 {
             return false;
         }
         let partial = term_may_fail(index)
@@ -6067,7 +6069,7 @@ impl<'a> SpecFnTranslator<'a> {
         self.error(
             PCode::P002,
             self.arena[chain].location,
-            partial_element_in_antecedent_message(&ty),
+            partial_element_message(&ty, in_unique),
         );
         true
     }
@@ -7265,16 +7267,37 @@ fn wide_in_antecedent_message(op: &str, number: NumberType, partiality: WidePart
 }
 
 /// The [`PCode::P002`] diagnostic for an element of type `ty` read at a
-/// non-constant index inside a universal `assume`, when the index or one of the
-/// elements it could select can fail to denote.
-fn partial_element_in_antecedent_message(ty: &str) -> String {
+/// non-constant index inside a `unique` block, or else a universal `assume`,
+/// when the index or one of the elements it could select can fail to denote.
+///
+/// A value a `unique` block draws does not exist outside it, so there the
+/// element cannot always be read earlier, and the message offers a split on the
+/// index as well.
+fn partial_element_message(ty: &str, in_unique: bool) -> String {
+    let (place, harm, remedy) = if in_unique {
+        (
+            "a `unique` block",
+            "could rule a rival out instead of leaving its premise undefined",
+            "read the element before the block if nothing the block draws decides it, or branch \
+             on the index and read each element at a constant one, as in `if i == 0 { assert(a[0] \
+             > 0); }`"
+                .to_string(),
+        )
+    } else {
+        (
+            "an assumption",
+            "would rule the input out instead of leaving the assumption undefined",
+            format!(
+                "read the element before the assumption, as in `let v: {ty} = a[i];`, and state \
+                 the assumption over `v`"
+            ),
+        )
+    };
     format!(
-        "an element read at a non-constant index has no encoding inside an assumption when the \
-         index or one of the elements can fail to have a value: the read names the element by a \
-         separate definition over the index and every element it could be, and where one of \
-         them has no value — a call that traps, a division by zero — that definition would rule \
-         the input out instead of leaving the assumption undefined; read the element before the \
-         assumption, as in `let v: {ty} = a[i];`, and state the assumption over `v`"
+        "an element read at a non-constant index has no encoding inside {place} when the index or \
+         one of the elements can fail to have a value: the read names the element by a separate \
+         definition over the index and every element it could be, and where one of them has no \
+         value — a call that traps, a division by zero — that definition {harm}; {remedy}"
     )
 }
 
