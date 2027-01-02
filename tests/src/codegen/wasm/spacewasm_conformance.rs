@@ -275,6 +275,7 @@ mod spacewasm_conformance_tests {
         Maxima(4, 3, 3),
     ),
     ("codegen/wasm/short_circuit/short_circuit.wasm", Maxima(5, 5, 5)),
+    ("codegen/wasm/spec_adapter_discharge/spec_adapter_discharge.wasm", Maxima(2, 5, 8)),
     (
         "codegen/wasm/spec_aggregate_arguments/spec_aggregate_arguments.wasm",
         Maxima(2, 3, 4),

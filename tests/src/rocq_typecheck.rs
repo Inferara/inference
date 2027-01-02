@@ -165,6 +165,7 @@ pub(crate) mod gate {
         ("spec_aggregate_arguments.inf", "spec_aggregate_arguments"),
         ("spec_aggregate_results.inf", "spec_aggregate_results"),
         ("spec_wide_results.inf", "spec_wide_results"),
+        ("spec_adapter_discharge.inf", "spec_adapter_discharge"),
         ("spec_array_repeat.inf", "spec_array_repeat"),
         ("spec_module_consts.inf", "spec_module_consts"),
         ("spec_bounded_iteration.inf", "spec_bounded_iteration"),
@@ -5117,6 +5118,106 @@ End Host.
         }
     }
 
+    /// The committed golden for `spec_adapter_discharge.inf`, the small fixture
+    /// whose claims about scalar adapters are discharged in full downstream.
+    /// Regenerate with the `#[ignore]`d [`regenerate::regenerate_adapter_discharge_v`]
+    /// after an intentional emitter change.
+    fn adapter_discharge_golden_path() -> PathBuf {
+        get_test_data_path().join("rocq").join("spec_adapter_discharge.v")
+    }
+
+    /// The proof-mode `.v` for the discharged adapter fixture must match its
+    /// committed golden byte-for-byte: a downstream proof is about these exact
+    /// bytes. The golden must apply the adapter of each result leaf where the
+    /// source reads that leaf.
+    #[test]
+    fn spec_adapter_discharge_matches_committed_v_golden() {
+        let generated = generate_v("spec_adapter_discharge.inf", "spec_adapter_discharge");
+        let golden_path = adapter_discharge_golden_path();
+        let golden = std::fs::read_to_string(&golden_path).unwrap_or_else(|e| {
+            panic!(
+                "read {} ({e}); regenerate with \
+                 `cargo test -p inference-tests regenerate_adapter_discharge_v -- --ignored`",
+                golden_path.display()
+            )
+        });
+        assert_eq!(
+            generated,
+            golden,
+            "proof-mode `.v` for spec_adapter_discharge.inf drifted from the committed golden \
+             {}; if the emitter change was intentional, regenerate with \
+             `cargo test -p inference-tests regenerate_adapter_discharge_v -- --ignored`",
+            golden_path.display()
+        );
+
+        // Adapters of one function take the same arguments, so `coqc` would accept
+        // one leaf's for another of the same type.
+        assert!(
+            golden.contains(
+                "  mod_funcs :=\n    revise ::\n    below ::\n    note ::\n    \
+                 revise_result_amount_lo ::\n    revise_result_amount_hi ::\n    \
+                 revise_result_delta ::\n    revise_result_level ::\n    \
+                 revise_result_kind ::\n    below_result ::\n    note_call ::\n    nil;"
+            ),
+            "the obligations below apply functions by these positions:\n{golden}"
+        );
+        let app = |position: usize, args: &[String]| {
+            format!("(T_app {position} ({} :: nil))", args.join(" :: "))
+        };
+        let slots = |ns: &[usize]| ns.iter().map(|n| format!("(T_local {n}%N)")).collect::<Vec<_>>();
+        let equal = |l: &str, r: usize| {
+            format!(
+                "(HA_not (term_eq (T_relop T_i32 (Relop_i ROI_eq) {l} (T_local {r}%N)) \
+                 (T_const (Vi32 0))))"
+            )
+        };
+        let entry = slots(&[0, 1, 2, 3, 4]);
+        let revision = |args: &[usize]| [3, 4, 5, 6, 7].map(|leaf| app(leaf, &slots(args)));
+        let revised = revision(&[0, 1, 2, 3, 4, 5, 6]);
+        let bare = |term: &str| term[1..term.len() - 1].to_owned();
+        let next = revision(&[5, 0, 1, 2, 3, 4, 4]);
+        for (hspec, expected) in [
+            (
+                "hspec1",
+                vec![
+                    format!(
+                        "(W_true (W_rel WR_eq ({}, {}) (T_local 1%N, T_local 2%N)))",
+                        bare(&revised[0]),
+                        bare(&revised[1])
+                    ),
+                    equal(&revised[2], 3),
+                    equal(&revised[3], 0),
+                    equal(&revised[4], 6),
+                ],
+            ),
+            (
+                "hspec2",
+                vec![format!(
+                    "(term_eq {} (T_const (Vi32 0)))",
+                    app(8, &[&entry[..], &entry].concat())
+                )],
+            ),
+            (
+                "hspec3",
+                vec![format!(
+                    "(T_relop T_i32 (Relop_i ROI_eq) {} (T_relop T_i32 (Relop_i (ROI_lt SX_S)) \
+                     (T_local 3%N) (T_local 5%N)))",
+                    app(8, &[&entry[..], &next].concat())
+                )],
+            ),
+            ("hspec4", vec![app(9, &entry).replacen("T_app", "HA_app_ok", 1)]),
+        ] {
+            let head = format!(
+                "Definition spec_adapter_discharge__AdapterDischarge_{hspec} : hassert :="
+            );
+            let (_, body) = golden.split_once(&head).unwrap_or_else(|| panic!("no {hspec}"));
+            let body = body.split_once("\nDefinition").map_or(body, |(body, _)| body);
+            for part in expected {
+                assert!(body.contains(&part), "{hspec} must hold {part}:\n{body}");
+            }
+        }
+    }
+
     /// Committed `.v` golden for the repeated-array-literal fixture. Regenerate
     /// with the `#[ignore]`d [`regenerate::regenerate_array_repeat_v`] after an
     /// intentional emitter change.
@@ -6216,6 +6317,7 @@ End Host.
     #[cfg(test)]
     mod regenerate {
         use super::{
+            adapter_discharge_golden_path,
             aggregate_arguments_golden_path, aggregate_results_golden_path,
             aggregate_values_golden_path,
             array_repeat_golden_path, bounded_iteration_golden_path,
@@ -6317,6 +6419,13 @@ End Host.
         fn regenerate_wide_results_v() {
             let v = generate_v("spec_wide_results.inf", "spec_wide_results");
             write_golden(&v, &wide_results_golden_path());
+        }
+
+        #[test]
+        #[ignore]
+        fn regenerate_adapter_discharge_v() {
+            let v = generate_v("spec_adapter_discharge.inf", "spec_adapter_discharge");
+            write_golden(&v, &adapter_discharge_golden_path());
         }
 
         #[test]

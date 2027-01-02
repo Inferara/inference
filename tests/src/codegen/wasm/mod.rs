@@ -62,6 +62,7 @@ mod self_extern_escape;
 mod short_circuit;
 mod spacewasm_conformance;
 mod spacewasm_gate;
+mod spec_adapter_discharge;
 mod spec_aggregate_arguments;
 mod spec_aggregate_results;
 mod spec_wide_results;

@@ -13,8 +13,8 @@ name: Rocq real libraries (wasm-to-v)
 #   * the real-library job type-checks every gated module against the real
 #     libraries, including the PRIVATE wasm-verifier one. That needs a runner
 #     carrying those libraries, so it skips loudly where none is configured.
-#   * the selected-artifact job asks pinned verifier B to discharge ten exact
-#     fresh artifacts and requires the twenty-three-proved/one-refuted result.
+#   * the selected-artifact job asks pinned verifier B to discharge eleven exact
+#     fresh artifacts and requires the twenty-five-proved/one-refuted result.
 
 on:
   push:
@@ -289,13 +289,13 @@ jobs:
   # pull_request_target.
   #
   # WASM_VERIFIER_DISCHARGER must resolve to verifier B
-  # ba405bf6b8444be6394fcce49a61bd52acb09754's
+  # ac08f2752b352966e659e5ffd0c58d085adc24cf's
   # ci/discharge/run-docker-case.sh. The adapter itself requires that clean B
   # revision and implements the protocol-1 single-case executable contract.
   selected-artifact-discharge:
     name: Selected-artifact discharge
     # This job's configured adapter is verifier B
-    # ba405bf6b8444be6394fcce49a61bd52acb09754 ci/discharge/run-docker-case.sh.
+    # ac08f2752b352966e659e5ffd0c58d085adc24cf ci/discharge/run-docker-case.sh.
     needs: dischargeability-gate
     if: needs.dischargeability-gate.outputs.present == 'true'
     runs-on: ${{ vars.WASM_VERIFIER_RUNNER }}
@@ -316,7 +316,7 @@ jobs:
           esac
           cargo +1.98.0 fetch --locked
 
-      - name: Discharge the ten selected fresh artifacts
+      - name: Discharge the eleven selected fresh artifacts
         env:
           INFERENCE_WASM_VERIFIER_DISCHARGER: ${{ vars.WASM_VERIFIER_DISCHARGER }}
           INFERENCE_ROCQ_DISCHARGE_REQUIRED: '1'
@@ -325,7 +325,7 @@ jobs:
           cargo +1.98.0 test -p inference-tests --locked --offline --verbose \
             "rocq_dischargeability::direct::configured_dischargeability_gate" \
             -- --exact --nocapture 2>&1 | tee selected-discharge.log
-          marker='rocq-discharge: result=pass cases=10 proved=23 refuted=1'
+          marker='rocq-discharge: result=pass cases=11 proved=25 refuted=1'
           if marker_count=$(awk -v marker="$marker" \
             '$0 == marker { count++ } END { print count + 0 }' selected-discharge.log)
           then
@@ -339,13 +339,13 @@ jobs:
           esac
           if [ "$marker_count" -ne 1 ]; then
             echo "::error::selected-artifact discharge emitted $marker_count exact success \
-          markers; expected exactly one ten-case, twenty-three-proved, one-refuted marker"
+          markers; expected exactly one eleven-case, twenty-five-proved, one-refuted marker"
             exit 1
           fi
           {
             echo "### Selected-artifact dischargeability: CHECKED"
             echo
-            echo "Exactly ten fresh artifacts discharged: twenty-three endpoints proved,"
+            echo "Exactly eleven fresh artifacts discharged: twenty-five endpoints proved,"
             echo "one false-spec endpoint refuted, against pinned verifier B."
           } >> "$GITHUB_STEP_SUMMARY"
 
