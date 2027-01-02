@@ -38,6 +38,7 @@ mod i128_arith;
 mod i128_plumbing;
 mod extern_import;
 mod extern_link;
+mod extern_link_adapters;
 mod extern_link_adopt;
 mod extern_link_exec;
 mod extern_link_frames;

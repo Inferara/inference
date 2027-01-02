@@ -87,7 +87,7 @@ The IR omits everything an Inference specification can never contain, so an ill-
 
 ### Symbolic function references
 
-`HFnRef(pub String)` stores a WASM name-section symbol (what code generation writes via `FnKey::Display`, e.g. `is_prime`, `lib.arith.add`, `Point.new`). The crate treats the string as opaque and non-empty; it never resolves it. Because the static linker deletes imports and shifts every function index, an index-based reference would need remapping at link time, whereas a symbolic one is carried through the merge untouched and resolved to a `mod_funcs` index only by `wasm-to-v`, which alone knows the emitted module's final function layout.
+`HFnRef(pub String)` stores a WASM name-section symbol (what code generation writes via `FnKey::Display`, e.g. `is_prime`, `lib.arith.add`, `Point.new`, or `advance$result.rem` for a scalar adapter of `advance`). The crate treats the string as opaque and non-empty; it never resolves it. Because the static linker deletes imports and shifts every function index, an index-based reference would need remapping at link time, whereas a symbolic one is carried through the merge untouched and resolved to a `mod_funcs` index only by `wasm-to-v`, which alone knows the emitted module's final function layout.
 
 ### Smart constructors
 

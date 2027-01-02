@@ -34,10 +34,14 @@ pub(crate) struct Runner {
 
 impl Runner {
     pub(crate) fn of(source: &str) -> Self {
-        let output = codegen_output_with_mode(source, CompilationMode::Proof);
+        Self::of_module(codegen_output_with_mode(source, CompilationMode::Proof).wasm())
+    }
+
+    /// Runs a finished module, one the linker wrote for instance.
+    pub(crate) fn of_module(wasm: &[u8]) -> Self {
         let engine = Engine::default();
-        let module = Module::new(&engine, with_adapters_exported(output.wasm()))
-            .expect("the module compiles");
+        let module =
+            Module::new(&engine, with_adapters_exported(wasm)).expect("the module compiles");
         let mut store = Store::new(&engine, ());
         let instance = Instance::new(&mut store, &module, &[]).expect("it instantiates");
         Self { store, instance }
@@ -187,7 +191,18 @@ pub(crate) fn assert_components_agree(
     params: &[Param],
     result: &[(&str, Leaf)],
 ) {
-    let mut runner = Runner::of(source);
+    assert_components_agree_in(&mut Runner::of(source), source, callee, params, result);
+}
+
+/// [`assert_components_agree`] over a module already running; `source` is what a
+/// failure shows.
+pub(crate) fn assert_components_agree_in(
+    runner: &mut Runner,
+    source: &str,
+    callee: &str,
+    params: &[Param],
+    result: &[(&str, Leaf)],
+) {
     for round in 0..WORDS.len() {
         // What the adapter takes, and what the function behind it takes.
         let mut leaves = Vec::new();

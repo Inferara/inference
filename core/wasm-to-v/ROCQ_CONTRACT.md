@@ -1253,6 +1253,8 @@ routine](#synthesized-128-bit-routines) taken from a library may keep a name
 without that character. Code generation writes no obligation that applies a
 routine and refuses a program function named with its prefix, and the linker
 leaves no library's routine under a name the program's obligations apply.)
+A proof build's [scalar adapters](#scalar-adapters) are a third kind of name,
+held apart from the other two by a `$` and by having no `::`.
 
 - **compiled from source** — `FnKey::name_section_symbol`, the
   function's file-qualified name over the alphabet `[A-Za-z0-9_.]`
@@ -1288,7 +1290,15 @@ leaves no library's routine under a name the program's obligations apply.)
   names no module at all; the host one names a module whose body the
   embedder supplies at run time, so it is never spliced in and a merged
   symbol minted for it would name a function the merged module does not
-  define.
+  define;
+- **generated for an obligation** — `inference_fn_key::adapter_name`, the
+  callee's own symbol followed by `$` and what the adapter returns
+  (`lib.advance$result.rem`). A compiled function's symbol never contains
+  `$`, and an adapter's never contains `::`, because its callee is always a
+  function of this program (`P005` otherwise). It is the missing `::` that
+  separates it from a linked body: a foreign module may put a `$` in a
+  debug name, and the merge writes that name behind the module's own
+  (`mathlib::#total$result`).
 
 An obligation about a linked external therefore resolves only against
 the **merged** module. Translating the compiler's direct output instead
@@ -1309,9 +1319,11 @@ string it would write is one the output's name section already carries.
 None of these separators survives into the `.v`:
 `sanitize_rocq_identifier` maps every byte outside `[A-Za-z0-9_]` to `_`
 and collapses the runs, so `mathlib.sum`, `mathlib::sum` and
-`mathlib::#sum` all name `Definition mathlib_sum`. The separators are a
-**resolution** device, read from the raw name-section string before
-sanitization.
+`mathlib::#sum` all name `Definition mathlib_sum`, and `advance$result.rem`
+names `Definition advance_result_rem`. Where two functions of one module
+arrive at the same name, the later one takes its index in the `.wasm` as a
+suffix (`advance_result_rem_5`). The separators are a **resolution** device,
+read from the raw name-section string before sanitization.
 
 That does not mean every emitted identifier is what it always was. An
 entry-file function's symbol, and a specification function's symbol (bare
@@ -2096,7 +2108,7 @@ matter when reading a goal that will not close:
 A **bare call statement** in a specification body emits `HA_app_ok`; a
 call in *term* position emits `T_app` and requires a single scalar
 result (`P005` otherwise), a struct or array result being one `T_app`
-per scalar leaf. The bare-call form is what to write when the
+per scalar leaf and a 128-bit one two. The bare-call form is what to write when the
 property wanted is "this call is total on this envelope", since it
 carries every result arity, void included.
 
@@ -2209,7 +2221,8 @@ that implements it, after every function derived from the source:
 `__inf_mul128_u`, `__inf_mul128_s`, `__inf_divmod128_u`, `__inf_divmod128_s`,
 in that order, each only when used. In the `.v` they are ordinary
 `module_func` definitions named `f_inf_mul128_u` and so on. In a module that
-is not linked they are listed last in `mod_funcs`.
+is not linked only the [scalar adapters](#scalar-adapters) come after them in
+`mod_funcs`.
 
 A linked module keeps one copy of each. The linker drops a library's routine when
 its name, signature and body bytes equal those of a copy the module already has,
@@ -2266,6 +2279,68 @@ committed as `tests/test_data/rocq/wide_div_routines.v` and checked by
 `the_divide_routines_print_the_bodies_their_specifications_read`, and the
 same drift test holds them to the wasm-verifier definitions.
 
+## Scalar adapters
+
+`T_app` and `HA_app_ok` apply a function to a `list term`, and a term is one
+scalar. A compiled function that takes a struct or an array takes its address,
+and one that returns a struct, an array or a 128-bit integer stores it through an
+address its caller passes, so neither can be applied as it stands. A proof build
+therefore adds, for each such function its obligations call, functions that can:
+a *scalar adapter* takes every argument word by word, writes the structs and
+arrays into its own frame, calls the function, and returns one word. The
+obligation applies the adapter, and a claim over a whole result is one
+application per word.
+
+The words of a value are its scalar leaves in declaration order, struct fields as
+written and arrays by ascending index, with a 128-bit integer as two words, low
+first. The name says which word comes back:
+
+| `name`-section string | Returns | `Definition` in the `.v` |
+| --- | --- | --- |
+| `older$result` | the scalar a function returns that takes a struct or an array | `older_result` |
+| `advance$result.rem`, `row$result.0.1` | the leaf at that path of a struct or an array | `advance_result_rem`, `row_result_0_1` |
+| `decode$result.lo`, `decode$result.hi` | a half of a 128-bit integer; a 128-bit leaf adds the same two after its path | `decode_result_lo`, `decode_result_hi` |
+| `log$call` | nothing: `HA_app_ok` applies it where a statement calls a function that returns nothing | `log_call` |
+
+**One shape.** The body does not vary with the signature, so a proof about an
+adapter can be written once and instantiated:
+
+1. the prologue lowers `global 0` by the frame's size, a multiple of 16, and keeps
+   the result in the one local the body declares, `__frame_ptr`, right after the
+   parameters. The frame is not cleared;
+2. each word of each struct or array argument is stored, in parameter order, at the
+   leaf's declared width, with the offset in the instruction's `offset` field;
+3. the call: first `__frame_ptr`, when the function stores its result through a
+   pointer, then the arguments in order. A struct or an array is passed as
+   `__frame_ptr` plus a constant, the constant zero included, and any other argument
+   as its parameter or its two;
+4. a result stored through a pointer is at the start of the frame, before the
+   arguments' slots, and the word the adapter returns is loaded from there at the
+   leaf's declared width and signedness;
+5. the epilogue raises `global 0` back, and the body runs off its end, with no
+   `return`.
+
+**What a proof may rely on.** All the adapters of one function that return a word of
+a result stored in memory have the same parameters and are the same instructions up
+to the final load in step 4. So they reach the call in the same state and trap on the
+same arguments: either every word of a result denotes or none does. That is what
+makes a claim about the words a claim about one result.
+
+An adapter exists only when an obligation of the module applies it, and only in a
+proof build. It has no export and appears in neither `inference.spec_funcs` nor any
+obligation as its subject. Adapters come after every function derived from the source
+and after the 128-bit routines, in the order of the functions they call and then of
+the words they return, so in a module that is not linked they move the index of no
+function that is not an adapter. A linked module puts them where it puts every function of the program,
+before the bodies the merge adds; their `BI_call` is renumbered with the rest. A
+library's own adapters never cross the merge (see
+[Custom WASM sections](#custom-wasm-sections)).
+
+`tests/test_data/rocq/spec_aggregate_arguments.v`, `spec_aggregate_results.v` and
+`spec_wide_results.v` hold printed examples. Which calls take an adapter and which are
+refused is in
+[specification-obligations.md](../wasm-codegen/docs/specification-obligations.md#calls-that-take-or-return-an-aggregate).
+
 ## Custom WASM sections
 
 Two custom sections carry proof-mode metadata through codegen → linker →
@@ -2306,7 +2381,11 @@ disagree cannot launder its inconsistency into a merged module. Only
 universal obligations are adopted; a reachability obligation resolves its
 `reach_func` through the name section
 (`classify_reachability_targets`) and an adopted one would name a
-function the merged module does not contain.
+function the merged module does not contain. A universal obligation that
+applies one of the library's own [scalar adapters](#scalar-adapters) cannot
+be adopted either: only what an import reaches is merged and no function
+calls an adapter, so the link fails and says what to state instead
+(`LinkError::AdoptedObligationUnmergedSymbol`).
 
 ### `inference.spec_funcs` (unchanged)
 
@@ -2457,7 +2536,7 @@ entries are matched by name, not position.
   | Code | Condition |
   | --- | --- |
   | P001 | Body is `assume`-quantified. `assume` is not a quantifier — it only reinterprets a failing path as a filtered-out one for an enclosing `forall` — so a standalone `assume` body states no property. (`forall`/plain bodies translate to `ValidSpec` obligations; `exists`/`unique` bodies to reachability obligations; nested `exists`/`assume` blocks are supported in every translatable body) |
-  | P002 | A construct with no assertion encoding: `loop`, `break`, `**`, a string literal, an array/struct literal read in scalar term position or written at a shape outside the representable surface, or an access chain the element encoding cannot pin — one carrying more than one non-constant index, or one whose non-constant index lands on an aggregate rather than a scalar leaf — or, inside a universal `assume` or a `unique` block of a `forall` body, an element read at a non-constant index when the index or one of the elements it could select can fail to denote (a call's result, a division by anything but a constant other than `0` and `-1`), since the element's definition would then exclude the failing input from the assumption, or the failing rival from the premise it has to satisfy. Four of these carry their own message rather than the shared no-encoding template, because the template's "this has no encoding; move the logic into a helper" is false or useless for them: `loop` (a loop's purpose in a specification is exactly what quantifying an index and constraining it says directly), an out-of-surface literal (literals encode now — the restriction is the shape, and the helper remedy dead-ends because a compound call result is P005 and a compound call argument P004: a `T_app` symbol resolves to the compiled function, whose real signature takes and returns pointers, so leaf-expanding an application would change its arity and detach the symbol from the function it names), and each of the two access-chain cases |
+  | P002 | A construct with no assertion encoding: `loop`, `break`, `**`, a string literal, an array/struct literal read in scalar term position or written at a shape outside the representable surface, or an access chain the element encoding cannot pin — one carrying more than one non-constant index, or one whose non-constant index lands on an aggregate rather than a scalar leaf — or, inside a universal `assume` or a `unique` block of a `forall` body, an element read at a non-constant index when the index or one of the elements it could select can fail to denote (a call's result, a division by anything but a constant other than `0` and `-1`), since the element's definition would then exclude the failing input from the assumption, or the failing rival from the premise it has to satisfy. Four of these carry their own message rather than the shared no-encoding template, because the template's "this has no encoding; move the logic into a helper" is false or useless for them: `loop` (a loop's purpose in a specification is exactly what quantifying an index and constraining it says directly), an out-of-surface literal (literals encode now — the restriction is the shape, and the helper remedy dead-ends because a call can neither take nor return a value of such a shape, P004: a [scalar adapter](#scalar-adapters) passes a struct or an array leaf by leaf, and this one has no leaf tree), and each of the two access-chain cases |
   | P003 | Reassignment (`Stmt::Assign`) in a specification body. A permanent rule, not a pending feature: a specification names values, not storage, so every name stands for one value throughout the claim — which is what lets the translation read a name as the same term wherever it appears. Mutation would need per-branch value versioning across quantifier scopes for no expressive gain over a fresh `let` |
   | P004 | A type with no place in a specification term — `()`, a string, a function type — or an aggregate outside the representable surface: arrays of scalars at any rank and structs whose fields are scalars or one-dimensional scalar arrays (the executable aggregate `@` surface, bounded by analysis rules A027/A028). Further wordings live under this code: an aggregate read *whole* where a term is required (its type is nameable, it is just not a term), a call that takes or returns a struct or an array of an unrepresentable shape or from an `exists`/`unique` body, and any *aggregate* parameter of an `exists`/`unique` body, whose obligation denotes against a real frame in which the parameter is one pointer local. A non-scalar, non-aggregate parameter there is unrepresentable for the first reason instead, and takes the first wording |
   | P005 | A call that cannot be represented as a `T_app`/`HA_app_ok` term: an *unbound* external function or a *host*-bound one (`use … from host::…`; only a *linked* bound extern resolves, since only its body is merged into the artifact the obligation is about — see [T_app resolution discipline](#t_app-resolution-discipline)), an instance method, an unresolved target, a non-deterministic-bodied callee, a function declared inside a `spec` block (a spec free function, or an associated function of a struct the spec declares — not part of the module the obligations are about, since a `forall`/plain spec function is omitted from the module record and both the linker and this translator drop specification functions from an applied symbol's candidates; the remedy is to move it, or its struct, to file scope), an external function that takes or returns a struct or an array or returns a 128-bit integer, a call whose arguments come to more than 1000 scalar leaves, or, in term position, a `()` result |

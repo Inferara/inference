@@ -9650,6 +9650,32 @@ fn a_specification_function_sharing_an_applied_symbol_is_not_a_carrier() {
     assert_eq!(name_at(&out.wasm, 2), "mathlib::#helper");
 }
 
+/// A `$` in a name means nothing to the merge. A library function this merge does
+/// fold in may be named like a scalar adapter, by a debug name of its own, and it is
+/// adopted like any other, under a merged name no adapter can have.
+#[test]
+fn a_merged_function_named_like_an_adapter_is_adopted_like_any_other() {
+    let lib = adoption_library(
+        &["double"],
+        false,
+        &["double", "total$result", "spare$call"],
+        &verification_sections(
+            &[("DoubleSpec", vec![])],
+            &universal("DoubleSpec", "DoubleSpec.doubles", "total$result"),
+        ),
+    );
+    let main = adoption_main(&[]);
+
+    let out = link_under(&main, &[("mathlib", &lib)], ExternalSpecPolicy::Adopt)
+        .expect("the closure of `double` reaches the function");
+    let hspecs = linked_hspecs(&out.wasm).expect("hspecs");
+    assert_eq!(
+        adopted_applied_symbol(&hspecs, "mathlib_DoubleSpec"),
+        "mathlib::#total$result"
+    );
+    assert_eq!(name_at(&out.wasm, 2), "mathlib::#total$result");
+}
+
 /// The narrowing drops specification functions; it does not invent a target.
 /// When every carrier is one, the full set stands and the count is reported as
 /// it is — two specification functions of one name are still ambiguous.

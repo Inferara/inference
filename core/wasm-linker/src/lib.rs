@@ -664,9 +664,10 @@ pub enum LinkError {
     /// Adoption only: an adopted obligation applies a function of its library
     /// that this merge did not fold in — one outside the export closure
     /// (`imported: false`) or one of the library's own imports
-    /// (`imported: true`).
+    /// (`imported: true`). A scalar adapter of the library's proof build is always
+    /// outside the closure, since nothing calls or exports one.
     ///
-    /// One variant with a branching render rather than two, because the fault is
+    /// One variant with a branching render rather than three, because the fault is
     /// the same one (the merged module holds no body for the obligation to be
     /// about) and only the repair differs.
     #[error("{}", render_adopted_unmerged_symbol(.module, .spec, .symbol, *.imported))]
@@ -888,7 +889,8 @@ fn render_adopted_symbol_ambiguous(
 
 /// Renders [`LinkError::AdoptedObligationUnmergedSymbol`]. A function the
 /// closure did not reach can be brought in by importing something that reaches
-/// it; a library's own import can never be brought in at all, so the two say
+/// it; a library's own import can never be brought in at all, and neither can a
+/// scalar adapter, which only the library's own obligations name. So the three say
 /// different things.
 fn render_adopted_unmerged_symbol(
     module: &str,
@@ -903,6 +905,20 @@ fn render_adopted_unmerged_symbol(
              own functions. A static merge has no body to splice in for a library's own import, \
              so the merged module holds nothing the obligation could be about. Link without \
              adopting its specifications"
+        );
+    }
+    if let Some(callee) = inference_fn_key::adapter_name::callee(symbol) {
+        return format!(
+            "the obligation linked module `{module}` ships under specification `{spec}` is about \
+             a call to `{callee}`, which takes a struct or an array, or returns a struct, an \
+             array or a 128-bit integer. Such an obligation applies `{symbol}`, an adapter the \
+             library's proof build generated, and only the bodies a satisfied import transitively \
+             reaches cross the merge: no function calls an adapter and no import can name one, so \
+             the merged module holds nothing the obligation could be about. Link without adopting \
+             its specifications. To claim the property in this program, compile the library's \
+             source as part of it; or, in the library, export a function that takes and returns \
+             single scalars and makes the call, state the property over that function, and import \
+             it here"
         );
     }
     format!(

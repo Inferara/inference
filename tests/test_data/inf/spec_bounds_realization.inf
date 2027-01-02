@@ -37,8 +37,8 @@ fn lookup(i: i32) -> i32 {
 // different lowerings, so a guard that rode only on the read would leave every
 // store unproven. `copy_slot` returns nothing, which also makes its obligation
 // the void arity of the realization claim — `HA_app_ok` is emitted at any
-// result arity, where a call in *term* position must have a single scalar
-// result.
+// result arity, where a call in *term* position must have a result for the
+// term to name.
 fn copy_slot(dst: i32, src: i32) {
   let mut buf: [i32; 3] = [1, 2, 3];
   buf[dst] = buf[src];

@@ -525,6 +525,17 @@ verification sections disagree with each other are each a hard `LinkError`
 naming the library, the specification and the symbol — see the
 [Error Reference](#error-reference).
 
+One of those refusals is about how the obligation was written. A proof build
+gives a function that takes or returns a struct or an array, or returns a
+128-bit integer, *scalar adapters*, and an obligation over such a function
+applies those ([Scalar adapters](../wasm-to-v/ROCQ_CONTRACT.md#scalar-adapters)).
+The merge brings over what a satisfied import reaches, and nothing calls an
+adapter, so a library's adapters always stay behind and an obligation over one
+cannot be adopted. The message names the function the claim is about and offers
+three ways on: link without adopting, compile the library's source as part of the
+program, or state the property in the library over an exported function whose
+parameters and result are single scalars.
+
 Adoption carries obligations, not proofs: each arrives as a `ValidSpec` theorem
 with an unfilled proof, to be discharged against the merged module. That is what
 makes it sound across everything the merge changes about the library's
@@ -576,6 +587,10 @@ constant position inside it, that every function restores the stack pointer, and
 that the deepest call chain of the merged module fits the stack. A library that
 fails the first two is refused with `LinkError::LibraryFrameRefused`, which says
 what to change, and a stack too small with `LinkError::StackBudgetExceeded`.
+
+A proof build's scalar adapters are functions of the program with a frame each, so
+the same check covers them: a linked proof build can need more stack than the
+compile build of the same source.
 
 That last check assumes the program's stack is laid out as `infc` lays it out: it
 fills the addresses from 0 up to the initial value of `__stack_pointer`, and
@@ -1050,7 +1065,7 @@ to a same-named `sum` exported by a different module.
 | `LinkError::AdoptedSpecNameCollision { spec, module, contender }` | Adoption only: the name an adopted specification would take is already claimed by a specification the program declares (`contender: None`) or by another library's adopted specification |
 | `LinkError::AdoptedObligationSymbolUnresolved { module, spec, symbol }` | Adoption only: an adopted obligation applies a symbol no function of its own library's `name` section carries |
 | `LinkError::AdoptedObligationSymbolAmbiguous { module, spec, symbol, carriers }` | Adoption only: several functions of the library carry the symbol an adopted obligation applies; `carriers` lists their indices in the library |
-| `LinkError::AdoptedObligationUnmergedSymbol { module, spec, symbol, imported }` | Adoption only: an adopted obligation applies a function of its library that this merge did not fold in — one outside the export closure (`imported: false`) or one of the library's own imports (`imported: true`) |
+| `LinkError::AdoptedObligationUnmergedSymbol { module, spec, symbol, imported }` | Adoption only: an adopted obligation applies a function of its library that this merge did not fold in — one outside the export closure (`imported: false`) or one of the library's own imports (`imported: true`). A symbol that names a scalar adapter has a message of its own, because no import can bring one in |
 | `LinkError::AdoptedSpecSymbolCollision { module, spec, symbol }` | Adoption only: the merged-namespace symbol an adopted specification function would take is one a function of the merged output already carries |
 
 ## Supported Subset

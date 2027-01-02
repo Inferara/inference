@@ -202,7 +202,7 @@ the compiled program executes, at that operator's own width and signedness.
 and an aggregate's value is exactly its ordered scalar leaves. Aggregate comparison in
 *term* position (inside arithmetic) is rejected — there is no aggregate term to compute with.
 
-### Calls That Take or Return an Aggregate, or Return a 128-bit Integer
+### Calls That Take or Return an Aggregate
 
 A compiled function takes a struct or an array by address and stores one it returns, or a
 128-bit integer, through an address its caller hands it, and an address is not something an
@@ -215,7 +215,10 @@ two for a 128-bit integer (#560):
 ```inference
 struct Head { whole: u64; rem: u32; }
 
-fn advance(h: Head, x: u64) -> Head { /* … */ }
+fn advance(h: Head, x: u64) -> Head {
+  let next: Head = Head { whole: wrapping(h.whole + x), rem: h.rem };
+  return next;
+}
 
 spec Heads {
   fn two_advances_equal_one(h: Head, x: u64, y: u64) forall {
@@ -253,27 +256,86 @@ spec Encoding {
 | `back.rem` | `T_app "encode$result.rem"` over those two terms |
 | `decode(h) as u64` | the low half alone |
 | `decode(h) + 1` | a pair of variables that `W_def WB_add` defines over the pair above and `1` |
-| `renumber(e, 7).amount`, a 128-bit field | the pair `renumber$result.amount.lo`, `renumber$result.amount.hi` |
+| `r.amount`, a 128-bit field, after `let r: Entry = renumber(e, 7);` | the pair `renumber$result.amount.lo`, `renumber$result.amount.hi` |
 
 Only the leaves an obligation reads have an adapter in the module. The adapters of one
 function are the same instructions up to the last load, so they trap on the same arguments:
 reading a result leaf by leaf neither loses nor invents a trap.
 
-What a call returns is a value the rest of the specification reads, never a run it can
-observe, so a function that returns an aggregate obeys the same rules as one that takes it:
-the shapes are the ones above, the callee is a function of this program and not an
-`external fn`, and the specification function is `forall`-bodied or plain. Analysis rule
-**A016** lets a call that returns a struct or an array stand only as the whole right-hand side
-of a `let` or `const` (or as a `return` operand), in a specification as in executable code, so
-`advance(h, x).rem` and a statement `advance(h, x);` have to go through a name. A call that
-returns a 128-bit integer can stand anywhere, as `decode(h)` does above. A statement
-`decode(h);` claims that the call finishes, over the adapter of the low half.
+A function that takes and returns single scalars has no adapter. Its obligation applies it
+directly, and a `u128` or `i128` parameter does not change that: it is two words in the
+compiled signature too.
 
-A call may trap, so inside an `assume` its 128-bit result can be compared or converted but not
-computed with (**P002**, #568): bind `decode(h) + 1` with a `let` outside the assumption.
-An element of an array a call returns, whatever its width, is read there at a constant index
-only, for the reason *In an `assume` or a `unique` Block, the Index and Every Element Must Have
-a Value* gives below.
+**What is claimed.** A theorem over `advance$result.rem` is about that generated function. It
+stands in the same module as `advance` and is printed in the `.v` like any other function, as
+`Definition advance_result_rem`, so what it does can be read there: it stores its parameters,
+calls the compiled `advance`, the one the program itself calls, and loads one field. Proving
+the claim takes the adapter through its frame and through that call.
+
+**What a `let` means.** A `let` in a specification names a term. It runs nothing and stores
+nothing, so `let mid: Head = advance(h, x);` states nothing by itself, not even that the call
+finishes, and one whose name is never read leaves no trace in the obligation. Read twice, it
+puts the application there twice; **P023** in [Caps](#caps) bounds what that can grow to.
+
+**A call that can trap.** Where a function traps, no component of its result has a value. A
+claim that reads one is false there, and an `assume` that reads one does *not* set the input
+aside: the assumption is undefined there rather than false, so the claim after it still has to
+hold. Had `advance` added without `wrapping`, `two_advances_equal_one` would first have to
+bound its inputs in terms that cannot trap, such as
+`assume { assert(h.whole < 1000 && x < 1000 && y < 1000); }`. The other way round, to claim
+that a call finishes, read a component of its result: `assert(mid.rem == mid.rem);`. A
+statement `log(h);` claims it for a function that returns nothing, and `decode(h);` for one
+that returns a 128-bit integer, over the adapter of the low half.
+
+**Narrow leaves.** The adapter stores a leaf at its declared width, as the program does, so for
+a field `level: u8` the callee sees the low eight bits of the term that stands for it, and it
+loads a leaf of the result with that leaf's width and signedness: an `i16` field of `-7` is the
+`i32` value `-7`.
+
+**Where such a call can stand.** Analysis rule **A016** lets a call that returns a struct or an
+array stand only as the whole right-hand side of a `let` or `const` (or as a `return`
+operand), in a specification as in executable code. A call that returns a 128-bit integer can
+stand anywhere. A literal or an `@` of a struct or array type takes a name before it is passed
+(A012, A039; A014 for an array `@`):
+
+| Refused | Accepted |
+| --- | --- |
+| `let m: Head = advance(advance(h, x), y);` | `let m1: Head = advance(h, x); let m: Head = advance(m1, y);` |
+| `assert(advance(h, x).rem == h.rem);` | `let m: Head = advance(h, x); assert(m.rem == h.rem);` |
+| `assert(advance(h, x) == h);` | `let m: Head = advance(h, x); assert(m == h);` |
+| `advance(h, x);` | `let m: Head = advance(h, x); assert(m.rem == m.rem);` |
+| `log(Head { whole: 1, rem: 2 });` | `let h: Head = Head { whole: 1, rem: 2 }; log(h);` |
+| `log(@);` | `let h: Head = @; log(h);` |
+| | `let b: Head = encode(decode(h));` |
+| | `assert(decode(h) + 1 > 0);` |
+
+The rest follows the rules for any aggregate or any call: the shapes are the ones above
+(**P004**), the callee is a function of this program and not an `external fn` (**P005**; a
+function that forwards to the external one does), and the specification function is
+`forall`-bodied or plain, though a call may stand in an `exists` block inside one. A call may
+trap, so inside an `assume` its 128-bit result can be compared or converted but not computed
+with (**P002**, #568): bind `decode(h) + 1` with a `let` outside the assumption. An element of
+an array a call returns, whatever its width, is read there and in a `unique` block at a
+constant index only, and no array is read in either at an index that comes from a call, for the
+reason *In an `assume` or a `unique` Block, the Index and Every Element Must Have a
+Value* gives below.
+
+**`==` means more here than in the program.** `twice == once` in a specification compares every
+leaf. The same `==` over two structs or two arrays in executable code compiles today to a
+comparison of their two addresses (#384), so a proof of `twice == once` does not say that a
+function computing `twice == once` returns `true`. Where the program itself has to compare two
+aggregates, write a function that compares their fields.
+
+**A specification can make the stack too small.** An adapter has a frame, and the claim over it
+could not be proved if the frame did not fit. So analysis rule **A036** counts it at the start
+of the chain through the callee, in every build, and can refuse a program because of a call
+only a specification makes. The finding stands at the specification function and names the
+frame `scalar adapter of <function> for <specification function>`. In practice this takes a
+large array: the frame holds the result and every struct and array argument.
+
+**In a linked build** the adapters are functions of the program like any other. A library's own
+adapters stay behind, so `--adopt-external-specs` refuses a library whose obligations apply one
+(see [the linker's README](../../wasm-linker/README.md#external-specification-adoption)).
 
 ## An Element at a Non-Constant Index
 
@@ -758,7 +820,7 @@ function.
 | P004 | `()`, a function type, an out-of-surface aggregate *parameter* | not representable |
 | P004 | an aggregate read whole in term position, such as `==` over two arrays bound to a `let` | an aggregate is not a term; name the component you mean |
 | P004 | a call that takes or returns a struct or an array, from an `exists`/`unique` body | the call is part of an actual run, where the value lives in linear memory; a `forall` body applies the callee's scalar adapters to the leaves instead (#560) |
-| P004 | a call that takes or returns a struct or an array of an out-of-surface shape | there is no leaf tree to pass or to read |
+| P004 | a call that takes or returns a struct or an array of an out-of-surface shape, such as an array of structs | there is no leaf tree to pass or to read; call a file-scope function that takes or returns the components the property reads |
 | P004 | an *aggregate* parameter of an `exists`/`unique` body | the obligation denotes against a real frame, where the parameter is one pointer local |
 | P004 | any `u128`/`i128` value in an `exists`/`unique` body, reported once per body | the obligation denotes against a real frame, where the value is two locals reachability translation does not represent (#567); state it in a `forall` body |
 | P004 | a `u128`/`i128` value in a position that takes one machine word, such as an array index | a 128-bit value is two words; convert it with `as` first (#568) |

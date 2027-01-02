@@ -4489,7 +4489,8 @@ fn an_out_of_surface_repeat_keeps_the_p002() {
 /// shape restriction rather than borrowing the shared no-encoding template. A
 /// literal of a supported shape encodes now, so "has no encoding" would name a
 /// rule the language dropped, and the template's "move the logic into an
-/// executable helper" remedy dead-ends on a compound result.
+/// executable helper" remedy dead-ends on such a shape, which no call can take or
+/// return.
 #[test]
 fn an_out_of_surface_literal_operand_states_the_shape_restriction() {
     let src = "\

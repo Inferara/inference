@@ -17,6 +17,9 @@
 //! One kind of merged body goes without the `::`: a library's copy of a 128-bit
 //! arithmetic routine keeps its bare `__inf_` name when no other function has
 //! it. That prefix is reserved, so no function of the program is named with it.
+//! And one kind of name on the compiled side goes beyond the `.`: a scalar adapter
+//! is its callee's symbol, a `$` and what it returns, which is neither a compiled
+//! function's symbol nor a merged body's.
 //!
 //! Every test here asserts on **which function** an obligation applies, not on
 //! the translation succeeding. A symbol that resolves to the wrong body still

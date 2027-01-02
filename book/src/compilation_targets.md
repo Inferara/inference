@@ -13,11 +13,11 @@
 | 3 | `compile` | `debug`   | yes | Exclude `spec` nodes from codegen, then compile as `Option 1` |
 | 4 | `compile` | `release` | yes | Exclude `spec` nodes from codegen, then compile as `Option 2` |
 | 5 | `proof`   | *(fixed)* | no  | Identical to `Option 2` — no spec code to preserve, output matches compile mode release |
-| 6 | `proof`   | *(fixed)* | yes | Spec functions lowered to vanilla WASM, in source order. Execution functions byte-identical to `Option 2`'s. |
+| 6 | `proof`   | *(fixed)* | yes | Spec functions lowered to vanilla WASM, in source order. Execution functions byte-identical to `Option 2`'s, followed by the scalar adapters the specifications apply. |
 
 **`compile` mode**: Produces production binaries. Non-det `spec` nodes are stripped from codegen since they have no runtime meaning. The output can be the verification target — the artifact whose behavior is proven correct by Rocq proofs.
 
-**`proof` mode**: Emits a single WASM module for `wasm_to_v` Rocq translation, preserving the specification code that compile mode strips. The non-deterministic constructs do not survive into the module: a `forall`-quantified (or plain) spec function becomes an `hassert` obligation and is omitted from the module record altogether, while an `exists`- or `unique`-quantified one is retained with a vanilla body — each scalar `@` becomes a hidden trailing choice parameter, and each `assume`/`assert` a trap-on-false filter. What proof mode does preserve is source order and shape: statements lower in the order written and the compiler applies no optimization pass to reshape them, so a retained body reads against its source and there is no optimization barrier to insert. Execution functions are byte-for-byte identical to what compile mode's release profile emits for the same source, so Rocq proofs cover the artifact that actually ships. If the source has no `non_det_operations`, proof mode output is identical to compile mode release output (`Option 5` = `Option 2`). The target is always `Wasm32`: every other target supports `compile` mode only, because the custom 0xfc instructions proof mode is made of are decodable by no runtime but our own tooling. Build profiles (`debug`/`release`) do not change proof mode's output — only the `OptLevel` value it records, which today changes no emitted byte either way (see Appendix A below).
+**`proof` mode**: Emits a single WASM module for `wasm_to_v` Rocq translation, preserving the specification code that compile mode strips. The non-deterministic constructs do not survive into the module: a `forall`-quantified (or plain) spec function becomes an `hassert` obligation and is omitted from the module record altogether, while an `exists`- or `unique`-quantified one is retained with a vanilla body — each scalar `@` becomes a hidden trailing choice parameter, and each `assume`/`assert` a trap-on-false filter. What proof mode does preserve is source order and shape: statements lower in the order written and the compiler applies no optimization pass to reshape them, so a retained body reads against its source and there is no optimization barrier to insert. Execution functions are byte-for-byte identical to what compile mode's release profile emits for the same source, so Rocq proofs cover the artifact that actually ships. After them come the *scalar adapters*: where a specification calls a function that takes or returns a struct or an array, or returns a 128-bit integer, its obligation applies a small generated function that takes and returns single scalars and calls the real one ([Calls That Take or Return an Aggregate](../../core/wasm-codegen/docs/specification-obligations.md#calls-that-take-or-return-an-aggregate)). They are only in the proof build, and nothing in the program calls them. If the source has no `non_det_operations`, proof mode output is identical to compile mode release output (`Option 5` = `Option 2`). The target is always `Wasm32`: every other target supports `compile` mode only, because the custom 0xfc instructions proof mode is made of are decodable by no runtime but our own tooling. Build profiles (`debug`/`release`) do not change proof mode's output — only the `OptLevel` value it records, which today changes no emitted byte either way (see Appendix A below).
 
 The contract between the generated `.wasm` binary, the per-spec function index map carried alongside (or embedded as the `inference.spec_funcs` custom section), and the Rocq predicates the generated `.v` file depends on is documented in [`core/wasm-to-v/ROCQ_CONTRACT.md`](../../core/wasm-to-v/ROCQ_CONTRACT.md).
 
@@ -80,7 +80,7 @@ Purpose: general WASM execution and verification of Inference code.
 | WASM proposals the module uses | `mutable-globals` only — a module with linear memory exports its mutable `__stack_pointer` global — unless a build opts into `bulk-memory` above |
 | Linear memory | One fixed 64 KiB page, all stack, by default; `[memory]` sets the size, a maximum it may grow to, and the stack's share — see [Configuring the layout](memory-allocation-in-wasm-codegen.md#configuring-the-layout). The module may instead import its memory from the host as `env.memory` (`[memory] import = true`, `infc --import-memory`), which only this target permits — see [Importing the memory](memory-allocation-in-wasm-codegen.md#importing-the-memory) |
 | Recorded `OptLevel` (compile) | `O3` under `release`, `O0` under `debug` — no optimization pass currently acts on either |
-| Proof mode output | Byte-identical to compile mode's, plus structurally 1:1 spec functions. A build that imports its memory has none: `infc` refuses every build that writes a `.v` for one |
+| Proof mode output | Byte-identical to compile mode's, plus structurally 1:1 spec functions and the scalar adapters specifications apply. A build that imports its memory has none: `infc` refuses every build that writes a `.v` for one |
 
 ### Stellar
 
@@ -1355,7 +1355,8 @@ have to hold, and each has its own guard in the test suite:
 
 1. A proof-mode module's execution functions are byte-identical to compile
    mode's. Codegen applies no optimization pass in either mode, so the only
-   difference a proof build can carry is the spec functions compile mode drops.
+   difference a proof build can carry is the spec functions compile mode drops
+   and the scalar adapters their obligations apply.
 
    ```bash
    cargo test -p inference-tests --lib \
