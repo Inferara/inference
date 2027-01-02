@@ -202,14 +202,15 @@ the compiled program executes, at that operator's own width and signedness.
 and an aggregate's value is exactly its ordered scalar leaves. Aggregate comparison in
 *term* position (inside arithmetic) is rejected — there is no aggregate term to compute with.
 
-### Calls That Take or Return an Aggregate
+### Calls That Take or Return an Aggregate, or Return a 128-bit Integer
 
-A compiled function takes a struct or an array by address and stores one it returns through
-an address its caller hands it, and an address is not something an obligation can name. So an
-obligation does not apply such a function. It applies a *scalar adapter* of it, a function the
-proof build appends to the module: it takes every leaf of every argument as a parameter of its
-own, writes the structs and arrays into its frame, calls the real function and returns one
-word. A result is then one application per leaf (#560):
+A compiled function takes a struct or an array by address and stores one it returns, or a
+128-bit integer, through an address its caller hands it, and an address is not something an
+obligation can name. So an obligation does not apply such a function. It applies a *scalar
+adapter* of it, a function the proof build appends to the module: it takes every leaf of
+every argument as a parameter of its own, writes the structs and arrays into its frame,
+calls the real function and returns one word. A result is then one application per leaf, and
+two for a 128-bit integer (#560):
 
 ```inference
 struct Head { whole: u64; rem: u32; }
@@ -234,6 +235,26 @@ spec Heads {
 | `twice == once` | one equality per leaf |
 | `older(mid, y)`, a function that returns a scalar | `T_app "older$result" [mid.whole; mid.rem; y]` |
 
+A 128-bit result is the pair of its halves, the low one first, in every position a 128-bit
+value can take, and so is a 128-bit leaf of a struct or an array a call returns:
+
+```inference
+spec Encoding {
+  fn a_head_survives_its_encoding(h: Head) forall {
+    let back: Head = encode(decode(h));   // decode(h: Head) -> u128, encode(n: u128) -> Head
+    assert(back == h);
+  }
+}
+```
+
+| In the specification | In the obligation |
+| --- | --- |
+| `decode(h)` | `(T_app "decode$result.lo" [h.whole; h.rem], T_app "decode$result.hi" [h.whole; h.rem])` |
+| `back.rem` | `T_app "encode$result.rem"` over those two terms |
+| `decode(h) as u64` | the low half alone |
+| `decode(h) + 1` | a pair of variables that `W_def WB_add` defines over the pair above and `1` |
+| `renumber(e, 7).amount`, a 128-bit field | the pair `renumber$result.amount.lo`, `renumber$result.amount.hi` |
+
 Only the leaves an obligation reads have an adapter in the module. The adapters of one
 function are the same instructions up to the last load, so they trap on the same arguments:
 reading a result leaf by leaf neither loses nor invents a trap.
@@ -241,11 +262,18 @@ reading a result leaf by leaf neither loses nor invents a trap.
 What a call returns is a value the rest of the specification reads, never a run it can
 observe, so a function that returns an aggregate obeys the same rules as one that takes it:
 the shapes are the ones above, the callee is a function of this program and not an
-`external fn`, and the specification function is `forall`-bodied or plain. A result that holds
-a 128-bit integer is refused (#568). Analysis rule **A016** lets a call that returns a struct
-or an array stand only as the whole right-hand side of a `let` or `const` (or as a `return`
-operand), in a specification as in executable code, so `advance(h, x).rem` and a statement
-`advance(h, x);` have to go through a name.
+`external fn`, and the specification function is `forall`-bodied or plain. Analysis rule
+**A016** lets a call that returns a struct or an array stand only as the whole right-hand side
+of a `let` or `const` (or as a `return` operand), in a specification as in executable code, so
+`advance(h, x).rem` and a statement `advance(h, x);` have to go through a name. A call that
+returns a 128-bit integer can stand anywhere, as `decode(h)` does above. A statement
+`decode(h);` claims that the call finishes, over the adapter of the low half.
+
+A call may trap, so inside an `assume` its 128-bit result can be compared or converted but not
+computed with (**P002**, #568): bind `decode(h) + 1` with a `let` outside the assumption.
+An element of an array a call returns, whatever its width, is read there at a constant index
+only, for the reason *In an `assume` or a `unique` Block, the Index and Every Element Must Have
+a Value* gives below.
 
 ## An Element at a Non-Constant Index
 
@@ -325,6 +353,9 @@ outside the antecedent, and an input on which the call traps leaves the claim un
 
 A constant index, `p[0]`, is accepted in an `assume`: it names nothing, and the one element it
 reads stays inside the comparison that reads it.
+
+The width of the element does not matter. A `u128` or `i128` element is named by two variables
+under the same definition, and the same read of it is refused.
 
 A `unique` block of a `forall` body is read a second time, as the premise every other value has
 to satisfy, and that is a negative position too: a value on which an element or the index traps
@@ -615,7 +646,9 @@ function.
   and a call result's are applications, which bind nothing and guard nothing, nesting only one
   conjunct apiece through a leafwise comparison. The leaves a call takes are not counted again.
   A `u128`/`i128` leaf counts **twice**, once per 64-bit half, since each half is a binder
-  and a hypothesis of its own; the P013 message says so when the value it names holds one.
+  and a hypothesis of its own; the P013 message says so when the value it names holds one. So
+  a call that returns a `u128`/`i128` counts two, though a drawn one that stands in no struct
+  or array counts nothing, as every drawn scalar does.
   All of those accumulate across every introduction in the function until a structural
   statement drains the guards, so a per-introduction cap would not bound the resource it
   names.
@@ -666,7 +699,8 @@ function.
     of the translation, not on the size of its result.
 
   A struct or an array passed to a call is copied leaf by leaf, once per argument, and one a
-  call returns is as many applications as it has leaves, each holding every argument (#560).
+  call returns is as many applications as it has leaves, each holding every argument (#560); a
+  128-bit integer a call returns is two.
   So a chain that passes each result to the next call multiplies by the number of leaves at
   every step, with every name read once, and is held to the same three bounds:
 
@@ -731,8 +765,7 @@ function.
 | P002 | a `u128`/`i128` `/` or `%` inside a `forall` body's `assume` block, at any depth below it; a 128-bit operator there over an operand that can trap (a call, or a division by anything but a constant other than `0` and `-1`) | a 128-bit result is named by a separate definition (`W_div_*`, `W_rem_*`, `W_def`) conjoined with what reads it, and an `assume` is an antecedent — a negative position — so where the operation traps the definition would rule the input out instead of leaving the assumption undefined (#568); state the guard in one `assume`, bind the result with a `let` after it, and assume over the result in a second one. A 128-bit *comparison* over a trapping operand pins nothing and is accepted |
 | P004 | any `u128`/`i128` expression in a `unique` block of a `forall` body, reported once per block | the block is read again as the premise every rival satisfies, a negative position, and drawn values are compared with their rivals one word at a time (#567); compute the 128-bit value outside the block |
 | P005 | a call that is not a `T_app`: an `extern` callee this build supplies no body for — an *unbound* one (no `use … from` binding, so this build names no module at all to take a body from) or a *host*-bound one (`use … from host::<module>;`, whose body the embedder supplies at run time, so it is never spliced into the artifact an obligation is about) — an instance method, one that does not resolve to a function this module defines or links, a non-deterministic-bodied callee, a function declared inside a `spec` block (a spec free function, or an associated function of a spec-inner struct — not part of the module an obligation is about; move it, or its struct, to file scope), or — in term position only — one that returns nothing | the symbol has to name a function of the emitted module, applied at its real signature; a bare call *statement* is unaffected by a `()` result, becoming `HA_app_ok` |
-| P005 | a call that takes or returns a struct or an array, of an `external fn` or with more than 1000 scalar leaves among its arguments | the callee is applied through a scalar adapter, a function this build adds: a linked body passes such a value by its own convention, and a function takes at most 1000 parameters (#560) |
-| P005 | a call whose result is `u128`/`i128`, or a struct or an array that holds one, as a statement or in a term | the callee returns it through a hidden result pointer no application names (#568) |
+| P005 | a call that takes or returns a struct or an array, or returns a `u128`/`i128`, of an `external fn` or with more than 1000 scalar leaves among its arguments | the callee is applied through a scalar adapter, a function this build adds: a linked body passes such a value by its own convention, and a function takes at most 1000 parameters (#560) |
 | P006 | a struct or array `@` outside a `let` right-hand side, a call argument included | a compound choice needs a name for the obligation to read its leaves back; a scalar `@` is a draw wherever a value is read — an operand, a call argument, a condition, a literal's field or element |
 | P007 | `forall` inside an `exists`/`unique` body | see *Alternating Quantifiers* |
 | P008 | an out-of-surface compound `@` in **any** body; any compound `@` in an `exists`/`unique` body | out of surface, there is no leaf tree to build; in a reachability body a choice arrives as one scalar parameter of the run |
@@ -740,7 +773,7 @@ function.
 | P010 | an obligation that collapses to the vacuous `HA_true` | an obligation any proof discharges without reading the program is indistinguishable from no verification at all |
 | P011 | a call from any specification body to an `exists`/`unique`-quantified spec function | such a function is the subject of a judgment about running its own body with its own choices, not a callable predicate, and its compiled form carries trailing choice parameters no call site supplies |
 | P012 | an anonymous `@` (one that is not a `let`'s whole right-hand side) written directly in a `unique` body or a `unique` block (not under a nested `exists`) | a choice nothing names has no source-visible face, so it cannot distinguish exit states; bind it first |
-| P013 | an aggregate introduction, a call's struct or array result included, whose scalar leaves pass `SPEC_FN_MAX_QUANTIFIED_LEAVES` | a drawn leaf brings a binder and a hypothesis and any leaf a conjunct of a comparison, so the tree grows with every one and the budget is the resource |
+| P013 | an aggregate introduction, or a call's struct, array or 128-bit result, whose scalar leaves pass `SPEC_FN_MAX_QUANTIFIED_LEAVES` | a drawn leaf brings a binder and a hypothesis and any leaf a conjunct of a comparison, so the tree grows with every one and the budget is the resource |
 | P014 | a constant-folded out-of-bounds index | the same fact analysis rule A037 states, at the spelling A037 cannot see |
 | P015 | a parameter, a `@`, or an aggregate leaf at an `enum` declared with no variants | an uninhabited type has no value for the claim to range over, so the obligation would either say nothing or be unprovable for a reason unrelated to the program; A009 only *warns* about the declaration, so such an enum really does reach here |
 | P016 | a non-constant array index inside an `exists`/`unique` body | code generation guards the access with a trap, and a reachability judgment fixes the entry vector before the choices range — an entry whose index trips the guard leaves no successful run, making the claim false rather than narrowing it |
@@ -751,7 +784,7 @@ function.
 | P020 | a `unique` block or `unique` body that draws no value of its own | with nothing to single out it claims no more than a plain block, or an `exists` function |
 | P021 | `unique` blocks nested more than three deep | each level states its block twice, so the obligation doubles per level |
 | P022 | an `if` in an `exists` block or an `exists`/`unique` body with no `assert` in either branch | its disjunction `Hor (nz c) (eqz c)` is not `HA_true`, so **P010** misses it, yet it states only that the condition has a value |
-| P023 | an obligation, or one term copied into it, over `SPEC_FN_MAX_OBLIGATION_NODES` nodes; or, in a wording of its own, copies that add up to more than sixteen times as many; reported at the function's name | a `let` is inlined at every read, so a chain of `let`s can double at every step, and one that does not still copies each value into the next; a call that returns a struct or an array repeats its arguments once per leaf; bind the repeated value once with a quantified variable, or split the claim |
+| P023 | an obligation, or one term copied into it, over `SPEC_FN_MAX_OBLIGATION_NODES` nodes; or, in a wording of its own, copies that add up to more than sixteen times as many; reported at the function's name | a `let` is inlined at every read, so a chain of `let`s can double at every step, and one that does not still copies each value into the next; a call that returns a struct, an array or a 128-bit integer repeats its arguments once per leaf or 64-bit half; bind the repeated value once with a quantified variable, or split the claim |
 
 Memory-content assertions — addresses, points-to, iterated heaps — are out of scope entirely.
 The surface language cannot express them, and the properties this encoding *can* state are

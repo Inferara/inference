@@ -125,8 +125,9 @@
 //! Depth does not bound size. A pure `let` is inlined as the term it names, so
 //! each read of a name is one more copy of its term, and a chain of `let`s that
 //! each read the one before twice doubles at every step while growing only one
-//! level deeper. A call that returns an aggregate multiplies by itself: each leaf
-//! of the result is an application that spells out all the arguments.
+//! level deeper. A call that returns an aggregate or a 128-bit integer multiplies
+//! by itself: each leaf or half of the result is an application that spells out all
+//! the arguments.
 //! [`SPEC_FN_MAX_OBLIGATION_NODES`] bounds the nodes of one
 //! function's obligation (`P023`) and of any one term copied into it, measuring
 //! the term before the copy is made: by the time a doubled term could be

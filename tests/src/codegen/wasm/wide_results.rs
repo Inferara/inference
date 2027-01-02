@@ -724,8 +724,9 @@ mod host_sret {
 
 /// A proof build and a call returning a 128-bit integer: an executable
 /// function compiles as it does in a compile build, and a specification body
-/// that calls one, as a statement or inside a term, is refused with P005 —
-/// its callee takes a hidden pointer no specification term can name.
+/// that calls one, as a statement or inside a term, applies the adapters that
+/// return its halves, since no specification term can name the pointer its callee
+/// takes.
 #[cfg(test)]
 mod proof_mode {
     use crate::utils::{
@@ -748,59 +749,36 @@ mod proof_mode {
         assert_wasms_modules_equivalence(compile.wasm(), proof.wasm());
     }
 
-    /// The statement form is counted by its own mark; the term form is not.
-    /// Both get the one refusal, which names the callee, the type and #559,
-    /// never panics, and a compile build strips the specification and
-    /// succeeds.
+    /// A call that returns a 128-bit integer is a statement or a value of a
+    /// specification: the proof build adds an adapter for each half read (#560),
+    /// and a compile build strips the specification and adds none.
     #[test]
-    fn a_wide_returning_call_in_a_specification_is_p005() {
+    fn a_wide_returning_call_in_a_specification_is_applied_through_adapters() {
+        use crate::codegen::wasm::adapter_runtime::adapters;
         for ty in ["u128", "i128"] {
-            let statement = format!(
-                "fn g(x: i32) -> {ty} {{ return 1; }}\nspec S {{ fn r() forall {{ let n: i32 = @; g(n); assert(n == n); }} }}\npub fn main() -> i32 {{ return 0; }}"
-            );
-            let term = format!(
-                "fn g(x: i32) -> {ty} {{ return 1; }}\nspec S {{ fn r() forall {{ let n: i32 = @; assert(g(n) == g(n)); }} }}\npub fn main() -> i32 {{ return 0; }}"
-            );
-            let statement_message = {
-                cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 1);
-                match attempt(&statement, CompilationMode::Proof) {
-                    CodegenAttempt::Rejected(message) => message,
-                    CodegenAttempt::Ok(_) => panic!("`{statement}` must be refused"),
-                    CodegenAttempt::Panicked(payload) => {
-                        panic!("`{statement}` panicked: {payload}")
+            for (claim, applied) in [
+                ("g(n); assert(n == n);", &["g$result.lo"][..]),
+                ("assert(g(n) == g(n));", &["g$result.lo", "g$result.hi"][..]),
+                ("assert(g(n) as u8 == 1);", &["g$result.lo"][..]),
+            ] {
+                let source = format!(
+                    "fn g(x: i32) -> {ty} {{ return 1; }}\nspec S {{ fn r() forall {{ let n: i32 = @; {claim} }} }}\npub fn main() -> i32 {{ return 0; }}"
+                );
+                for (mode, expected) in
+                    [(CompilationMode::Proof, applied), (CompilationMode::Compile, &[][..])]
+                {
+                    match attempt(&source, mode) {
+                        CodegenAttempt::Ok(output) => {
+                            let found = adapters(output.wasm());
+                            let names: Vec<&str> =
+                                found.iter().map(|(_, name)| name.as_str()).collect();
+                            assert_eq!(names, expected, "{mode:?}: {source}");
+                        }
+                        CodegenAttempt::Rejected(m) | CodegenAttempt::Panicked(m) => {
+                            panic!("{mode:?}: {source}: {m}")
+                        }
                     }
                 }
-            };
-            let term_message = {
-                cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 0);
-                match attempt(&term, CompilationMode::Proof) {
-                    CodegenAttempt::Rejected(message) => message,
-                    CodegenAttempt::Ok(_) => panic!("`{term}` must be refused"),
-                    CodegenAttempt::Panicked(payload) => panic!("`{term}` panicked: {payload}"),
-                }
-            };
-            let reason = format!(
-                "call to `g` cannot be used in a specification (it returns `{ty}` through a \
-                 hidden result pointer"
-            );
-            for (source, message) in [(&statement, statement_message), (&term, term_message)] {
-                assert!(message.contains("P005"), "{source}: {message}");
-                assert!(message.contains(&reason), "{source}: {message}");
-                assert!(message.contains("#568"), "{source}: {message}");
-                match attempt(source, CompilationMode::Compile) {
-                    CodegenAttempt::Ok(_) => {}
-                    CodegenAttempt::Rejected(m) | CodegenAttempt::Panicked(m) => {
-                        panic!("a compile build strips the specification: {source}: {m}")
-                    }
-                }
-            }
-        }
-        let narrow = "fn g(x: i32) -> i64 { return 1; }\nspec S { fn r() forall { let n: i32 = @; g(n); assert(n == n); } }\npub fn main() -> i32 { return 0; }";
-        cov_mark::check_count!(wasm_codegen_hassert_wide_result_call_rejected, 0);
-        match attempt(narrow, CompilationMode::Proof) {
-            CodegenAttempt::Ok(_) => {}
-            CodegenAttempt::Rejected(m) | CodegenAttempt::Panicked(m) => {
-                panic!("the same statement call at `i64` is translated: {m}")
             }
         }
     }

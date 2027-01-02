@@ -1,5 +1,6 @@
 // Scalar adapters found in a module and run (#560): what the tests of calls that
-// take a struct or an array and of calls that return one share.
+// take a struct or an array and of calls that return one, or a 128-bit integer,
+// share.
 
 use super::wide_runtime::bodies;
 use crate::utils::codegen_output_with_mode;
@@ -147,4 +148,78 @@ pub(crate) fn drawn(ty: &str, round: usize, leaf: usize) -> i64 {
         return [0, 1, 0x100, 0x101][(round + leaf) % 4];
     }
     WORDS[(round * (2 * leaf + 1) + leaf) % WORDS.len()]
+}
+
+/// A scalar inside a struct or an array: its source type and its offset.
+pub(crate) type Leaf = (&'static str, usize);
+
+pub(crate) enum Param {
+    Scalar(&'static str),
+    /// A struct or an array, passed by address.
+    Region(&'static [Leaf]),
+}
+
+pub(crate) fn width(ty: &str) -> usize {
+    match ty {
+        "bool" | "u8" | "i8" => 1,
+        "u16" | "i16" => 2,
+        "i32" | "u32" => 4,
+        "i64" | "u64" => 8,
+        other => panic!("no width is recorded for `{other}`"),
+    }
+}
+
+const RESULT: usize = 64;
+const ARGUMENTS: usize = 256;
+const REGION: usize = 128;
+
+/// Runs `callee` the way compiled code calls it, with the address of a region for
+/// the result and the address of every struct or array argument, and compares the
+/// bytes it leaves in the region, read at offsets the caller wrote out by hand,
+/// with what the adapter of each component returns for the same words. The words
+/// lie outside the parameters' types as well as inside them, except that a `bool`
+/// stored in memory is drawn from the words whose stored byte is one a program can
+/// store. `result` lists the components by path, and a 128-bit integer is two
+/// `u64` ones, the low half first, as an argument and as a result.
+pub(crate) fn assert_components_agree(
+    source: &str,
+    callee: &str,
+    params: &[Param],
+    result: &[(&str, Leaf)],
+) {
+    let mut runner = Runner::of(source);
+    for round in 0..WORDS.len() {
+        // What the adapter takes, and what the function behind it takes.
+        let mut leaves = Vec::new();
+        let mut args = vec![i64::try_from(RESULT).expect("a small address")];
+        for (position, param) in params.iter().enumerate() {
+            match param {
+                Param::Scalar(ty) => {
+                    let word = drawn(ty, round, leaves.len());
+                    leaves.push(word);
+                    args.push(word);
+                }
+                Param::Region(region) => {
+                    let base = ARGUMENTS + position * REGION;
+                    for &(ty, offset) in *region {
+                        let word = drawn(ty, round, leaves.len());
+                        runner.write(base + offset, &word.to_le_bytes()[..width(ty)]);
+                        leaves.push(word);
+                    }
+                    args.push(i64::try_from(base).expect("a small address"));
+                }
+            }
+        }
+        runner.write(RESULT, &[0xAA; REGION]);
+        assert_eq!(runner.call(callee, &args), None);
+        for &(path, (ty, offset)) in result {
+            let mut word = [0; 8];
+            word[..width(ty)].copy_from_slice(&runner.read(RESULT + offset, width(ty)));
+            assert_eq!(
+                runner.call(&format!("{callee}$result.{path}"), &leaves),
+                Some(stored(ty, i64::from_le_bytes(word))),
+                "{callee}$result.{path} on {leaves:x?}, in:\n{source}"
+            );
+        }
+    }
 }

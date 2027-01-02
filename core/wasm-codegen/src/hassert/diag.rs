@@ -80,11 +80,11 @@ pub(crate) enum PCode {
     /// is a callee declared inside a `spec` block: such a function is not part
     /// of the module the obligations are about, so an application of one would
     /// name a function the verified module does not have. Two more come with a
-    /// callee that takes or returns a struct or an array, which is applied through
-    /// scalar adapters: an `external fn` has none, since a linked body follows its
-    /// own convention for such a value, and one with more scalar leaves among its
-    /// arguments than a function has parameters cannot have any. And a 128-bit
-    /// integer is refused in a result, alone or as a component.
+    /// callee that takes a struct or an array, or returns one or a 128-bit integer,
+    /// which is applied through scalar adapters: an `external fn` has none, since a
+    /// linked body follows its own convention for such a value, and one with more
+    /// scalar leaves among its arguments than a function has parameters cannot have
+    /// any.
     P005,
     /// `@` at a struct or array type outside a `let` right-hand side, a call
     /// argument included. A scalar `@` is a draw wherever a value is read.
@@ -124,18 +124,18 @@ pub(crate) enum PCode {
     /// (`let c: i32 = @;`) makes it count.
     P012,
     /// An aggregate introduction (a compound `@`, a compound parameter, an
-    /// array/struct literal, or the struct or array a call returns) whose scalar
-    /// leaves would push the specification function past its cumulative leaf budget
-    /// (`SPEC_FN_MAX_QUANTIFIED_LEAVES`). A quantified leaf brings a hypothesis
-    /// or a binder, and what that costs depends on where it sits: one
-    /// assertion-tree level as a universal slot's hypothesis, where a narrow
-    /// leaf's declared value domain is grouped into that one level rather than
-    /// added beside it, and one as an existential binder — two where a narrow
-    /// leaf's bound rides in a conjunct inside it. A literal's leaves are
-    /// constants and a call result's are applications, and both still nest one
-    /// level apiece through a leafwise comparison. Either way the levels
-    /// accumulate across every introduction in the function, so the budget is a
-    /// per-function total, not a per-introduction cap.
+    /// array/struct literal, or the struct, array or 128-bit integer a call returns)
+    /// whose scalar leaves would push the specification function past its cumulative
+    /// leaf budget (`SPEC_FN_MAX_QUANTIFIED_LEAVES`). A 128-bit integer is two. A
+    /// quantified leaf brings a hypothesis or a binder, and what that costs depends
+    /// on where it sits: one assertion-tree level as a universal slot's hypothesis,
+    /// where a narrow leaf's declared value domain is grouped into that one level
+    /// rather than added beside it, and one as an existential binder — two where a
+    /// narrow leaf's bound rides in a conjunct inside it. A literal's leaves are
+    /// constants and a call result's are applications, and both still nest one level
+    /// apiece through a leafwise comparison. Either way the levels accumulate across
+    /// every introduction in the function, so the budget is a per-function total, not
+    /// a per-introduction cap.
     P013,
     /// A constant-folded array index that is out of bounds for the accessed
     /// array — `const K: i32 = 5; a[K]`, or `a[1 + 4]`, on `[i32; 3]`. States
@@ -310,9 +310,9 @@ pub(crate) enum PCode {
     /// every read of the name repeats the term, and a chain of `let`s that each
     /// read the one before twice doubles at every step: thirty lines of source
     /// would exhaust memory with nothing else wrong in them. A call that returns
-    /// a struct or an array gets there without a second read in the source, since
-    /// every component of its result is an application that spells out all the
-    /// arguments.
+    /// a struct, an array or a 128-bit integer gets there without a second read in
+    /// the source, since every component of its result, and either half of the
+    /// integer, is an application that spells out all the arguments.
     ///
     /// Three things are bounded, in two wordings. An obligation over the
     /// budget, and one term over it that is about to be copied, are reported as

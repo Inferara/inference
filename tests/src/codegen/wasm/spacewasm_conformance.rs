@@ -280,6 +280,7 @@ mod spacewasm_conformance_tests {
         Maxima(2, 3, 4),
     ),
     ("codegen/wasm/spec_aggregate_results/spec_aggregate_results.wasm", Maxima(2, 4, 6)),
+    ("codegen/wasm/spec_wide_results/spec_wide_results.wasm", Maxima(2, 6, 11)),
     ("codegen/wasm/u128_arith/u128_arith.wasm", Maxima(4, 10, 16)),
     ("codegen/wasm/u128_plumbing/u128_plumbing.wasm", Maxima(4, 5, 9)),
     (

@@ -164,6 +164,7 @@ pub(crate) mod gate {
         ("spec_aggregate_values.inf", "spec_aggregate_values"),
         ("spec_aggregate_arguments.inf", "spec_aggregate_arguments"),
         ("spec_aggregate_results.inf", "spec_aggregate_results"),
+        ("spec_wide_results.inf", "spec_wide_results"),
         ("spec_array_repeat.inf", "spec_array_repeat"),
         ("spec_module_consts.inf", "spec_module_consts"),
         ("spec_bounded_iteration.inf", "spec_bounded_iteration"),
@@ -4999,6 +5000,123 @@ End Host.
         }
     }
 
+    /// Committed `.v` golden for the 128-bit-results fixture. Regenerate with the
+    /// `#[ignore]`d [`regenerate::regenerate_wide_results_v`] after an intentional
+    /// emitter change.
+    fn wide_results_golden_path() -> PathBuf {
+        get_test_data_path().join("rocq").join("spec_wide_results.v")
+    }
+
+    /// The proof-mode `.v` for the 128-bit-results fixture must match a committed
+    /// golden byte-for-byte. A 128-bit result is the pair of the two applications
+    /// that return its halves, so the golden must hold that pair, low half first,
+    /// wherever the source compares, computes with or passes on what a call returns.
+    #[test]
+    fn spec_wide_results_matches_committed_v_golden() {
+        let generated = generate_v("spec_wide_results.inf", "spec_wide_results");
+        let golden_path = wide_results_golden_path();
+        let golden = std::fs::read_to_string(&golden_path).unwrap_or_else(|e| {
+            panic!(
+                "read {} ({e}); regenerate with \
+                 `cargo test -p inference-tests regenerate_wide_results_v -- --ignored`",
+                golden_path.display()
+            )
+        });
+        assert_eq!(
+            generated,
+            golden,
+            "proof-mode `.v` for spec_wide_results.inf drifted from the committed golden {}; \
+             if the emitter change was intentional, regenerate with \
+             `cargo test -p inference-tests regenerate_wide_results_v -- --ignored`",
+            golden_path.display()
+        );
+
+        // The two halves have one type and one argument list, so `coqc` would
+        // accept them swapped.
+        let functions = golden
+            .split_once("mod_funcs :=")
+            .and_then(|(_, rest)| rest.split_once("nil;"))
+            .map(|(list, _)| list.split("::").map(str::trim).collect::<Vec<_>>())
+            .expect("the module record lists its functions");
+        let app = |name: &str, args: &[&str]| {
+            let position = functions
+                .iter()
+                .position(|function| *function == name)
+                .unwrap_or_else(|| panic!("no `{name}` among {functions:?}"));
+            format!("(T_app {position} ({} :: nil))", args.join(" :: "))
+        };
+        let slot = |n: u32| format!("(T_local {n}%N)");
+        let wide = |result: &str, args: &[&str]| {
+            ["lo", "hi"].map(|half| app(&format!("{result}_{half}"), args))
+        };
+        let head = |args: &[&str]| {
+            ["whole", "rem"].map(|field| app(&format!("encode_result_{field}"), args))
+        };
+        // The two terms of a pair are written without the parentheses they have as
+        // arguments.
+        let pair = |halves: &[String; 2]| {
+            let [low, high] = halves.each_ref().map(|half| {
+                half.strip_prefix('(').and_then(|half| half.strip_suffix(')')).expect("a term")
+            });
+            format!("({low}, {high})")
+        };
+        let equal = |l: &str, r: &str| format!("(W_true (W_rel WR_eq {l} {r}))");
+        let [s0, s1, s2, s3] = [0, 1, 2, 3].map(slot);
+        let first = pair(&[s0.clone(), s1.clone()]);
+
+        let encoded = wide("decode_result", &[&s0, &s1]);
+        let back = head(&[&encoded[0], &encoded[1]]);
+        let split = head(&[&s0, &s1]);
+        let whole = wide("decode_result", &[&split[0], &split[1]]);
+        let mirrored = wide("mirror_result", &[&s0, &s1]);
+        let twice = wide("mirror_result", &[&mirrored[0], &mirrored[1]]);
+        let entry = [s0.as_str(), &s1, &s2, &s3];
+        let amount = wide("renumber_result_amount", &entry);
+        for (hspec, expected) in [
+            (
+                "Heads_hspec1",
+                vec![
+                    format!("(term_eq {} {s0})", back[0]),
+                    format!("(term_eq {} {s1})", back[1]),
+                ],
+            ),
+            (
+                "Heads_hspec2",
+                vec![
+                    whole[0].replacen("T_app", "HA_app_ok", 1),
+                    equal(&pair(&whole), &first),
+                    format!("(T_relop T_i64 (Relop_i ROI_eq) {} {})", whole[0], split[1]),
+                ],
+            ),
+            (
+                "Entries_hspec1",
+                vec![
+                    format!("(W_rel WR_lts {} (W_const 0))", pair(&mirrored)),
+                    format!("(W_def WB_add {} {first} (T_lvar 1, T_lvar 0))", pair(&mirrored)),
+                    equal(&pair(&twice), &first),
+                ],
+            ),
+            (
+                "Entries_hspec2",
+                vec![
+                    equal(&pair(&amount), &pair(&[s1.clone(), s2.clone()])),
+                    app("renumber_result_seq", &entry),
+                    equal(
+                        &pair(&wide("mirror_result", &[&amount[0], &amount[1]])),
+                        &pair(&wide("mirror_result", &[&s1, &s2])),
+                    ),
+                ],
+            ),
+        ] {
+            let head = format!("Definition spec_wide_results__{hspec} : hassert :=");
+            let (_, body) = golden.split_once(&head).unwrap_or_else(|| panic!("no {hspec}"));
+            let body = body.split_once("\nDefinition").map_or(body, |(body, _)| body);
+            for part in expected {
+                assert!(body.contains(&part), "{hspec} must hold {part}:\n{body}");
+            }
+        }
+    }
+
     /// Committed `.v` golden for the repeated-array-literal fixture. Regenerate
     /// with the `#[ignore]`d [`regenerate::regenerate_array_repeat_v`] after an
     /// intentional emitter change.
@@ -6107,7 +6225,7 @@ End Host.
             narrow_discharge_golden_path, overflow_realization_golden_path, prime_golden_path,
             quantifier_alternation_golden_path, unique_blocks_golden_path,
             unique_reach_discharge_golden_path, unique_reach_golden_path,
-            unique_spec_golden_path, wide_fast_path_golden_path,
+            unique_spec_golden_path, wide_fast_path_golden_path, wide_results_golden_path,
         };
         use std::path::{Path, PathBuf};
 
@@ -6192,6 +6310,13 @@ End Host.
         fn regenerate_aggregate_results_v() {
             let v = generate_v("spec_aggregate_results.inf", "spec_aggregate_results");
             write_golden(&v, &aggregate_results_golden_path());
+        }
+
+        #[test]
+        #[ignore]
+        fn regenerate_wide_results_v() {
+            let v = generate_v("spec_wide_results.inf", "spec_wide_results");
+            write_golden(&v, &wide_results_golden_path());
         }
 
         #[test]

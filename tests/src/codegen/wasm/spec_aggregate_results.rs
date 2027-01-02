@@ -139,91 +139,18 @@ mod module_shape_tests {
     }
 }
 
-/// Each adapter against the function behind it, called the way compiled code calls
-/// it: with the address of a region for the result and the address of every struct
-/// or array argument. The bytes it leaves in the region are read here, at offsets
-/// written out by hand.
+/// Each adapter against the bytes the function behind it writes.
 #[cfg(test)]
 mod behaviour_tests {
-    use crate::codegen::wasm::adapter_runtime::{Runner, WORDS, drawn, stored};
-
-    /// A scalar inside a struct or an array: its source type and its offset.
-    type Leaf = (&'static str, usize);
-
-    enum Param {
-        Scalar(&'static str),
-        /// A struct or an array, passed by address.
-        Region(&'static [Leaf]),
-    }
-    use Param::{Region, Scalar};
-
-    fn width(ty: &str) -> usize {
-        match ty {
-            "bool" | "u8" | "i8" => 1,
-            "u16" | "i16" => 2,
-            "i32" | "u32" => 4,
-            "i64" | "u64" => 8,
-            other => panic!("no width is recorded for `{other}`"),
-        }
-    }
-
-    const RESULT: usize = 64;
-    const ARGUMENTS: usize = 256;
-    const REGION: usize = 128;
-
-    /// Runs `callee` over words outside its parameters' types as well as inside
-    /// them, and the adapter of each component of its result over the same words.
-    /// `result` lists the components by path. A `bool` stored in memory is drawn
-    /// from the words whose stored byte is one a program can store.
-    fn assert_components_agree(
-        source: &str,
-        callee: &str,
-        params: &[Param],
-        result: &[(&str, Leaf)],
-    ) {
-        let mut runner = Runner::of(source);
-        for round in 0..WORDS.len() {
-            // What the adapter takes, and what the function behind it takes.
-            let mut leaves = Vec::new();
-            let mut args = vec![i64::try_from(RESULT).expect("a small address")];
-            for (position, param) in params.iter().enumerate() {
-                match param {
-                    Scalar(ty) => {
-                        let word = drawn(ty, round, leaves.len());
-                        leaves.push(word);
-                        args.push(word);
-                    }
-                    Region(region) => {
-                        let base = ARGUMENTS + position * REGION;
-                        for &(ty, offset) in *region {
-                            let word = drawn(ty, round, leaves.len());
-                            runner.write(base + offset, &word.to_le_bytes()[..width(ty)]);
-                            leaves.push(word);
-                        }
-                        args.push(i64::try_from(base).expect("a small address"));
-                    }
-                }
-            }
-            runner.write(RESULT, &[0xAA; REGION]);
-            assert_eq!(runner.call(callee, &args), None);
-            for &(path, (ty, offset)) in result {
-                let mut word = [0; 8];
-                word[..width(ty)].copy_from_slice(&runner.read(RESULT + offset, width(ty)));
-                assert_eq!(
-                    runner.call(&format!("{callee}$result.{path}"), &leaves),
-                    Some(stored(ty, i64::from_le_bytes(word))),
-                    "{callee}$result.{path} on {leaves:x?}, in:\n{source}"
-                );
-            }
-        }
-    }
+    use crate::codegen::wasm::adapter_runtime::Param::{Region, Scalar};
+    use crate::codegen::wasm::adapter_runtime::{Leaf, Runner, assert_components_agree};
 
     /// One component of every width between two others, from scalars. A narrow
     /// scalar argument is passed on as it comes, and cut where it is stored.
     #[test]
     fn a_component_of_every_width_is_read_back_as_stored() {
         for ty in ["bool", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64"] {
-            let offset = width(ty);
+            let offset = crate::codegen::wasm::adapter_runtime::width(ty);
             assert_components_agree(
                 &format!(
                     "struct Cell {{ low: u8; value: {ty}; high: i16; }}\n\

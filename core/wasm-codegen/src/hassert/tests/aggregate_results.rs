@@ -159,7 +159,7 @@ fn an_element_at_a_drawn_index_is_defined_by_cases() {
 /// The words P002 refuses an element with, when it is read at a non-constant
 /// index inside an assumption and the index, or a value the element could be,
 /// may not exist.
-fn partial_element(ty: &str) -> String {
+pub(super) fn partial_element(ty: &str) -> String {
     format!(
         "P002 an element read at a non-constant index has no encoding inside an assumption \
          when the index or one of the elements can fail to have a value: the read names the \
@@ -823,41 +823,6 @@ fn a_result_too_deep_to_take_apart_is_refused() {
         ("heads", "[Head; 2]", "forall { assert(heads(1)[0].rem == 1); }"),
     ] {
         assert_eq!(refusals_with(extra, body), [too_deep(name, ty)], "{body}");
-    }
-}
-
-/// A 128-bit integer is refused as a component of a result as it is as the whole
-/// of one, wherever the call stands.
-#[test]
-fn a_128_bit_component_of_a_result_is_refused() {
-    let extra = "struct Mix { on: bool; w: i128; }\n\
-                 fn mix(k: i32) -> Mix { let m: Mix = Mix { on: true, w: 1 }; return m; }\n\
-                 fn wides(k: i32) -> [u128; 2] { return [1, 2]; }\n\
-                 fn total(k: i32) -> u128 { return 1; }";
-    let holds = |name: &str, ty: &str, number: &str| {
-        format!(
-            "P005 call to `{name}` cannot be used in a specification term (its result `{ty}` \
-             holds a `{number}`, which no application can name yet — tracked under issue #568; \
-             return the 128-bit value as its low and high 64-bit halves)"
-        )
-    };
-    for body in ["let m: Mix = mix(1); assert(m.on);", "mix(1);"] {
-        let refused = refusals_with(extra, &format!("forall {{ {body} }}"));
-        assert_eq!(refused, [holds("mix", "Mix", "i128")], "{body}");
-    }
-    assert_eq!(
-        refusals_with(extra, "forall { let w: [u128; 2] = wides(1); assert(w[0] == w[1]); }"),
-        [holds("wides", "[u128; 2]", "u128")]
-    );
-    for body in ["let t: u128 = total(1); assert(t == 1);", "total(1);"] {
-        assert_eq!(
-            refusals_with(extra, &format!("forall {{ {body} }}")),
-            ["P005 call to `total` cannot be used in a specification (it returns `u128` through a \
-              hidden result pointer, so no application can name its result — tracked under issue \
-              #568); write the callee's expression inline, or split the callee into two functions \
-              that return the low and high 64-bit halves and call those"],
-            "{body}"
-        );
     }
 }
 

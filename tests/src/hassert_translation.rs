@@ -1972,14 +1972,15 @@ fn a_user_function_named_w_def_is_escaped_and_w_add_is_not() {
 
 /// The panic-free sweep's 128-bit shapes that a proof build refuses reach
 /// that refusal through the whole pipeline, with the rule id their fixture
-/// names and nothing else, while the `@` shape the proof build supplies as
-/// two choices builds; the sweep itself only asks that none of them aborts.
+/// names and nothing else, while the `@` shape, which the proof build supplies as
+/// two choices, and the call that returns two words build; the sweep itself only
+/// asks that none of them aborts.
 #[test]
 fn the_panic_free_wide_shapes_reach_their_proof_build_verdicts() {
     for (stem, rule) in [
         ("wide_integer_spec_shift", Some("error[P002]")),
         ("wide_integer_reach_body", Some("error[P004]")),
-        ("wide_integer_result_call", Some("error[P005]")),
+        ("wide_integer_result_call", None),
         ("wide_integer_uzumaki", None),
     ] {
         let path = get_test_data_path().join("panic_free").join(format!("{stem}.inf"));

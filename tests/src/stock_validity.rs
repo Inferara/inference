@@ -248,6 +248,12 @@ mod gate {
                   adapter of its own, which reserves the result in its frame",
         },
         Fixture {
+            stem: "spec_wide_results",
+            expected: StockValid(NothingToLower),
+            why: "calls that return a 128-bit integer, each half read through a scalar adapter \
+                  of its own; every quantified value is a parameter, so nothing is drawn",
+        },
+        Fixture {
             stem: "spec_array_repeat",
             expected: StockValid(ScalarChoice),
             why: "repeated array literals in executable code and in `forall` bodies, which \
