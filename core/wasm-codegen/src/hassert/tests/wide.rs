@@ -2103,7 +2103,7 @@ fn p002_refuses_a_wide_operation_over_a_partial_operand_inside_an_assumption() {
 
 /// What stays accepted: division in claim position under `!`, `||` and an
 /// `if`; inside a positive nested `exists`; a total operator inside an
-/// assumption; a comparison over a partial extension inside one, which
+/// assumption, over a division by a constant too; a comparison over a partial extension inside one, which
 /// keeps the trap inside its one atom; and the rewrite the refusal offers,
 /// whose `let` group sits in positive position while the later assumption
 /// reads only its witness.
@@ -2127,6 +2127,9 @@ fn a_division_outside_any_assumption_and_a_total_one_inside_are_accepted() {
                 assert(y != 0); } }");
     let _ = ok("spec S { fn f(x: u64, y: u64, k: u128) forall { assume { exists { let e: u64 = \
                 @; assert(((x / y) as u128) == k); assert(e == e); } } assert(y != 0); } }");
+    // A division by a constant that cannot trap is total.
+    let _ = ok("spec S { fn f(x: u64, k: u128) forall { assume { assert((x / 2) as u128 + 1 < k); } \
+                assert(k != 0); } }");
 }
 
 /// The guard-then-`let` rewrite the refusal offers prints the quotient's

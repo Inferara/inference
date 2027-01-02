@@ -795,7 +795,8 @@ fn an_assumption_reads_a_result_but_does_not_compute_with_it() {
 /// An element of a 128-bit array a call returns is no different from a one-word
 /// one: at a drawn index inside an assumption it would be named by a definition
 /// of its own, which an input the call traps on fails. It is refused there
-/// whether it is compared, converted or computed with, and once only.
+/// whether it is compared, converted or computed with, and once only; so is an
+/// element of any array at an index converted from such a result.
 #[test]
 fn an_element_of_a_128_bit_result_at_a_drawn_index_is_refused_in_an_assumption() {
     let extra = "fn both(n: i128) -> [i128; 2] { return [n, n]; }";
@@ -824,6 +825,17 @@ fn an_element_of_a_128_bit_result_at_a_drawn_index_is_refused_in_an_assumption()
             "i128",
             "forall { let n: i128 = @; let i: u32 = @; let p: [i128; 2] = both(n); \
              assume { assert(p[i] < 0); } assert(n < 0); }",
+        ),
+        // The result is the index, and every element exists.
+        (
+            "u128",
+            "forall { let n: u128 = @; let a: [u128; 2] = @; let p: [u128; 2] = pair(n); \
+             assume { assert(a[p[0] as u32] > 3); } assert(n > 3); }",
+        ),
+        (
+            "i32",
+            "forall { let n: u128 = @; let a: [i32; 2] = @; let p: [u128; 2] = pair(n); \
+             assume { assert(a[p[1] as u32] > 3); } assert(n > 3); }",
         ),
     ] {
         assert_eq!(refusals_with(extra, body), [partial_element(ty)], "{body}");
