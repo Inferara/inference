@@ -239,6 +239,71 @@ fn an_index_that_reads_a_result_is_refused_in_an_assumption() {
     }
 }
 
+/// The words P002 refuses the same element with inside a `unique` block.
+const PARTIAL_ELEMENT_IN_UNIQUE: &str =
+    "P002 an element read at a non-constant index has no encoding inside a `unique` block when \
+     the index or one of the elements can fail to have a value: the read names the element by a \
+     separate definition over the index and every element it could be, and where one of them has \
+     no value — a call that traps, a division by zero — that definition could rule a rival out \
+     instead of leaving its premise undefined; read the element before the block if nothing the \
+     block draws decides it, or branch on the index and read each element at a constant one, as \
+     in `if i == 0 { assert(a[0] > 0); }`";
+
+/// A `unique` block is read again as the premise of every rival, a negative
+/// position too: a rival on which an element or the index traps would be ruled
+/// out rather than left standing. So the read is refused there, once although
+/// the block is read twice, whether the value that can trap depends on what the
+/// block draws or not.
+#[test]
+fn an_element_that_can_trap_is_refused_at_a_drawn_index_in_a_unique_block() {
+    for block in [
+        // An element that is a call's result.
+        "let x: i32 = @; let g: [[i32; 2]; 2] = grid(x); assert(g[1][i] == 3);",
+        "let j: u32 = @; assert(r[j] == 3);",
+        "let x: i32 = @; assert(!(r[i] == x));",
+        // An index that is one.
+        "let x: i32 = @; let g: [[i32; 2]; 2] = grid(x); assert(a[g[0][1]] == 3);",
+        "let x: i32 = @; assert(a[r[0]] == x);",
+        // An element, and an index, that divides.
+        "let x: i32 = @; let q: [i32; 2] = [10 / x, 1]; assert(q[i] == 10);",
+        "let x: u32 = @; assert(a[10 / x] == 3);",
+        // In an assumption of the block, and in a block nested in it.
+        "let x: i32 = @; assume { assert(r[i] == x); } assert(x > 0);",
+        "let x: i32 = @; exists { let y: i32 = @; assert(r[i] == y); } assert(x == 1);",
+    ] {
+        let body = format!(
+            "forall {{ let n: i32 = @; let i: u32 = @; let a: [i32; 2] = @; \
+             let r: [i32; 2] = wide(1, n); unique {{ {block} }} }}"
+        );
+        assert_eq!(refusals(&body), [PARTIAL_ELEMENT_IN_UNIQUE], "{body}");
+    }
+}
+
+/// What a `unique` block still reads: elements that always have a value at an
+/// index that always has one, any element at a constant index, and an element
+/// named before the block. The last two are what the message suggests, and a
+/// drawn array assumed equal to the result stands for it at any index.
+#[test]
+fn a_unique_block_reads_an_element_that_always_has_a_value() {
+    for rest in [
+        "unique { let j: u32 = @; assert(a[j] == 3); }",
+        "unique { let j: u32 = @; assert(a[j % 2] == 3); }",
+        "unique { let x: i32 = @; assert(r[0] == x); }",
+        "unique { let x: i32 = @; let g: [[i32; 2]; 2] = grid(x); \
+         if i == 0 { assert(g[0][0] == 3); } else { assert(g[0][1] == 3); } }",
+        "let v: i32 = r[i]; unique { let x: i32 = @; assert(v == x); }",
+        "assume { assert(a == r); } unique { let j: u32 = @; assert(a[j] == 3); }",
+        // The block is over where the element is read.
+        "unique { let x: i32 = @; assert(x == 3); } assert(r[i] > 0);",
+    ] {
+        let body = format!(
+            "forall {{ let n: i32 = @; let i: u32 = @; let a: [i32; 2] = @; \
+             let r: [i32; 2] = wide(1, n); {rest} }}"
+        );
+        assert_eq!(refusals(&body), [""; 0], "{body}");
+    }
+}
+
 /// What stays accepted: the same read outside an assumption, a result bound
 /// before the assumption and read there by the bound element, a constant index,
 /// and an array that was drawn, every element of which exists.
