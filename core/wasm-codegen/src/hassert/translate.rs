@@ -5972,7 +5972,7 @@ impl<'a> SpecFnTranslator<'a> {
         class: HNumType,
         candidates: &[&AggValue],
     ) -> AggValue {
-        if self.refuse_partial_element_in_antecedent(chain, candidates) {
+        if self.refuse_partial_element_in_antecedent(chain, index, candidates) {
             return AggValue::Sentinel;
         }
         // The definition spells the index once in its range bound and once per
@@ -6027,32 +6027,36 @@ impl<'a> SpecFnTranslator<'a> {
     }
 
     /// Refuses, with [`PCode::P002`], an element about to be pinned inside a
-    /// universal `assume` when one of the elements it could be can fail to
-    /// denote, and returns whether it did.
+    /// universal `assume` when the index, or one of the elements it could
+    /// select, can fail to denote, and returns whether it did.
     ///
     /// The pinned element is a group `∃v. (def ∧ rest)` whose definition names
-    /// every candidate, and inside an antecedent that group sits in negative
-    /// position: the hazard [`Self::refuse_partial_wide_in_antecedent`]
-    /// describes. Where a candidate does not denote — it applies a function that
-    /// traps, or divides by zero — a `rest` false of every witness refutes the
-    /// group, and the assumption excludes that input instead of leaving the
-    /// claim undefined there. A constant index is immune, because the one
-    /// element it reads stays inside the atom that reads it; so are elements
-    /// that always denote, such as those of a drawn array, which give the
-    /// definition exactly one witness for every input.
+    /// the index and every candidate, and inside an antecedent that group sits
+    /// in negative position: the hazard
+    /// [`Self::refuse_partial_wide_in_antecedent`] describes. Where one of those
+    /// terms does not denote — it applies a function that traps, or divides by
+    /// zero — a `rest` false of every witness refutes the group, and the
+    /// assumption excludes that input instead of leaving the claim undefined
+    /// there. A constant index is immune, because the one element it reads stays
+    /// inside the atom that reads it. So is an index that always denotes into
+    /// elements that always denote, such as a drawn index into a drawn array:
+    /// the definition then has exactly one witness where the index is in range,
+    /// and none where the element does not exist.
     fn refuse_partial_element_in_antecedent(
         &mut self,
         chain: ExprId,
+        index: &HTerm,
         candidates: &[&AggValue],
     ) -> bool {
         if self.antecedent == 0 {
             return false;
         }
-        let partial = candidates.iter().any(|candidate| match candidate {
-            AggValue::Scalar(term) => term_may_fail(term),
-            AggValue::Wide(operand) => operand_may_fail(operand),
-            AggValue::Array(_) | AggValue::Struct(_) | AggValue::Sentinel => false,
-        });
+        let partial = term_may_fail(index)
+            || candidates.iter().any(|candidate| match candidate {
+                AggValue::Scalar(term) => term_may_fail(term),
+                AggValue::Wide(operand) => operand_may_fail(operand),
+                AggValue::Array(_) | AggValue::Struct(_) | AggValue::Sentinel => false,
+            });
         if !partial {
             return false;
         }
@@ -7261,28 +7265,29 @@ fn wide_in_antecedent_message(op: &str, number: NumberType, partiality: WidePart
 }
 
 /// The [`PCode::P002`] diagnostic for an element of type `ty` read at a
-/// non-constant index inside a universal `assume`, when one of the elements it
-/// could be can fail to denote.
+/// non-constant index inside a universal `assume`, when the index or one of the
+/// elements it could select can fail to denote.
 fn partial_element_in_antecedent_message(ty: &str) -> String {
     format!(
-        "an element read at a non-constant index has no encoding inside an assumption when one \
-         of the elements can fail to have a value: the read names the element by a separate \
-         definition over every element it could be, and where one of them has no value — a \
-         call that traps, a division by zero — that definition would rule the input out instead \
-         of leaving the assumption undefined; read the element before the assumption, as in \
-         `let v: {ty} = a[i];`, and state the assumption over `v`"
+        "an element read at a non-constant index has no encoding inside an assumption when the \
+         index or one of the elements can fail to have a value: the read names the element by a \
+         separate definition over the index and every element it could be, and where one of \
+         them has no value — a call that traps, a division by zero — that definition would rule \
+         the input out instead of leaving the assumption undefined; read the element before the \
+         assumption, as in `let v: {ty} = a[i];`, and state the assumption over `v`"
     )
 }
 
-/// Whether a term can fail to denote over typed inputs: it divides, or it
-/// applies a function, whose body may trap.
+/// Whether a term can fail to denote over typed inputs: it divides by something
+/// that could make the division trap, or it applies a function, whose body may
+/// trap.
 fn term_may_fail(term: &HTerm) -> bool {
     match term {
         HTerm::Const(_) | HTerm::LVar(_) | HTerm::Local(_) => false,
         HTerm::App(..) => true,
         HTerm::Binop(_, op, a, b) => {
-            let divides = match op {
-                HBinop::DivS | HBinop::DivU | HBinop::RemS | HBinop::RemU => true,
+            let division_may_trap = match op {
+                HBinop::DivS | HBinop::DivU | HBinop::RemS | HBinop::RemU => !safe_divisor(b),
                 HBinop::Add
                 | HBinop::Sub
                 | HBinop::Mul
@@ -7293,11 +7298,23 @@ fn term_may_fail(term: &HTerm) -> bool {
                 | HBinop::ShrS
                 | HBinop::ShrU => false,
             };
-            divides || term_may_fail(a) || term_may_fail(b)
+            division_may_trap || term_may_fail(a) || term_may_fail(b)
         }
         HTerm::Relop(_, _, a, b) => term_may_fail(a) || term_may_fail(b),
         HTerm::Cvt(_, of) => term_may_fail(of),
         HTerm::WideRel(_, a, b) => operand_may_fail(a) || operand_may_fail(b),
+    }
+}
+
+/// Whether no dividend makes a division by this term trap: it is a constant
+/// other than zero and other than `-1`, by which the smallest signed value has
+/// no quotient. An unsigned division by the word of `-1` is safe as well, and
+/// is counted as one that can trap: no specification needs it told apart.
+fn safe_divisor(divisor: &HTerm) -> bool {
+    match divisor {
+        HTerm::Const(HConst::I32(value)) => !matches!(value, 0 | -1),
+        HTerm::Const(HConst::I64(value)) => !matches!(value, 0 | -1),
+        _ => false,
     }
 }
 
