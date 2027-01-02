@@ -540,8 +540,8 @@ function (the only kind that admits a 128-bit value):
   false of every witness refutes the group, and the antecedent rules
   the input out instead of being undefined there. So inside a universal
   `assume` a 128-bit `/` or `%`, and any 128-bit operator over an
-  operand that can fail to denote (a division, an application), is
-  refused (`P002`); a total `W_def` and a comparison, which pins
+  operand that can fail to denote (an application, a division by
+  anything but a constant other than `0` and `-1`), is refused (`P002`); a total `W_def` and a comparison, which pins
   nothing, are not. A `unique` block is read a second time as the
   premise every rival satisfies, and any 128-bit expression in one is
   refused (`P004`, once per block).
@@ -2741,6 +2741,12 @@ and has no conditional, so an eager `T_binop` term would demand a right
 operand the program never evaluates and turn `x == 0 || 10 / x == 10 / x`
 — true for every `i32` — into a refutable claim at `x = 0`. The pinned
 witness above names the same two cases the compiled code branches on.
+The witness is a group `HA_ex v. (def ∧ rest)` like a 128-bit one, and
+is refused in the same negative positions when its definition can fail to
+denote: in a universal `assume`, and in a `unique` block of a `forall`
+body, which is read again as the premise of every rival, a term-position
+`&&` or `||` over an operand that applies a function, or divides by
+anything but a constant other than `0` and `-1`, is `P002`.
 `Cᵣ` is the conjunction of the constraints the *right operand itself*
 introduced; it rides in the arm that evaluates that operand, in term
 position and in both assertion polarities, since a constraint planted

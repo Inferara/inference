@@ -840,8 +840,8 @@ pub(super) struct SpecFnTranslator<'a> {
     unique_nesting: u32,
     /// How many universal `assume` blocks enclose the statement being
     /// translated: nonzero exactly while it translates into the antecedent of
-    /// an `Himpl`, a negative position, where a pinned 128-bit result is
-    /// unsound unless its definition is total (see
+    /// an `Himpl`, a negative position, where a pinned 128-bit result or
+    /// short-circuit value is unsound unless its definition is total (see
     /// [`Self::refuse_partial_wide_in_antecedent`]).
     antecedent: u32,
 }
@@ -2634,7 +2634,7 @@ impl<'a> SpecFnTranslator<'a> {
             return zero_sentinel();
         }
         if matches!(op, OperatorKind::And | OperatorKind::Or) {
-            return self.short_circuit(left, right, op, mode);
+            return self.short_circuit(expr, left, right, op, mode);
         }
         // A comparison of two 128-bit operands is an `i32` truth term like
         // any other; every other 128-bit operator has a 128-bit result, which
@@ -2704,8 +2704,13 @@ impl<'a> SpecFnTranslator<'a> {
     /// ride in the arm that evaluates it: on the other arm the source never
     /// computes it, so demanding it there would refute an obligation the program
     /// satisfies.
+    ///
+    /// In a negative position the constraint has to denote, so an operand that
+    /// can trap is refused there
+    /// ([`Self::refuse_partial_short_circuit_in_negative_position`]).
     fn short_circuit(
         &mut self,
+        expr: ExprId,
         left: ExprId,
         right: ExprId,
         op: &OperatorKind,
@@ -2713,6 +2718,9 @@ impl<'a> SpecFnTranslator<'a> {
     ) -> HTerm {
         let l = self.term(left, mode);
         let (r, right_defs) = self.capture_definitions(|s| s.term(right, mode));
+        if self.refuse_partial_short_circuit_in_negative_position(expr, op, &l, &r) {
+            return zero_sentinel();
+        }
         let taken = HAssert::nz(l.clone());
         let skipped = HAssert::eqz(l);
         match op {
@@ -2742,6 +2750,44 @@ impl<'a> SpecFnTranslator<'a> {
             }),
             _ => unreachable!("short_circuit only handles `&&` and `||`"),
         }
+    }
+
+    /// Refuses, with [`PCode::P002`], the value of a `&&` or `||` about to be
+    /// pinned in a negative position when one of its operands can fail to
+    /// denote, and returns whether it did.
+    ///
+    /// There are two such positions: a universal `assume`, which is an
+    /// antecedent, and a `unique` block, which is read again as the premise of
+    /// every rival. In either, the pinned value is a group `∃v. (def ∧ rest)`
+    /// whose definition names both operands, with the hazard
+    /// [`Self::refuse_partial_wide_in_antecedent`] describes: where an operand
+    /// does not denote, every `v` can still fail `def` or `rest`, and the group
+    /// is refuted instead of left undefined.
+    ///
+    /// A left operand that guards the right one (`d != 0 && n / d > 3`) makes
+    /// the definition denote everywhere, but whether it guards is a question
+    /// about values, which the translation does not decide. An operator asserted
+    /// directly never comes here: it splits into claims about its operands.
+    fn refuse_partial_short_circuit_in_negative_position(
+        &mut self,
+        expr: ExprId,
+        op: &OperatorKind,
+        left: &HTerm,
+        right: &HTerm,
+    ) -> bool {
+        let in_unique = self.unique_nesting > 0;
+        if !in_unique && self.antecedent == 0 {
+            return false;
+        }
+        if !term_may_fail(left) && !term_may_fail(right) {
+            return false;
+        }
+        self.error(
+            PCode::P002,
+            self.arena[expr].location,
+            partial_short_circuit_message(op, in_unique),
+        );
+        true
     }
 
     /// A prefix-unary expression as a term, mirroring code generation: negation
@@ -6295,15 +6341,52 @@ fn wide_in_antecedent_message(op: &str, number: NumberType, partiality: WidePart
     )
 }
 
-/// Whether a term can fail to denote over typed inputs: it divides, or it
-/// applies a function, whose body may trap.
+/// The [`PCode::P002`] diagnostic for a `&&` or `||` whose value is pinned in a
+/// `unique` block, or else in a universal `assume`, over an operand that can
+/// fail to denote.
+///
+/// A value a `unique` block draws does not exist outside it, so there the remedy
+/// is to assert the operands rather than to bind the value earlier.
+fn partial_short_circuit_message(op: &OperatorKind, in_unique: bool) -> String {
+    let op = match op {
+        OperatorKind::And => "&&",
+        OperatorKind::Or => "||",
+        _ => unreachable!("only `&&` and `||` pin a short-circuit value"),
+    };
+    let (place, harm, remedy) = if in_unique {
+        (
+            "a `unique` block",
+            "rule a rival out instead of leaving its premise undefined",
+            format!("assert the operands themselves, as in `assert(a {op} b);`"),
+        )
+    } else {
+        (
+            "an assumption",
+            "rule the input out instead of leaving the assumption undefined",
+            format!(
+                "bind the value before the assumption, as in `let v: bool = a {op} b;`, and \
+                 state the assumption over `v`"
+            ),
+        )
+    };
+    format!(
+        "the value of `{op}` has no encoding inside {place} when one of its operands can fail to \
+         have a value: it is named by a separate definition over both operands, and where one of \
+         them has no value — a call that traps, a division by zero — that definition could \
+         {harm}; {remedy}"
+    )
+}
+
+/// Whether a term can fail to denote over typed inputs: it divides by something
+/// that could make the division trap, or it applies a function, whose body may
+/// trap.
 fn term_may_fail(term: &HTerm) -> bool {
     match term {
         HTerm::Const(_) | HTerm::LVar(_) | HTerm::Local(_) => false,
         HTerm::App(..) => true,
         HTerm::Binop(_, op, a, b) => {
-            let divides = match op {
-                HBinop::DivS | HBinop::DivU | HBinop::RemS | HBinop::RemU => true,
+            let division_may_trap = match op {
+                HBinop::DivS | HBinop::DivU | HBinop::RemS | HBinop::RemU => !safe_divisor(b),
                 HBinop::Add
                 | HBinop::Sub
                 | HBinop::Mul
@@ -6314,11 +6397,23 @@ fn term_may_fail(term: &HTerm) -> bool {
                 | HBinop::ShrS
                 | HBinop::ShrU => false,
             };
-            divides || term_may_fail(a) || term_may_fail(b)
+            division_may_trap || term_may_fail(a) || term_may_fail(b)
         }
         HTerm::Relop(_, _, a, b) => term_may_fail(a) || term_may_fail(b),
         HTerm::Cvt(_, of) => term_may_fail(of),
         HTerm::WideRel(_, a, b) => operand_may_fail(a) || operand_may_fail(b),
+    }
+}
+
+/// Whether no dividend makes a division by this term trap: it is a constant
+/// other than zero and other than `-1`, by which the smallest signed value has
+/// no quotient. An unsigned division by the word of `-1` is safe as well, and
+/// is counted as one that can trap: no specification needs it told apart.
+fn safe_divisor(divisor: &HTerm) -> bool {
+    match divisor {
+        HTerm::Const(HConst::I32(value)) => !matches!(value, 0 | -1),
+        HTerm::Const(HConst::I64(value)) => !matches!(value, 0 | -1),
+        _ => false,
     }
 }
 
