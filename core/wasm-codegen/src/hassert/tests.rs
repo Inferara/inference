@@ -4923,10 +4923,11 @@ fn a_non_constant_index_under_assume_keeps_its_definition() {
     );
 }
 
-/// An element that divides has no value where its divisor is zero, so inside
-/// an `assume` it cannot be named by a definition of its own: the assumption
-/// would exclude that input. Outside one, or read before it, it is accepted,
-/// and so is a constant index, which names nothing.
+/// An element that divides has no value where its divisor is zero, and neither
+/// has one read at an index that divides, so inside an `assume` it cannot be
+/// named by a definition of its own: the assumption would exclude that input.
+/// Outside one, or read before it, it is accepted, and so is a constant index,
+/// which names nothing. A division that cannot trap is no reason to refuse.
 #[test]
 fn a_non_constant_index_under_assume_refuses_an_element_that_can_trap() {
     let diagnostics = |body: &str| {
@@ -4941,6 +4942,16 @@ fn a_non_constant_index_under_assume_refuses_an_element_that_can_trap() {
         "forall { let n: u32 = @; let d: u32 = @; let i: u32 = @; \
          let a: [u128; 2] = [(n / d) as u128, 1]; \
          assume { assert(a[i] > 0); } assert(n > 0); }",
+        // The index divides, into elements that always exist.
+        "forall { let n: u32 = @; let d: u32 = @; let a: [i32; 2] = @; \
+         assume { assert(a[n / d] > 0); } assert(n > 0); }",
+        "forall { let n: i32 = @; let d: i32 = @; let a: [i32; 2] = @; \
+         assume { assert(a[n % d + 1] > 0); } assert(n > 0); }",
+        "forall { let n: u32 = @; let d: u32 = @; let a: [u128; 2] = @; \
+         assume { assert(a[n / d] > 0); } assert(n > 0); }",
+        // The smallest `i32` has no quotient by -1.
+        "forall { let n: i32 = @; let a: [i32; 2] = @; \
+         assume { assert(a[n / -1] > 0); } assert(n > 0); }",
     ] {
         let refused = diagnostics(body);
         assert_eq!(refused.len(), 1, "{body}: {refused:?}");
@@ -4959,6 +4970,15 @@ fn a_non_constant_index_under_assume_refuses_an_element_that_can_trap() {
          assume { assert(a[0] > 0); } assert(n > 0); }",
         "forall { let n: i32 = @; let d: i32 = @; let i: u32 = @; let a: [i32; 2] = [n + d, 1]; \
          assume { assert(a[i] > 0); } assert(n > 0); }",
+        // No division by these constants traps, in the index or in an element.
+        "forall { let i: u32 = @; let a: [i32; 2] = @; \
+         assume { assert(a[i % 2] > 0); } assert(i > 0); }",
+        "forall { let lo: u32 = @; let hi: u32 = @; let a: [u128; 4] = @; \
+         assume { assert(a[(lo + hi) / 2] > 0); } assert(lo > 0); }",
+        "forall { let n: i64 = @; let i: u32 = @; let a: [i64; 2] = [n / -3, n % 7]; \
+         assume { assert(a[i] > 0); } assert(n > 0); }",
+        "forall { let k: u8 = @; let a: [i32; 2] = @; \
+         assume { assert(a[k % 2] > 0); } assert(k > 0); }",
     ] {
         assert_eq!(diagnostics(body), [""; 0], "{body}");
     }

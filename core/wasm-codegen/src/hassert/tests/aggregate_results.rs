@@ -157,15 +157,17 @@ fn an_element_at_a_drawn_index_is_defined_by_cases() {
 // ----- arguments -----------------------------------------------------------
 
 /// The words P002 refuses an element with, when it is read at a non-constant
-/// index inside an assumption and could be a value that does not exist.
+/// index inside an assumption and the index, or a value the element could be,
+/// may not exist.
 fn partial_element(ty: &str) -> String {
     format!(
         "P002 an element read at a non-constant index has no encoding inside an assumption \
-         when one of the elements can fail to have a value: the read names the element by a \
-         separate definition over every element it could be, and where one of them has no \
-         value — a call that traps, a division by zero — that definition would rule the input \
-         out instead of leaving the assumption undefined; read the element before the \
-         assumption, as in `let v: {ty} = a[i];`, and state the assumption over `v`"
+         when the index or one of the elements can fail to have a value: the read names the \
+         element by a separate definition over the index and every element it could be, and \
+         where one of them has no value — a call that traps, a division by zero — that \
+         definition would rule the input out instead of leaving the assumption undefined; read \
+         the element before the assumption, as in `let v: {ty} = a[i];`, and state the \
+         assumption over `v`"
     )
 }
 
@@ -202,6 +204,38 @@ fn an_element_of_a_result_at_a_drawn_index_is_refused_in_an_assumption() {
         let refused = refusals(body);
         let expected = if body.contains("cells") { vec![partial_element("i16")] } else { i32_refusal.to_vec() };
         assert_eq!(refused, expected, "{body}");
+    }
+}
+
+/// The definition spells the index too, so an index that is part of a call's
+/// result is refused the same way, though every element of the array it reads
+/// exists. So is one computed from such a value, and one that is the result of
+/// a call returning a scalar.
+#[test]
+fn an_index_that_reads_a_result_is_refused_in_an_assumption() {
+    for body in [
+        "forall { let n: i32 = @; let m: i32 = @; let a: [i32; 2] = @; \
+         let p: [i32; 2] = wide(1, n); assume { assert(a[p[0]] > m); } assert(n > m); }",
+        "forall { let n: i32 = @; let a: [i32; 2] = @; let p: [i32; 2] = wide(1, n); \
+         assume { assert(!(a[p[0] + 1] > 0)); } assert(n > 0); }",
+        "forall { let n: i32 = @; let a: [i32; 2] = @; let p: [i32; 2] = wide(1, n); \
+         let k: i32 = p[1]; assume { assert(a[k] > 0); } assert(n > 0); }",
+        "forall { let n: u64 = @; let a: [i32; 2] = @; let h: Head = encode(n); \
+         assume { assert(a[h.rem] > 0); } assert(n > 0); }",
+        "forall { let t: [i32; 2] = @; let a: [i32; 2] = @; \
+         assume { assert(a[first(t)] > 0); } assert(t[0] > 0); }",
+    ] {
+        assert_eq!(refusals(body), [partial_element("i32")], "{body}");
+    }
+    for body in [
+        // Outside an assumption, and read before one.
+        "forall { let n: i32 = @; let a: [i32; 2] = @; let p: [i32; 2] = wide(1, n); \
+         assert(a[p[0]] > 0); }",
+        "forall { let n: i32 = @; let m: i32 = @; let a: [i32; 2] = @; \
+         let p: [i32; 2] = wide(1, n); let v: i32 = a[p[0]]; \
+         assume { assert(v > m); } assert(n > m); }",
+    ] {
+        assert_eq!(refusals(body), [""; 0], "{body}");
     }
 }
 

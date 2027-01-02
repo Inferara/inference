@@ -292,14 +292,14 @@ index that would produce the bound (**P016**). So the bound is a claim about a t
 translation constructs, reached by a different pass, and it would be emitted identically
 if the guard did not exist.
 
-### In an `assume`, Every Element Must Have a Value
+### In an `assume`, the Index and Every Element Must Have a Value
 
-The definition above names every element the index could select. Inside a `forall` body's
-`assume` it stands in an antecedent, a negative position, and there it is only sound when each
-of those elements has a value on every input. An element of a drawn array always has one. An
-element that is a call's result does not where the call traps, and one that divides does not
-where its divisor is zero. At such an input the definition fails, so the assumption would rule
-the input out and the claim would hold there instead of being undefined. That read is refused
+The definition above names the index and every element it could select. Inside a `forall`
+body's `assume` it stands in an antecedent, a negative position, and there it is only sound
+when each of those has a value on every input. A drawn index and the elements of a drawn array
+always have one. A call's result does not where the call traps, and a division does not where
+its divisor is zero. At such an input the definition fails, so the assumption would rule the
+input out and the claim would hold there instead of being undefined. That read is refused
 (**P002**). Here `pair` is a function that returns `[i32; 2]`:
 
 ```inference
@@ -310,6 +310,10 @@ forall {
   assert(n > m);
 }
 ```
+
+`a[p[0]]` and `a[n / d]` are refused there as well, whatever `a` holds, because the index may
+have no value. `a[i % 2]` is accepted: a division by a constant other than `0` and `-1` never
+traps.
 
 Read the element before the assumption and assume over the name. The definition then stands
 outside the antecedent, and an input on which the call traps leaves the claim undefined:
@@ -690,7 +694,7 @@ function.
 | P002 | `**`, string literals | no assertion encoding |
 | P002 | an array/struct literal read in scalar term position, or written at an out-of-surface shape | a literal becomes one term per scalar leaf, so there is neither a whole-value term nor a leaf tree to build |
 | P002 | an access chain with two non-constant indices, or one whose non-constant index lands on an aggregate rather than a scalar leaf | one obligation carries one case split per chain, and the split has to end at a leaf |
-| P002 | an element read at a non-constant index inside a `forall` body's `assume`, when one of the elements it could be can fail to have a value: a call's result, or a term that divides | the element is named by a separate definition over every candidate, and an `assume` is an antecedent, so where a candidate has no value the definition would rule the input out instead of leaving the assumption undefined; read the element with a `let` before the `assume` and assume over the name. A constant index, and an array whose elements always have a value, are accepted |
+| P002 | an element read at a non-constant index inside a `forall` body's `assume`, when the index or one of the elements it could select can fail to have a value: a call's result, or a division by anything but a constant other than `0` and `-1` | the element is named by a separate definition over the index and every candidate, and an `assume` is an antecedent, so where one of them has no value the definition would rule the input out instead of leaving the assumption undefined; read the element with a `let` before the `assume` and assume over the name. A constant index is accepted, and so is an index that always has a value into an array whose elements always have one |
 | P002 | `<<`/`>>` on `u128`/`i128` | the 128-bit vocabulary has no shift (#568); multiply or divide by `2^k`, or mask with `&` |
 | P003 | reassignment | a specification names values, not storage — every name stands for one value throughout the claim |
 | P004 | `()`, a function type, an out-of-surface aggregate *parameter* | not representable |
@@ -700,7 +704,7 @@ function.
 | P004 | an *aggregate* parameter of an `exists`/`unique` body | the obligation denotes against a real frame, where the parameter is one pointer local |
 | P004 | any `u128`/`i128` value in an `exists`/`unique` body, reported once per body | the obligation denotes against a real frame, where the value is two locals reachability translation does not represent (#567); state it in a `forall` body |
 | P004 | a `u128`/`i128` value in a position that takes one machine word, such as an array index | a 128-bit value is two words; convert it with `as` first (#568) |
-| P002 | a `u128`/`i128` `/` or `%` inside a `forall` body's `assume` block, at any depth below it; a 128-bit operator there over an operand that can trap (a division, or a call) | a 128-bit result is named by a separate definition (`W_div_*`, `W_rem_*`, `W_def`) conjoined with what reads it, and an `assume` is an antecedent — a negative position — so where the operation traps the definition would rule the input out instead of leaving the assumption undefined (#568); state the guard in one `assume`, bind the result with a `let` after it, and assume over the result in a second one. A 128-bit *comparison* over a trapping operand pins nothing and is accepted |
+| P002 | a `u128`/`i128` `/` or `%` inside a `forall` body's `assume` block, at any depth below it; a 128-bit operator there over an operand that can trap (a call, or a division by anything but a constant other than `0` and `-1`) | a 128-bit result is named by a separate definition (`W_div_*`, `W_rem_*`, `W_def`) conjoined with what reads it, and an `assume` is an antecedent — a negative position — so where the operation traps the definition would rule the input out instead of leaving the assumption undefined (#568); state the guard in one `assume`, bind the result with a `let` after it, and assume over the result in a second one. A 128-bit *comparison* over a trapping operand pins nothing and is accepted |
 | P004 | any `u128`/`i128` expression in a `unique` block of a `forall` body, reported once per block | the block is read again as the premise every rival satisfies, a negative position, and drawn values are compared with their rivals one word at a time (#567); compute the 128-bit value outside the block |
 | P005 | a call that is not a `T_app`: an `extern` callee this build supplies no body for — an *unbound* one (no `use … from` binding, so this build names no module at all to take a body from) or a *host*-bound one (`use … from host::<module>;`, whose body the embedder supplies at run time, so it is never spliced into the artifact an obligation is about) — an instance method, one that does not resolve to a function this module defines or links, a non-deterministic-bodied callee, a function declared inside a `spec` block (a spec free function, or an associated function of a spec-inner struct — not part of the module an obligation is about; move it, or its struct, to file scope), or — in term position only — one that returns nothing | the symbol has to name a function of the emitted module, applied at its real signature; a bare call *statement* is unaffected by a `()` result, becoming `HA_app_ok` |
 | P005 | a call that takes or returns a struct or an array, of an `external fn` or with more than 1000 scalar leaves among its arguments | the callee is applied through a scalar adapter, a function this build adds: a linked body passes such a value by its own convention, and a function takes at most 1000 parameters (#560) |
