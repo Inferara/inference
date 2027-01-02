@@ -272,8 +272,8 @@ returns a 128-bit integer can stand anywhere, as `decode(h)` does above. A state
 A call may trap, so inside an `assume` its 128-bit result can be compared or converted but not
 computed with (**P002**, #568): bind `decode(h) + 1` with a `let` outside the assumption.
 An element of an array a call returns, whatever its width, is read there at a constant index
-only, for the reason *In an `assume`, the Index and Every Element Must Have a Value* gives
-below.
+only, for the reason *In an `assume` or a `unique` Block, the Index and Every Element Must Have
+a Value* gives below.
 
 ## An Element at a Non-Constant Index
 
@@ -320,7 +320,7 @@ index that would produce the bound (**P016**). So the bound is a claim about a t
 translation constructs, reached by a different pass, and it would be emitted identically
 if the guard did not exist.
 
-### In an `assume`, the Index and Every Element Must Have a Value
+### In an `assume` or a `unique` Block, the Index and Every Element Must Have a Value
 
 The definition above names the index and every element it could select. Inside a `forall`
 body's `assume` it stands in an antecedent, a negative position, and there it is only sound
@@ -356,6 +356,30 @@ reads stays inside the comparison that reads it.
 
 The width of the element does not matter. A `u128` or `i128` element is named by two variables
 under the same definition, and the same read of it is refused.
+
+A `unique` block of a `forall` body is read a second time, as the premise every other value has
+to satisfy, and that is a negative position too: a value on which an element or the index traps
+would be ruled out as a rival. The same reads are refused there. An element that nothing in the
+block decides can be read before it. Otherwise branch on the index, so that each read has a
+constant one:
+
+```inference
+unique {
+  let n: i32 = @;
+  let p: [i32; 2] = pair(n);
+  if i == 0 { assert(p[0] == 3); } else { assert(p[1] == 3); }
+}
+```
+
+Where the index itself is the value the block draws, name the result by a drawn array first.
+Every element of `a` has a value, so `a[j]` is accepted:
+
+```inference
+  let p: [i32; 2] = pair(n);
+  let a: [i32; 2] = @;
+  assume { assert(a == p); }
+  unique { let j: u32 = @; assert(a[j] == 3); }
+```
 
 ### A Signed Index Needs Both Bounds
 
@@ -728,7 +752,7 @@ function.
 | P002 | `**`, string literals | no assertion encoding |
 | P002 | an array/struct literal read in scalar term position, or written at an out-of-surface shape | a literal becomes one term per scalar leaf, so there is neither a whole-value term nor a leaf tree to build |
 | P002 | an access chain with two non-constant indices, or one whose non-constant index lands on an aggregate rather than a scalar leaf | one obligation carries one case split per chain, and the split has to end at a leaf |
-| P002 | an element read at a non-constant index inside a `forall` body's `assume`, when the index or one of the elements it could select can fail to have a value: a call's result, or a division by anything but a constant other than `0` and `-1` | the element is named by a separate definition over the index and every candidate, and an `assume` is an antecedent, so where one of them has no value the definition would rule the input out instead of leaving the assumption undefined; read the element with a `let` before the `assume` and assume over the name. A constant index is accepted, and so is an index that always has a value into an array whose elements always have one |
+| P002 | an element read at a non-constant index inside a `forall` body's `assume` or a `unique` block, when the index or one of the elements it could select can fail to have a value: a call's result, or a division by anything but a constant other than `0` and `-1` | the element is named by a separate definition over the index and every candidate, and both places are negative positions, an antecedent and the premise of every rival, so where one of them has no value the definition would rule the input, or the rival, out instead of leaving the claim undefined; read the element with a `let` before the `assume` or the block, or in a `unique` block branch on the index. A constant index is accepted, and so is an index that always has a value into an array whose elements always have one |
 | P002 | `<<`/`>>` on `u128`/`i128` | the 128-bit vocabulary has no shift (#568); multiply or divide by `2^k`, or mask with `&` |
 | P003 | reassignment | a specification names values, not storage — every name stands for one value throughout the claim |
 | P004 | `()`, a function type, an out-of-surface aggregate *parameter* | not representable |
